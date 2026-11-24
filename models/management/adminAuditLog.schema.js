@@ -5,8 +5,13 @@ const adminAuditLogSchema = new mongoose.Schema(
     admin: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Staff",
-      required: true,
+      default: null,
       index: true,
+    },
+    actorSnapshot: {
+      name: { type: String, trim: true, default: "" },
+      email: { type: String, trim: true, default: "" },
+      roles: [{ type: String }],
     },
     action: {
       type: String,
@@ -30,6 +35,13 @@ const adminAuditLogSchema = new mongoose.Schema(
         "Ticket",
         "EventRefund",
         "EventCenterRefund",
+        "VenuePayout",
+        "VenueReview",
+        "AdminBroadcast",
+        "ReferralPolicy",
+        "ReferralAdjustment",
+        "IdentityVerification",
+        "GeographicLocation",
         "System",
       ],
       index: true,
@@ -54,9 +66,17 @@ const adminAuditLogSchema = new mongoose.Schema(
       type: String,
       trim: true,
     },
+    userAgent: {
+      type: String,
+      trim: true,
+      default: "",
+    },
   },
-  { timestamps: true },
+  { timestamps: { createdAt: true, updatedAt: false } },
 );
+
+const immutableRecordPlugin = require("../plugins/immutableRecord");
+adminAuditLogSchema.plugin(immutableRecordPlugin, { label: "Admin audit log" });
 
 adminAuditLogSchema.index({ createdAt: -1 });
 

@@ -11,9 +11,17 @@ function assertFutureBooking(booking) {
     throw fail("Started bookings require support review and cannot be changed automatically.", 409);
 }
 async function history(booking, action, actor, session, extra = {}) {
+  const { resolveActorContext } = require("./recordAudit.service");
+  const actorCtx = await resolveActorContext({
+    actorId: actor,
+    listingType: "EventCenter",
+    listingId: booking.eventCenter,
+    session,
+  });
   await History.create([{ eventCenter: booking.eventCenter, ticket: booking._id,
     bookingId: String(booking._id), bookingType: "PLATFORM", bookingUnit: booking.bookingUnit,
-    action, performedBy: actor, dates: booking.selectedDates, totalPrice: booking.totalPrice,
+    action, performedBy: actor, actorRole: actorCtx.actorRole, actorSnapshot: actorCtx.actorSnapshot,
+    dates: booking.selectedDates, totalPrice: booking.totalPrice,
     guestName: booking.guestDetails?.fullName, ...extra }], { session });
 }
 async function cancelVenueBooking(id, { actor = null, mode = "cancel", reason, expectedRefundMinor } = {}) {
@@ -28,6 +36,7 @@ async function cancelVenueBooking(id, { actor = null, mode = "cancel", reason, e
       assertFutureBooking(booking);
     } else {
       if (booking.status !== "PENDING_REVIEW") throw fail("This booking is no longer awaiting review.", 409);
+      if (mode === "decline") require("./venueReviewPolicy.service").assertReviewOpen(booking);
       if (mode === "expire" && require("./venueReviewPolicy.service").reviewDeadline(booking) > new Date()) throw fail("Review deadline has not passed.", 409);
     }
     const payout = await Payout.findOne({ booking: id }).session(session);
@@ -69,19 +78,22 @@ async function cancelVenueBooking(id, { actor = null, mode = "cancel", reason, e
       data: { screen: "TicketDetails", ticketId: String(id), bookingId: String(id) },
     }];
     if (mode === "withdraw" || mode === "expire") {
-      const venueDoc = await Venue.findById(booking.eventCenter).select("coOrganisers").session(session).lean();
+      const venueDoc = await Venue.findById(booking.eventCenter).select("venueName coOrganisers").session(session).lean();
+      const guestLabel = booking.guestDetails?.fullName || "A guest";
+      const venueLabel = venueDoc?.venueName || "your event center";
       const hostRecipients = [...new Set([booking.organiser, ...(venueDoc?.coOrganisers || [])].filter(Boolean).map(String))]
         .filter(r => r !== String(booking.buyer));
       for (const recipient of hostRecipients) {
         notices.push({
           key: `venue-${mode}:${id}:${recipient}`,
           recipient,
-          type: "BOOKING_CANCELLED",
+          type: mode === "expire" ? "BOOKING_EXPIRED" : "BOOKING_CANCELLED",
+          targetRole: "organiser",
           title: mode === "withdraw" ? "Booking request withdrawn" : "Booking request expired",
           message: mode === "withdraw"
-            ? "The guest withdrew their pending booking request. The held dates have been released."
-            : "A pending booking request expired before approval. The held dates have been released.",
-          data: { screen: "VenueBookingOperations", bookingId: String(id), ticketId: String(id), venueId: String(booking.eventCenter) },
+            ? `${guestLabel} withdrew their pending booking request for ${venueLabel}. The held dates have been released.`
+            : `${guestLabel}'s booking request for ${venueLabel} expired before approval. The held dates have been released.`,
+          data: { screen: "VenueBookingOperations", bookingId: String(id), ticketId: String(id), venueId: String(booking.eventCenter), targetRole: "organiser" },
         });
       }
     }
@@ -185,6 +197,7 @@ async function archiveVenue(id, actor) {
     const venue = await Venue.findById(id).session(session);
     if (!venue) throw fail("Venue not found.", 404);
     if (String(venue.createdBy) !== String(actor)) throw fail("Only the owner can remove this listing.", 403);
+    if (venue.legalHold?.active) throw fail("This venue is under an active legal hold and cannot be archived.", 409);
     if (await Booking.exists({ eventCenter: id, $or: [{ status: { $in: ["ACTIVE", "CONFIRMED", "PENDING_REVIEW"] } }, { paymentStatus: "FAILED_REFUND" }, { paymentResolutionRequired: true }, { "refund.state": { $in: ["QUEUED", "SUBMITTING", "PENDING", "NEEDS_ATTENTION"] } }] }).session(session)) throw fail("Resolve outstanding bookings and refunds before removing this venue.", 409);
     if (await require("../models/client/eventCenterRefund.schema").exists({ eventCenterId: id, status: { $ne: "CONFIRMED_BY_BUYER" } }).session(session))
       throw fail("Resolve outstanding direct refunds before removing this venue.", 409);
@@ -208,6 +221,16 @@ async function archiveVenue(id, actor) {
     venue.status = "UNLISTED";
     venue.archivedAt = new Date();
     await venue.save({ session });
+    const { recordVenueActivity } = require("./recordAudit.service");
+    await recordVenueActivity({
+      eventCenter: venue._id,
+      venueDoc: venue,
+      action: "VENUE_ARCHIVED",
+      actorId: actor,
+      actorRole: "ORGANISER",
+      summary: `Archived venue "${venue.venueName}"`,
+      session,
+    });
     return venue;
   });
 }

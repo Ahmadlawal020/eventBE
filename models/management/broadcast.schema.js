@@ -4,7 +4,7 @@ const schema = new mongoose.Schema(
     requestId: { type: String, required: true },
     sentBy: {
       type: mongoose.Schema.Types.ObjectId,
-      ref: "User",
+      ref: "Staff",
       required: true,
     },
     title: { type: String, required: true, maxlength: 160 },

@@ -397,18 +397,19 @@ exports.staffCancelTicket = async (req, res) => {
       message: outcome.reviewRequired ? "Refund review requested. The paid ticket remains valid until finance approves the void." : "Ticket successfully cancelled.",
       data: outcome.ticket,
     });
-    if (outcome.reviewRequired) return;
 
-    // Log activity (fire-and-forget)
+    // Log activity for both free cancellations and paid void review requests
     const cancelEventDoc = await Event.findById(ticket.eventId).select("createdBy").lean();
     if (cancelEventDoc) {
       logActivity(
         staffId,
         cancelEventDoc.createdBy,
         "TASK_COMPLETE",
-        "Ticket Cancelled",
-        `Cancelled ticket ${ticket.ticketNumber} (${ticket.ticketName})`,
-        { ticketId: ticket._id, eventId: ticket.eventId }
+        outcome.reviewRequired ? "Ticket Void Requested" : "Ticket Cancelled",
+        outcome.reviewRequired
+          ? `Requested finance void review for paid ticket ${ticket.ticketNumber} (${ticket.ticketName})`
+          : `Cancelled ticket ${ticket.ticketNumber} (${ticket.ticketName})`,
+        { ticketId: ticket._id, eventId: ticket.eventId, reviewRequired: outcome.reviewRequired }
       );
     }
   } catch (error) {

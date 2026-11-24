@@ -58,6 +58,15 @@ async function checkInEventTicket({
       { new: true, session },
     );
     assertEntryOpen(event);
+    const now = new Date();
+    const { resolveActorContext, recordEventActivity } = require("./recordAudit.service");
+    const actorCtx = await resolveActorContext({
+      actorId: actor,
+      listing: event,
+      listingType: "Event",
+      listingId: eventId,
+      session,
+    });
     const ticket = await Ticket.findOneAndUpdate(
       {
         eventId,
@@ -65,24 +74,55 @@ async function checkInEventTicket({
         ...(ticketNumber ? { ticketNumber } : {}),
         status: "UNREDEEMED", refundHold: { $ne: true },
         $and: [{ $or: [
-          { "validSchedule.to": { $gt: new Date() } },
-          { "validSchedule.to": null, "eventSnapshot.schedule.endDate": { $gt: new Date() } },
+          { "validSchedule.to": { $gt: now } },
+          { "validSchedule.to": null, "eventSnapshot.schedule.endDate": { $gt: now } },
         ] }],
         ...require("./eventOccurrence.service").occurrenceFilter(event.occurrence || 0),
       },
       {
         $set: {
           status: "REDEEMED",
-          redeemedAt: new Date(),
+          redeemedAt: now,
           redeemedBy: actor,
           "checkIn.isCheckedIn": true,
-          "checkIn.checkedInAt": new Date(),
+          "checkIn.checkedInAt": now,
           "checkIn.checkedInBy": actor,
           "checkIn.method": method,
+        },
+        $push: {
+          checkInHistory: {
+            action: "CHECKED_IN",
+            actor,
+            actorRole: actorCtx.actorRole,
+            actorSnapshot: actorCtx.actorSnapshot,
+            method,
+            at: now,
+          },
         },
       },
       { new: true, session },
     ).populate("owner", "firstName surname email");
+
+    if (ticket) {
+      const guestLabel =
+        ticket.guestDetails?.fullName ||
+        (ticket.owner
+          ? `${ticket.owner.firstName || ""} ${ticket.owner.surname || ""}`.trim()
+          : "Guest");
+      await recordEventActivity({
+        event: event._id,
+        eventDoc: event,
+        action: "TICKET_CHECKED_IN",
+        actorId: actor,
+        actorRole: actorCtx.actorRole,
+        summary: `Checked in ${guestLabel} (${ticket.ticketName}) via ${method}`,
+        ticketNumber: ticket.ticketNumber,
+        tierName: ticket.ticketName,
+        guestName: guestLabel,
+        metadata: { method, ticketId: ticket._id },
+        session,
+      });
+    }
     return ticket;
   });
 }

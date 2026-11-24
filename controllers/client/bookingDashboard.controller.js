@@ -333,25 +333,31 @@ const getOrganiserBookingStats = async (req, res) => {
       return null;
     };
 
-    const pendingRequestsList = pendingRequests.map((t) => ({
-      bookingId: String(t._id),
-      guestName: t.guestDetails?.fullName || (t.buyer ? `${t.buyer.firstName} ${t.buyer.surname}` : ""),
-      guestEmail: t.guestDetails?.email || t.buyer?.email || "",
-      guestImage: extractAvatar(t.buyer),
-      venueName: t.eventCenter?.venueName || "",
-      venueId: t.eventCenter?._id || t.eventCenter,
-      selectedDates: t.selectedDates || [],
-      bookingUnit: t.bookingUnit,
-      duration: t.duration,
-      totalPrice: t.totalPrice,
-      subtotalPrice: t.subtotalPrice,
-      organiserPayoutAmount:
-        t.organiserPayoutAmount ??
-        t.subtotalPrice?.amount ??
-        Math.max(0, Number(t.totalPrice?.amount || 0) - Number(t.platformFeeAmount || 0)),
-      reviewDeadline: t.reviewDeadline,
-      createdAt: t.createdAt,
-    }));
+    const financeSet = new Set((financeVenueIds || []).map((id) => String(id)));
+    const pendingRequestsList = pendingRequests.map((t) => {
+      const vId = String(t.eventCenter?._id || t.eventCenter || "");
+      const allowFin = financeSet.has(vId);
+      return {
+        bookingId: String(t._id),
+        guestName: t.guestDetails?.fullName || (t.buyer ? `${t.buyer.firstName} ${t.buyer.surname}` : ""),
+        guestEmail: t.guestDetails?.email || t.buyer?.email || "",
+        guestImage: extractAvatar(t.buyer),
+        venueName: t.eventCenter?.venueName || "",
+        venueId: t.eventCenter?._id || t.eventCenter,
+        selectedDates: t.selectedDates || [],
+        bookingUnit: t.bookingUnit,
+        duration: t.duration,
+        totalPrice: allowFin ? t.totalPrice : undefined,
+        subtotalPrice: allowFin ? t.subtotalPrice : undefined,
+        organiserPayoutAmount: allowFin
+          ? t.organiserPayoutAmount ??
+            t.subtotalPrice?.amount ??
+            Math.max(0, Number(t.totalPrice?.amount || 0) - Number(t.platformFeeAmount || 0))
+          : undefined,
+        reviewDeadline: t.reviewDeadline,
+        createdAt: t.createdAt,
+      };
+    });
 
     const pendingRescheduleList = pendingReschedules.map((t) => ({
       bookingId: String(t._id),
@@ -381,7 +387,6 @@ const getOrganiserBookingStats = async (req, res) => {
         rescheduleAdjustment: true,
       })
         .sort({ updatedAt: -1 })
-        .limit(30)
         .lean();
 
       if (opsRecords.length > 0) {
@@ -415,6 +420,7 @@ const getOrganiserBookingStats = async (req, res) => {
                   accountName: record.refundAccount.accountName || "",
                   accountNumber: record.refundAccount.accountNumber || "",
                   bankCode: record.refundAccount.bankCode || "",
+                  bankName: record.refundAccount.bankName || "",
                 }
               : null,
             updatedAt: record.updatedAt,
@@ -609,21 +615,37 @@ const getSingleVenueBookingStats = async (req, res) => {
       return { ...b, ...balanceFields };
     });
 
-    const refundRecords = hasFinancePerm ? await require("../../models/client/eventCenterRefund.schema")
-      .find({ eventCenterId: venue._id }).select("amountMinor currency markedPaidAt status").lean() : [];
+    const [refundRecords, venueExpenses] = hasFinancePerm
+      ? await Promise.all([
+          require("../../models/client/eventCenterRefund.schema")
+            .find({ eventCenterId: venue._id })
+            .select("amountMinor currency markedPaidAt status")
+            .lean(),
+          require("../../models/client/organiserExpense.schema")
+            .find({ listingType: "EventCenter", listingId: venue._id, isDeleted: false })
+            .select("amountMinor currency")
+            .lean(),
+        ])
+      : [[], []];
     if (hasFinancePerm) {
       const adjustments = opsRecords.filter((r) => r.rescheduleAdjustment);
       for (const booking of platformBookings) booking.rescheduleLedger = adjustments.find(a => a.bookingId === String(booking._id));
     }
     const financeRows = hasFinancePerm ? require("../../services/venueMoney.service").venueMoney(platformBookings, refundRecords, manualBookings) : [];
     for (const booking of platformBookings) delete booking.rescheduleLedger;
+    const totalExpenses = hasFinancePerm
+      ? venueExpenses.reduce((sum, e) => sum + (e.amountMinor || 0), 0) / 100
+      : null;
+    const singleRevenue = hasFinancePerm && financeRows.length === 1 ? financeRows[0].netReceipts : null;
     // Aggregate stats for this specific venue
     const stats = {
       total: bookings.length,
       active: bookings.filter(b => b.status === 'ACTIVE' || b.status === 'CONFIRMED').length,
       pendingReview: bookings.filter(b => b.status === 'PENDING_REVIEW').length,
       checkedIn: bookings.filter(b => b.attendance.summary.attended > 0).length,
-      revenue: hasFinancePerm && financeRows.length === 1 ? financeRows[0].netReceipts : null,
+      revenue: singleRevenue,
+      totalExpenses,
+      netProfit: singleRevenue !== null && totalExpenses !== null ? Number((singleRevenue - totalExpenses).toFixed(2)) : null,
       moneyByCurrency: financeRows,
     };
 
@@ -642,7 +664,50 @@ const getSingleVenueBookingStats = async (req, res) => {
   }
 };
 
+const getVenueActivities = async (req, res) => {
+  const { venueId } = req.params;
+  try {
+    if (!mongoose.Types.ObjectId.isValid(venueId)) {
+      return res.status(400).json({ success: false, message: "Invalid venue ID" });
+    }
+    const venue = await EventCenter.findById(venueId).select("_id venueName createdBy coOrganisers staff").lean();
+    if (!venue) {
+      return res.status(404).json({ success: false, message: "Venue not found" });
+    }
+    const { hasVenuePermission } = require("../../services/venueAccess.service");
+    const canView = await hasVenuePermission(req.user.id, venue, [
+      "MANAGE_LISTING",
+      "MANAGE_CALENDAR",
+      "MANAGE_BOOKINGS",
+      "VIEW_CALENDAR",
+      "VIEW_FINANCES",
+    ]);
+    if (!canView) {
+      return res.status(403).json({ success: false, message: "Not authorized to view venue activity" });
+    }
+    const { getUnifiedOrganiserActivities } = require("../../services/recordAudit.service");
+    const result = await getUnifiedOrganiserActivities({
+      userId: req.user.id,
+      listingType: "EventCenter",
+      listingId: venueId,
+      category: req.query.category || "ALL",
+      search: req.query.search || "",
+      page: req.query.page || 1,
+      limit: req.query.limit || 40,
+    });
+    res.status(200).json({
+      success: true,
+      data: result.items,
+      pagination: result.pagination,
+    });
+  } catch (error) {
+    console.error("[GET VENUE ACTIVITIES ERROR]", error);
+    res.status(500).json({ success: false, message: "Server error fetching venue activity" });
+  }
+};
+
 module.exports = {
   getOrganiserBookingStats,
   getSingleVenueBookingStats,
+  getVenueActivities,
 };

@@ -210,6 +210,17 @@ const createTicket = async (req, res) => {
       // Persist immutable checkout details before contacting the payment provider.
       const pending = await require("../../services/venueCheckout.service").reserveVenueCheckout(eventCenterId, eventCenter.updatedAt, {
         buyer: buyerId, organiser: eventCenter.createdBy, guestDetails: { fullName, phoneNumber, email }, selectedDates: quote.selectedDates,
+        venueSnapshot: {
+          venueName: eventCenter.venueName || "",
+          coverImage: eventCenter.images?.[0]?.url || "",
+          location: {
+            addressString: eventCenter.location?.addressString || "",
+            city: eventCenter.location?.city || "",
+            state: eventCenter.location?.state || "",
+            country: eventCenter.location?.country || "",
+          },
+          venueRules: Array.isArray(eventCenter.venueRules) ? [...eventCenter.venueRules] : [],
+        },
         bookingUnit, duration: quote.duration, ...bookingPricing, paymentReference: reference, paymentStatus: "PENDING",
         checkoutSnapshotVersion: 1, checkoutSubaccount: isReviewMode ? undefined : owner.vendorAccountCode,
         bookingMode: isReviewMode ? "REVIEW" : "INSTANT", payoutDestination: isReviewMode ? owner.bankDetails : undefined,
@@ -515,8 +526,15 @@ const declineBooking = async (req, res) => {
     if (!ticket) return res.status(404).json({ success: false, message: "Booking not found." });
     const venue = await EventCenter.findById(ticket.eventCenter).select("createdBy coOrganisers").lean();
     const isOwner = String(ticket.organiser) === req.user.id;
-    const isCoOrganiser = (venue?.coOrganisers || []).some((c) => String(c) === req.user.id);
-    if (!isOwner && !isCoOrganiser) return res.status(403).json({ success: false, message: "Not authorized to decline this booking." });
+    const CoOrganiserInvitation = require("../../models/client/coOrganiserInvitation.schema");
+    const hasCoOrgManageAccess = !isOwner && Boolean(venue && await CoOrganiserInvitation.exists({
+      coOrganiser: req.user.id,
+      host: venue.createdBy || ticket.organiser,
+      status: "ACCEPTED",
+      "listings.listingId": venue._id,
+      permissions: { $in: ["MANAGE_BOOKINGS", "ALL_ACCESS"] },
+    }));
+    if (!isOwner && !hasCoOrgManageAccess) return res.status(403).json({ success: false, message: "Not authorized to decline this booking." });
     const updated = await require("../../services/venueLifecycle.service").cancelVenueBooking(ticket._id, { actor: req.user.id, mode: "decline", reason: req.body.reason });
     return res.json({ success: true, message: "Booking declined. Any refund is tracked separately.", data: updated });
   } catch (error) {

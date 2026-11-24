@@ -79,6 +79,15 @@ router.post("/venue-payouts/:id", verifyAdmin, async (req, res) => {
       payout.leaseUntil = new Date(0);
       payout.leaseToken = undefined;
       if (["FAILED", "NEEDS_ATTENTION"].includes(previousValue.status)) {
+        payout.attemptHistory = payout.attemptHistory || [];
+        payout.attemptHistory.push({
+          reference: payout.reference,
+          status: previousValue.status,
+          providerStatus: previousValue.providerStatus,
+          lastError: previousValue.lastError,
+          recordedAt: new Date(),
+          actor: req.user.id,
+        });
         payout.reference = `venue-${payout.booking}-r${Date.now().toString(36)}`;
       }
       await payout.save();
@@ -118,6 +127,7 @@ router.post("/venue-payouts/:id", verifyAdmin, async (req, res) => {
       previousValue,
       newValue: { status: updated.status, lastError: updated.lastError, providerStatus: updated.providerStatus },
       metadata: { bookingId: payout.booking, amountMinor: payout.amountMinor, currency: payout.currency, settlementReference, notes },
+      ipAddress: req.ip,
     }]);
     return res.json({ success: true, data: updated });
   } catch (error) {

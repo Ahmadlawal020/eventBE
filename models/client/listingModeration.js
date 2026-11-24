@@ -7,13 +7,13 @@ module.exports = function listingModeration(schema) {
       status: { type: String, enum: ["PENDING", "APPROVED", ...BLOCKED], default: "PENDING" },
       reason: { type: String, maxlength: 2000 },
       reviewedAt: Date,
-      reviewedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+      reviewedBy: { type: mongoose.Schema.Types.ObjectId, ref: "Staff" },
       history: [{
         decision: String,
         reason: String,
         previousStatus: String,
         listingStatus: String,
-        reviewer: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+        reviewer: { type: mongoose.Schema.Types.ObjectId, ref: "Staff" },
         createdAt: { type: Date, default: Date.now },
       }],
     },
@@ -25,7 +25,7 @@ module.exports = function listingModeration(schema) {
     const update = this.getUpdate() || {};
     const values = { ...update, ...update.$set };
     if (values.status && values.status !== "UNLISTED" &&
-        !["APPROVED", "UNLISTED", "CANCELLED"].includes(values["moderation.status"])) {
+      !["APPROVED", "UNLISTED", "CANCELLED"].includes(values["moderation.status"])) {
       this.where({ "moderation.status": { $nin: BLOCKED } });
     }
   });

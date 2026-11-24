@@ -96,7 +96,7 @@ const inviteCoOrganiser = async (req, res) => {
       }
     }
 
-    // Create the invitation
+    // Create the invitation with initial permissionHistory record
     const invitation = await CoOrganiserInvitation.create({
       host: hostId,
       coOrganiserEmail: coOrganiserEmail.toLowerCase(),
@@ -104,7 +104,42 @@ const inviteCoOrganiser = async (req, res) => {
       listings,
       permissions,
       status: "PENDING",
+      permissionHistory: [
+        {
+          action: "INVITED",
+          permissions,
+          listings: listings.map((l) => ({ listingId: l.listingId, listingType: l.listingType })),
+          actor: hostId,
+          actorRole: "ORGANISER",
+          at: new Date(),
+        },
+      ],
     });
+
+    const { recordEventActivity, recordVenueActivity } = require("../../services/recordAudit.service");
+    for (const item of listings) {
+      if (item.listingType === "Event") {
+        recordEventActivity({
+          event: item.listingId,
+          action: "TEAM_UPDATED",
+          actorId: hostId,
+          actorRole: "ORGANISER",
+          summary: `Invited ${coOrganiserEmail.toLowerCase()} as co-organiser`,
+          newValue: { permissions },
+          req,
+        }).catch(() => {});
+      } else if (item.listingType === "EventCenter") {
+        recordVenueActivity({
+          eventCenter: item.listingId,
+          action: "TEAM_UPDATED",
+          actorId: hostId,
+          actorRole: "ORGANISER",
+          summary: `Invited ${coOrganiserEmail.toLowerCase()} as co-organiser`,
+          newValue: { permissions },
+          req,
+        }).catch(() => {});
+      }
+    }
 
     if (coOrganiser) {
       const hostName = `${hostUser?.firstName || ""} ${hostUser?.surname || ""}`.trim() || "A host";
@@ -203,7 +238,20 @@ const respondToInvitation = async (req, res) => {
 
     const invitation = await CoOrganiserInvitation.findOneAndUpdate(
       { _id: id, coOrganiser: userId, status: "PENDING" },
-      { status: action },
+      {
+        $set: {
+          status: action,
+          ...(action === "ACCEPTED" ? { acceptedAt: new Date() } : {}),
+        },
+        $push: {
+          permissionHistory: {
+            action,
+            actor: userId,
+            actorRole: "CO_ORGANISER",
+            at: new Date(),
+          },
+        },
+      },
       { new: true }
     );
 
@@ -330,7 +378,7 @@ const removeCoOrganiser = async (req, res) => {
       await EventCenter.findByIdAndUpdate(listingId, { $pull: { coOrganisers: coOrganiserId } });
     }
 
-    // Update invitation status: remove listing from invitation, set to DECLINED only if no listings left
+    // Preserve non-destructive authorization history (REMOVED / LEFT instead of falsifying DECLINED)
     const invitation = await CoOrganiserInvitation.findOne({
       coOrganiser: coOrganiserId,
       "listings.listingId": listingId,
@@ -338,15 +386,59 @@ const removeCoOrganiser = async (req, res) => {
     });
 
     if (invitation) {
+      const now = new Date();
+      const prevListings = (invitation.listings || []).map((l) => ({
+        listingId: l.listingId,
+        listingType: l.listingType,
+      }));
+      invitation.permissionHistory = invitation.permissionHistory || [];
+      invitation.permissionHistory.push({
+        action: isRemovingSelf ? "LEFT" : "LISTING_REMOVED",
+        permissions: [...(invitation.permissions || [])],
+        listings: prevListings,
+        actor: hostId,
+        actorRole: isRemovingSelf ? "CO_ORGANISER" : "ORGANISER",
+        reason: isRemovingSelf ? "Co-organiser left listing" : "Removed by organiser",
+        at: now,
+      });
+
       if (invitation.listings.length > 1) {
         invitation.listings = invitation.listings.filter(
           item => item.listingId.toString() !== listingId.toString()
         );
         await invitation.save();
       } else {
-        invitation.status = "DECLINED";
+        invitation.status = isRemovingSelf ? "LEFT" : "REMOVED";
+        if (isRemovingSelf) invitation.leftAt = now;
+        else {
+          invitation.revokedAt = now;
+          invitation.revokedBy = hostId;
+        }
         await invitation.save();
       }
+    }
+
+    const { recordEventActivity, recordVenueActivity } = require("../../services/recordAudit.service");
+    if (listingType === "Event") {
+      recordEventActivity({
+        event: listingId,
+        action: "TEAM_UPDATED",
+        actorId: hostId,
+        actorRole: isRemovingSelf ? "CO_ORGANISER" : "ORGANISER",
+        summary: isRemovingSelf ? "Co-organiser left event" : "Removed co-organiser from event",
+        metadata: { coOrganiserId },
+        req,
+      }).catch(() => {});
+    } else {
+      recordVenueActivity({
+        eventCenter: listingId,
+        action: "TEAM_UPDATED",
+        actorId: hostId,
+        actorRole: isRemovingSelf ? "CO_ORGANISER" : "ORGANISER",
+        summary: isRemovingSelf ? "Co-organiser left event center" : "Removed co-organiser from event center",
+        metadata: { coOrganiserId },
+        req,
+      }).catch(() => {});
     }
 
     res.json({
@@ -372,19 +464,93 @@ const updateCoOrganiserPermissions = async (req, res) => {
     }
 
     // Find the active invitation for this co-organiser and listing
-    const invitation = await CoOrganiserInvitation.findOneAndUpdate(
-      { 
-        host: hostId, 
-        coOrganiser: coOrganiserId, 
-        "listings.listingId": listingId,
-        status: "ACCEPTED" 
-      },
-      { permissions },
-      { new: true }
-    );
+    const existingInvitation = await CoOrganiserInvitation.findOne({
+      host: hostId,
+      coOrganiser: coOrganiserId,
+      "listings.listingId": listingId,
+      status: "ACCEPTED",
+    });
 
-    if (!invitation) {
+    if (!existingInvitation) {
       return res.status(404).json({ success: false, message: "Active invitation not found" });
+    }
+
+    const now = new Date();
+    const prevPermissions = [...(existingInvitation.permissions || [])];
+    const targetEntry = existingInvitation.listings.find(
+      (l) => String(l.listingId) === String(listingId)
+    );
+    const listingType = targetEntry?.listingType || "Event";
+
+    let invitation;
+    if (existingInvitation.listings.length > 1) {
+      // Split this listing into its own invitation record so permission edits stay scoped to listingId
+      existingInvitation.listings = existingInvitation.listings.filter(
+        (l) => String(l.listingId) !== String(listingId)
+      );
+      await existingInvitation.save();
+
+      invitation = await CoOrganiserInvitation.create({
+        host: hostId,
+        coOrganiserEmail: existingInvitation.coOrganiserEmail,
+        coOrganiser: existingInvitation.coOrganiser,
+        listings: [{ listingId, listingType }],
+        permissions,
+        status: "ACCEPTED",
+        acceptedAt: existingInvitation.acceptedAt || existingInvitation.createdAt || now,
+        permissionHistory: [
+          ...(existingInvitation.permissionHistory || []),
+          {
+            action: "PERMISSIONS_UPDATED",
+            permissions,
+            listings: [{ listingId, listingType }],
+            actor: hostId,
+            actorRole: "ORGANISER",
+            reason: `Scoped permissions updated from [${prevPermissions.join(", ")}]`,
+            at: now,
+          },
+        ],
+      });
+    } else {
+      existingInvitation.permissions = permissions;
+      existingInvitation.permissionHistory = existingInvitation.permissionHistory || [];
+      existingInvitation.permissionHistory.push({
+        action: "PERMISSIONS_UPDATED",
+        permissions,
+        listings: [{ listingId, listingType }],
+        actor: hostId,
+        actorRole: "ORGANISER",
+        reason: `Updated from [${prevPermissions.join(", ")}]`,
+        at: now,
+      });
+      invitation = await existingInvitation.save();
+    }
+
+    const { recordEventActivity, recordVenueActivity } = require("../../services/recordAudit.service");
+    if (listingType === "Event") {
+      recordEventActivity({
+        event: listingId,
+        action: "TEAM_UPDATED",
+        actorId: hostId,
+        actorRole: "ORGANISER",
+        summary: "Updated co-organiser permissions",
+        previousValue: { permissions: prevPermissions },
+        newValue: { permissions },
+        metadata: { coOrganiserId },
+        req,
+      }).catch(() => {});
+    } else {
+      recordVenueActivity({
+        eventCenter: listingId,
+        action: "TEAM_UPDATED",
+        actorId: hostId,
+        actorRole: "ORGANISER",
+        summary: "Updated co-organiser permissions",
+        previousValue: { permissions: prevPermissions },
+        newValue: { permissions },
+        metadata: { coOrganiserId },
+        req,
+      }).catch(() => {});
     }
 
     res.json({
@@ -406,18 +572,34 @@ const cancelInvitation = async (req, res) => {
     const { id } = req.params;
     const hostId = req.user.id;
 
-    const invitation = await CoOrganiserInvitation.findOneAndDelete({
-      _id: id,
-      host: hostId,
-      status: "PENDING"
-    });
+    const invitation = await CoOrganiserInvitation.findOneAndUpdate(
+      {
+        _id: id,
+        host: hostId,
+        status: "PENDING",
+      },
+      {
+        $set: {
+          status: "CANCELLED",
+          revokedAt: new Date(),
+          revokedBy: hostId,
+        },
+        $push: {
+          permissionHistory: {
+            action: "CANCELLED",
+            actor: hostId,
+            actorRole: "ORGANISER",
+            reason: "Cancelled pending co-organiser invitation",
+            at: new Date(),
+          },
+        },
+      },
+      { new: true }
+    );
 
     if (!invitation) {
       return res.status(404).json({ success: false, message: "Pending invitation not found" });
     }
-
-    // Proactively clean up notification reference
-    await Notification.deleteMany({ referenceId: id });
 
     res.json({
       success: true,

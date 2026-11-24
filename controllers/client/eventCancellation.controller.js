@@ -81,6 +81,23 @@ async function cancelEvent(req, res) {
       const refundBuyers = bookings.filter((booking) => booking.buyer).map((booking) => String(booking.buyer));
       const recipients = [...new Set([...ticketOwners.map(String), ...refundBuyers])];
       await queueNotices(cancellationNotices(event, recipients), session);
+      let recordEventActivity = null;
+      try {
+        ({ recordEventActivity } = require("../../services/recordAudit.service"));
+      } catch (_) {}
+      if (typeof recordEventActivity === "function") {
+        await recordEventActivity({
+          event: event._id,
+          eventDoc: event,
+          action: "EVENT_CANCELLED",
+          actorId: req.user.id,
+          summary: `Cancelled event "${event.title}" (${refundable.length} paid order(s))`,
+          reason: message.trim(),
+          metadata: { paidOrders: refundable.length, refundDueAt: dueAt },
+          req,
+          session,
+        });
+      }
       return { event, dueAt, paidOrders: refundable.length, recipients };
     });
 

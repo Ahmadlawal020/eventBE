@@ -4,12 +4,16 @@ const minor = amount => Math.round(Number(amount || 0) * 100);
 function paymentSummary(booking, record = {}) {
   const totalMinor = minor(record.agreedPrice?.amount ?? booking.rescheduledPrice?.amount ?? booking.totalPrice?.amount);
   const openingPaidMinor = record.openingPaidMinor ?? (booking.paymentStatus === "COMPLETED" ? minor(booking.totalPrice?.amount) : minor(booking.depositAmount));
-  let paidMinor = openingPaidMinor, securityMinor = 0;
+  let paidMinor = openingPaidMinor, securityMinor = 0, securityForfeitedMinor = 0;
   for (const payment of record.payments || []) {
     if (payment.kind === "PAYMENT") paidMinor += payment.amountMinor;
     if (payment.kind === "REFUND") paidMinor -= payment.amountMinor;
     if (payment.kind === "SECURITY_DEPOSIT") securityMinor += payment.amountMinor;
     if (payment.kind === "SECURITY_RETURN") securityMinor -= payment.amountMinor;
+    if (payment.kind === "SECURITY_FORFEIT") {
+      securityMinor -= payment.amountMinor;
+      securityForfeitedMinor += payment.amountMinor;
+    }
   }
   const balanceMinor = booking.status === "CANCELLED" ? 0 : Math.max(0, totalMinor - paidMinor);
   const isManual = booking.bookingType === "MANUAL" || String(booking._id || booking.bookingId || "").startsWith("manual-");
@@ -23,9 +27,11 @@ function paymentSummary(booking, record = {}) {
   const platformFeeMinor = basePlatformFeeMinor + (isManual ? 0 : Number(record.rescheduleBuyerFeesMinor || 0));
   const organiserTotalMinor = Math.max(0, totalMinor - platformFeeMinor);
   const organiserPaidMinor = Math.max(0, paidMinor - (booking.paymentStatus === "COMPLETED" || record.openingPaidMinor != null ? platformFeeMinor : 0));
-  return { totalMinor, paidMinor, balanceMinor, refundDueMinor: booking.status === "CANCELLED" ? paidMinor : Math.max(0, paidMinor - totalMinor), securityMinor, openingPaidMinor,
+  return {
+    totalMinor, paidMinor, balanceMinor, refundDueMinor: booking.status === "CANCELLED" ? paidMinor : Math.max(0, paidMinor - totalMinor), securityMinor, securityForfeitedMinor, openingPaidMinor,
     organiserTotalMinor, organiserPaidMinor, platformFeeMinor,
-    currency: booking.totalPrice?.currency || "NGN", overdue: booking.status !== "CANCELLED" && balanceMinor > 0 && !!record.paymentDueDate && dayOf(record.paymentDueDate) < dayOf(new Date()) };
+    currency: booking.totalPrice?.currency || "NGN", overdue: booking.status !== "CANCELLED" && balanceMinor > 0 && !!record.paymentDueDate && dayOf(record.paymentDueDate) < dayOf(new Date())
+  };
 }
 function applyOperation(booking, record, payload, actor, now = new Date()) {
   const next = JSON.parse(JSON.stringify(record));
@@ -50,7 +56,7 @@ function applyOperation(booking, record, payload, actor, now = new Date()) {
     if (booking.bookingType !== "MANUAL" && (!record.rescheduleAdjustment || booking.status === "CANCELLED")) fail(400, "Use the online refund workflow for this booking.");
     if (!/^[a-zA-Z0-9-]{8,100}$/.test(payload.id || "") || !reason) fail(400, "A refund key and reason are required.");
     if (next.refunds.some(r => r.id === payload.id)) return record;
-    const amountMinor = minor(payload.amount), available = (record.rescheduleAdjustment && booking.status !== "CANCELLED" ? paymentSummary(booking, next).refundDueMinor : paymentSummary(booking, next).paidMinor) - next.refunds.filter(r => r.status === "APPROVED").reduce((n,r) => n + r.amountMinor, 0);
+    const amountMinor = minor(payload.amount), available = (record.rescheduleAdjustment && booking.status !== "CANCELLED" ? paymentSummary(booking, next).refundDueMinor : paymentSummary(booking, next).paidMinor) - next.refunds.filter(r => r.status === "APPROVED").reduce((n, r) => n + r.amountMinor, 0);
     if (!Number.isSafeInteger(amountMinor) || amountMinor <= 0 || amountMinor > available) fail(400, "Approval exceeds unallocated collections.");
     next.refunds.push({ id: payload.id, amountMinor, reason, status: "APPROVED", approvedAt: now, approvedBy: actor });
   } else if (payload.action === "REFUND_CONFIRM") {
@@ -64,34 +70,44 @@ function applyOperation(booking, record, payload, actor, now = new Date()) {
     const { kind, id, method } = payload;
     if (typeof id !== "string" || !/^[a-zA-Z0-9-]{8,100}$/.test(id)) fail(400, "A payment reference key is required.");
     if (next.payments.some(entry => entry.id === id)) return record;
-    if (!["PAYMENT", "REFUND", "SECURITY_DEPOSIT", "SECURITY_RETURN"].includes(kind)) fail(400, "Invalid payment type.");
+    if (!["PAYMENT", "REFUND", "SECURITY_DEPOSIT", "SECURITY_RETURN", "SECURITY_FORFEIT"].includes(kind)) fail(400, "Invalid payment type.");
     if (["PAYMENT", "REFUND"].includes(kind) && booking.bookingType !== "MANUAL" && !record.rescheduleAdjustment) fail(400, "Online booking payments and refunds are managed by the payment service.");
     if (record.rescheduleAdjustment && ["PAYMENT", "REFUND"].includes(kind) && !String(payload.reference || "").trim()) fail(400, "Enter the receipt or transfer reference.");
     if (record.rescheduleAdjustment && booking.bookingType !== "MANUAL" && booking.status === "CANCELLED" && kind === "REFUND") fail(409, "Use the cancellation refund workflow.");
     if (kind === "PAYMENT" && booking.status === "CANCELLED") fail(400, "Cannot collect payment for a cancelled booking.");
-    if (!["CASH", "BANK_TRANSFER", "POS", "OTHER"].includes(method)) fail(400, "Choose a payment method.");
+    const resolvedMethod = kind === "SECURITY_FORFEIT" ? (method || "OTHER") : method;
+    if (!["CASH", "BANK_TRANSFER", "POS", "OTHER"].includes(resolvedMethod)) fail(400, "Choose a payment method.");
     const amountMinor = minor(payload.amount);
     if (!Number.isSafeInteger(amountMinor) || amountMinor <= 0) fail(400, "Enter a positive payment amount.");
     const summary = paymentSummary(booking, next);
     if (kind === "PAYMENT" && amountMinor > summary.balanceMinor) fail(400, "Payment exceeds the outstanding balance.");
     if (kind === "REFUND" && amountMinor > summary.paidMinor) fail(400, "Refund exceeds recorded payments.");
-    if (kind === "SECURITY_RETURN" && amountMinor > summary.securityMinor) fail(400, "Return exceeds the security deposit held.");
-    if (["REFUND", "SECURITY_RETURN"].includes(kind) && !reason) fail(400, "A reason is required for a refund or deposit return.");
+    if (["SECURITY_RETURN", "SECURITY_FORFEIT"].includes(kind) && amountMinor > summary.securityMinor) fail(400, "Amount exceeds the security deposit held.");
+    if (["REFUND", "SECURITY_RETURN", "SECURITY_FORFEIT"].includes(kind) && !reason) fail(400, "A reason is required for a refund, deposit return, or deposit deduction.");
     if (kind === "REFUND") {
       const refund = next.refunds.find(r => r.id === payload.refundId);
       if (!refund || refund.status !== "APPROVED" || refund.amountMinor !== amountMinor) fail(409, "Approve this refund installment before recording it as sent.");
-      if (!refund.settlement?.id || refund.settlement.method !== method || !refund.receipt?.publicId || refund.receipt.settlementId !== refund.settlement.id) fail(409, "Prepare the refund account and upload proof of this payment before marking it sent.");
+      if (!refund.settlement?.id || refund.settlement.method !== resolvedMethod || !refund.receipt?.publicId || refund.receipt.settlementId !== refund.settlement.id) fail(409, "Prepare the refund account and upload proof of this payment before marking it sent.");
       Object.assign(refund, { status: "SENT", sentAt: now });
     }
-    next.payments.push({ id, kind, refundId: payload.refundId, amountMinor, method, reference: String(payload.reference || "").slice(0, 150), reason, actor, at: now });
+    const cleanReceipt = payload.receipt && typeof payload.receipt === "object"
+      ? {
+        url: String(payload.receipt.url || "").slice(0, 500),
+        publicId: String(payload.receipt.publicId || "").slice(0, 200),
+        uploadedAt: payload.receipt.uploadedAt || now,
+      }
+      : undefined;
+    next.payments.push({ id, kind, refundId: payload.refundId, amountMinor, method: resolvedMethod, reference: String(payload.reference || "").slice(0, 150), reason, ...(cleanReceipt ? { receipt: cleanReceipt } : {}), actor, at: now });
   } else if (payload.action === "HANDOVER") {
     const session = bookingSessions(booking).find(item => item.sessionId === payload.sessionId);
     if (!session || new Date(session.startsAt) > now) fail(400, "Choose a current or past booking session.");
     if (!reason) fail(400, "Add a handover note.");
     if (!Number.isInteger(payload.overtimeMinutes) || payload.overtimeMinutes < 0 || payload.overtimeMinutes > 10080) fail(400, "Enter valid overtime minutes.");
     const previous = next.handovers.find(item => item.sessionId === session.sessionId);
-    const handover = { sessionId: session.sessionId, checkedOutAt: previous?.checkedOutAt || now, cleaned: payload.cleaned === true,
-      damageNotes: String(payload.damageNotes || "").slice(0, 2000), overtimeMinutes: payload.overtimeMinutes, actor };
+    const handover = {
+      sessionId: session.sessionId, checkedOutAt: previous?.checkedOutAt || now, cleaned: payload.cleaned === true,
+      damageNotes: String(payload.damageNotes || "").slice(0, 2000), overtimeMinutes: payload.overtimeMinutes, actor
+    };
     next.handovers = [...next.handovers.filter(item => item.sessionId !== session.sessionId), handover];
   } else fail(400, "Unknown booking action.");
   next.revision = (record.revision || 0) + 1;
@@ -100,8 +116,10 @@ function applyOperation(booking, record, payload, actor, now = new Date()) {
 }
 async function getRecord(venueId, booking, session = null) {
   const record = await require("../models/client/bookingOperations.schema").findById(`${venueId}:${booking._id}`).session(session).lean();
-  return record || { _id: `${venueId}:${booking._id}`, eventCenter: venueId, bookingId: String(booking._id), revision: 0,
-    openingPaidMinor: paymentSummary(booking).paidMinor, payments: [], handovers: [], audit: [] };
+  return record || {
+    _id: `${venueId}:${booking._id}`, eventCenter: venueId, bookingId: String(booking._id), revision: 0,
+    openingPaidMinor: paymentSummary(booking).paidMinor, payments: [], handovers: [], audit: []
+  };
 }
 async function saveOperation(venueId, booking, payload, actor) {
   const Model = require("../models/client/bookingOperations.schema");
@@ -127,7 +145,29 @@ async function saveOperation(venueId, booking, payload, actor) {
     const record = await getRecord(venueId, booking, session);
     if (payload.action === "PAYMENT" && record.payments.some(payment => payment.id === payload.id)) return record;
     if (payload.expectedRevision !== record.revision) fail(409, "Booking details changed. Refresh and try again.");
+    const { resolveActorContext, recordVenueActivity } = require("./recordAudit.service");
+    const actorCtx = await resolveActorContext({
+      actorId: actor,
+      listingType: "EventCenter",
+      listingId: venueId,
+      session,
+    });
     const next = applyOperation(booking, record, payload, actor);
+    const lastAudit = next.audit[next.audit.length - 1];
+    if (lastAudit) {
+      lastAudit.actorRole = actorCtx.actorRole;
+      lastAudit.actorSnapshot = actorCtx.actorSnapshot;
+    }
+    if (payload.action === "PAYMENT" && next.payments.length) {
+      const lastPay = next.payments[next.payments.length - 1];
+      lastPay.actorRole = actorCtx.actorRole;
+      lastPay.actorSnapshot = actorCtx.actorSnapshot;
+    }
+    if (payload.action === "HANDOVER" && next.handovers.length) {
+      const lastHand = next.handovers[next.handovers.length - 1];
+      lastHand.actorRole = actorCtx.actorRole;
+      lastHand.actorSnapshot = actorCtx.actorSnapshot;
+    }
     next.eventCenter = venueId; next._id = record._id;
     const data = { ...next }; delete data._id; delete data.createdAt; delete data.updatedAt; delete data.__v;
     let saved;
@@ -136,6 +176,66 @@ async function saveOperation(venueId, booking, payload, actor) {
       else saved = await Model.findOneAndUpdate({ _id: record._id, revision: record.revision }, { $set: data }, { new: true, runValidators: true, session }).lean();
       if (!saved) fail(409, "Booking details changed. Refresh and try again.");
     } catch (error) { if (error.code === 11000) fail(409, "Booking details changed. Refresh and try again."); throw error; }
+
+    const mongoose = require("mongoose");
+    if (mongoose.connection.readyState === 1) {
+      const guestLabel = booking.guestName || booking.guestDetails?.fullName || record.bookingSnapshot?.guestName || "Guest";
+      const currency = booking.totalPrice?.currency || record.agreedPrice?.currency || "NGN";
+      if (["PAYMENT", "REFUND_APPROVE", "REFUND_CONFIRM"].includes(payload.action)) {
+        const History = require("../models/client/bookingHistory.schema");
+        await History.create([{
+          eventCenter: venueId,
+          ticket: mongoose.Types.ObjectId.isValid(booking._id) ? booking._id : null,
+          bookingId: String(booking._id),
+          bookingType: booking.bookingType === "MANUAL" || String(booking._id).startsWith("manual-") ? "MANUAL" : "PLATFORM",
+          bookingUnit: booking.bookingUnit || "day",
+          action: "PAYMENT_UPDATED",
+          performedBy: actor,
+          actorRole: actorCtx.actorRole,
+          actorSnapshot: actorCtx.actorSnapshot,
+          dates: booking.selectedDates || booking.dates || [],
+          guestName: guestLabel,
+          reason: typeof payload.reason === "string" ? payload.reason.trim().slice(0, 500) : undefined,
+          totalPrice: booking.totalPrice,
+        }], { session });
+      }
+
+      const venueActionMap = {
+        PAYMENT:
+          payload.kind === "SECURITY_DEPOSIT"
+            ? "SECURITY_DEPOSIT_RECORDED"
+            : payload.kind === "SECURITY_RETURN"
+              ? "SECURITY_DEPOSIT_RETURNED"
+              : payload.kind === "SECURITY_FORFEIT"
+                ? "SECURITY_DEPOSIT_FORFEITED"
+                : payload.kind === "REFUND"
+                  ? "MANUAL_REFUND_RECORDED"
+                  : "MANUAL_PAYMENT_RECORDED",
+        REFUND_APPROVE: "MANUAL_REFUND_RECORDED",
+        REFUND_CONFIRM: "MANUAL_REFUND_RECORDED",
+        HANDOVER: "HANDOVER_RECORDED",
+        DETAILS: "BOOKING_DETAILS_UPDATED",
+      };
+      await recordVenueActivity({
+        eventCenter: venueId,
+        action: venueActionMap[payload.action] || "BOOKING_DETAILS_UPDATED",
+        actorId: actor,
+        actorRole: actorCtx.actorRole,
+        bookingId: String(booking._id),
+        guestName: guestLabel,
+        amountMinor: payload.amount != null ? minor(payload.amount) : null,
+        currency,
+        summary:
+          payload.action === "HANDOVER"
+            ? `Recorded session handover for ${guestLabel}${payload.overtimeMinutes ? ` (${payload.overtimeMinutes}m overtime)` : ""}`
+            : payload.action === "DETAILS"
+              ? `Updated operational booking details for ${guestLabel}`
+              : `Recorded ${String(payload.kind || payload.action).toLowerCase().replace(/_/g, " ")} for ${guestLabel}`,
+        reason: typeof payload.reason === "string" ? payload.reason.trim().slice(0, 500) : "",
+        metadata: { action: payload.action, kind: payload.kind, method: payload.method },
+        session,
+      });
+    }
     if (booking.bookingType === "MANUAL" && payload.action === "PAYMENT") {
       const summary = paymentSummary(booking, next);
       const status = summary.balanceMinor === 0 ? "paid" : summary.paidMinor > 0 ? "partially_paid" : "pending";

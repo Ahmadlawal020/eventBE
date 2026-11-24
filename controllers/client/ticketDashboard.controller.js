@@ -3,9 +3,14 @@ const Ticket = require("../../models/client/eventTicketType.schema");
 const UserEventTicket = require("../../models/client/userEventTicket.schema");
 const EventBooking = require("../../models/client/eventBooking.schema");
 const EventRefund = require("../../models/client/eventRefund.schema");
+const EventActivity = require("../../models/client/eventActivity.schema");
+const OrganiserExpense = require("../../models/client/organiserExpense.schema");
+const User = require("../../models/client/user.schema");
 const CoOrganiserInvitation = require("../../models/client/coOrganiserInvitation.schema");
 const StaffInvitation = require("../../models/client/staffInvitation.schema");
 const { formatCsvRow, formatDateForCsv } = require("../../services/csvExport.service");
+const { eventMoneyBreakdown } = require("../../services/eventMoney.service");
+const mongoose = require("mongoose");
 
 
 /**
@@ -454,9 +459,37 @@ const getSingleEventTicketStats = async (req, res) => {
     const salesVelocity = velocityStats[0] || { last24h: 0, last7d: 0, last30d: 0 };
     delete salesVelocity._id;
 
-    // 6. Response
+    // 6. Financial Audit, Expenses & P&L for this event
+    let eventExpensesTotal = 0;
+    let eventMoneyAudit = [];
+    let manualTicketsCount = 0;
+    let compTicketsCount = 0;
+
+    if (hasFinancePerm) {
+      const [eventBookings, eventRefunds, eventExpenses] = await Promise.all([
+        EventBooking.find({ eventId: event._id }).lean(),
+        EventRefund.find({ eventId: event._id }).lean(),
+        OrganiserExpense.find({ listingType: "Event", listingId: event._id, isDeleted: false })
+          .select("amountMinor currency")
+          .lean(),
+      ]);
+      const refundedIds = new Set(eventRefunds.map((f) => String(f.bookingId)));
+      for (const b of eventBookings) {
+        if (refundedIds.has(String(b._id))) b._hasRefundRecord = true;
+        const qty = (b.items || []).reduce((s, i) => s + Number(i.quantity || 1), 0);
+        if (b.saleChannel === "MANUAL" && b.paymentStatus === "COMPLETED") manualTicketsCount += qty;
+        if (b.saleChannel === "COMP") compTicketsCount += qty;
+      }
+      eventMoneyAudit = eventMoneyBreakdown(eventBookings, eventRefunds);
+      eventExpensesTotal = eventExpenses.reduce((sum, e) => sum + (e.amountMinor || 0), 0) / 100;
+    }
+
     const avgTicketPrice = (revenue?.paidQuantity || 0) > 0 ? (inv.grossRevenueCents / revenue.paidQuantity / 100).toFixed(2) : 0;
     const turnOutRate = inv.soldQuantity > 0 ? ((tStats.redeemed / inv.soldQuantity) * 100).toFixed(1) + "%" : "0%";
+    const netRevenueValue = inv.netRevenueCents / 100;
+    const refundsSentTotal = eventMoneyAudit.reduce((sum, r) => sum + (r.refundsSent || 0), 0);
+    const refundsOwedTotal = eventMoneyAudit.reduce((sum, r) => sum + (r.refundsOwed || 0), 0);
+    const netProfitValue = Number((netRevenueValue - refundsSentTotal - eventExpensesTotal).toFixed(2));
 
     res.status(200).json({
       success: true,
@@ -467,7 +500,7 @@ const getSingleEventTicketStats = async (req, res) => {
           status: event.status,
           image: event.images?.[0]?.url || "",
           date: event.schedule?.from,
-        endDate: event.schedule?.to,
+          endDate: event.schedule?.to,
         },
         stats: {
           totalCapacity: inv.totalQuantity,
@@ -477,11 +510,18 @@ const getSingleEventTicketStats = async (req, res) => {
           turnOutRate,
           totalExpired: tStats.expired,
           totalCancelled: tStats.cancelled,
+          manualTicketsCount,
+          compTicketsCount,
           grossRevenue: hasFinancePerm ? inv.grossRevenueCents / 100 : null,
-          netRevenue: hasFinancePerm ? inv.netRevenueCents / 100 : null,
+          netRevenue: hasFinancePerm ? netRevenueValue : null,
+          totalExpenses: hasFinancePerm ? eventExpensesTotal : null,
+          refundsSent: hasFinancePerm ? refundsSentTotal : null,
+          refundsOwed: hasFinancePerm ? refundsOwedTotal : null,
+          netProfit: hasFinancePerm ? netProfitValue : null,
           avgTicketPrice: hasFinancePerm ? Number(avgTicketPrice) : null,
           salesVelocity,
         },
+        moneyBreakdown: hasFinancePerm ? eventMoneyAudit : [],
         distribution: formattedDistribution,
         canManageRefunds: String(event.createdBy) === String(organiserId),
         hasFinancePerm
@@ -500,7 +540,7 @@ const getSingleEventTicketStats = async (req, res) => {
  */
 const getEventAttendees = async (req, res) => {
   const { eventId } = req.params;
-  const { tier, status, search } = req.query;
+  const { tier, status, search, channel, page, limit } = req.query;
   const organiserId = req.user.id;
 
   try {
@@ -520,28 +560,61 @@ const getEventAttendees = async (req, res) => {
 
     // 2. Build Query
     const query = { eventId: event._id };
-    if (tier) query.ticketName = tier;
-    
-    if (status === 'SCANNED') {
-      query.status = 'REDEEMED';
-    } else if (status === 'BOUGHT') {
-      query.status = { $in: ['UNREDEEMED', 'REDEEMED', 'CANCELLED', 'EXPIRED'] };
-    } else if (status === 'CANCELLED') {
-      query.status = 'CANCELLED';
+    if (tier && tier !== "All") query.ticketName = tier;
+    if (channel && ["ONLINE", "MANUAL", "COMP"].includes(channel)) {
+      query.saleChannel = channel === "ONLINE" ? { $in: ["ONLINE", null] } : channel;
     }
 
-    // Add search functionality if needed
-    // if (search) {
-    //   query.$or = [
-    //     { ticketNumber: { $regex: search, $options: 'i' } },
-    //     { 'owner.email': { $regex: search, $options: 'i' } }
-    //   ];
-    // }
+    if (status === "SCANNED") {
+      query.status = "REDEEMED";
+    } else if (status === "BOUGHT") {
+      query.status = { $in: ["UNREDEEMED", "REDEEMED", "CANCELLED", "EXPIRED"] };
+    } else if (status === "CANCELLED") {
+      query.status = "CANCELLED";
+    }
 
-    const attendees = await UserEventTicket.find(query)
-      .populate('owner', 'firstName surname email phoneNumber profileImage')
-      .sort({ createdAt: -1 })
-      .lean();
+    const trimmedSearch = typeof search === "string" ? search.trim().slice(0, 100) : "";
+    if (trimmedSearch) {
+      const rx = new RegExp(trimmedSearch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+      const matchingUsers = await User.find({
+        $or: [{ firstName: rx }, { surname: rx }, { email: rx }, { phoneNumber: rx }],
+      })
+        .select("_id")
+        .limit(200)
+        .lean();
+      const ownerIds = matchingUsers.map((u) => u._id);
+      query.$or = [
+        { ticketNumber: rx },
+        { "guestDetails.fullName": rx },
+        { "guestDetails.email": rx },
+        { "guestDetails.phoneNumber": rx },
+        ...(ownerIds.length > 0 ? [{ owner: { $in: ownerIds } }] : []),
+      ];
+    }
+
+    const usePagination = page !== undefined || limit !== undefined;
+    const pageNum = Math.max(1, parseInt(page, 10) || 1);
+    const limitNum = Math.min(100, Math.max(1, parseInt(limit, 10) || 30));
+
+    let attendees;
+    let totalCount = null;
+    if (usePagination) {
+      const skip = (pageNum - 1) * limitNum;
+      [attendees, totalCount] = await Promise.all([
+        UserEventTicket.find(query)
+          .populate("owner", "firstName surname email phoneNumber profileImage")
+          .sort({ createdAt: -1 })
+          .skip(skip)
+          .limit(limitNum)
+          .lean(),
+        UserEventTicket.countDocuments(query),
+      ]);
+    } else {
+      attendees = await UserEventTicket.find(query)
+        .populate("owner", "firstName surname email phoneNumber profileImage")
+        .sort({ createdAt: -1 })
+        .lean();
+    }
 
     const canManageRefunds = String(event.createdBy) === String(organiserId);
     const refunds = canManageRefunds
@@ -551,14 +624,24 @@ const getEventAttendees = async (req, res) => {
     const refundsByTicket = new Map(refunds.map(refund => [String(refund.ticketId), {
       id: refund._id, status: refund.status,
     }]));
-    res.status(200).json({
+
+    const payload = {
       success: true,
       event: { id: event._id, title: event.title, status: event.status, canManageRefunds },
       data: attendees.map(attendee => ({
         ...attendee,
         ...(canManageRefunds ? { refund: refundsByTicket.get(String(attendee._id)) || null } : {}),
       })),
-    });
+    };
+    if (usePagination) {
+      payload.pagination = {
+        total: totalCount,
+        page: pageNum,
+        limit: limitNum,
+        totalPages: Math.ceil(totalCount / limitNum),
+      };
+    }
+    res.status(200).json(payload);
   } catch (error) {
     console.error("[GET EVENT ATTENDEES ERROR]", error);
     res.status(500).json({ success: false, message: "Server error fetching attendees" });
@@ -589,18 +672,25 @@ const exportEventAttendeesCSV = async (req, res) => {
     if (!event) {
       const [coOrganiserInvite, staffInvite] = await Promise.all([
         CoOrganiserInvitation.findOne({ coOrganiser: organiserId, status: "ACCEPTED", "listings.listingId": eventId }).lean(),
-        StaffInvitation.findOne({ staff: organiserId, status: "ACCEPTED", "assignedListings.listingId": eventId }).lean(),
+        StaffInvitation.findOne({ staff: organiserId, status: "ACCEPTED", "listings.listingId": eventId }).lean(),
       ]);
       if (!coOrganiserInvite && !staffInvite) {
         return res.status(404).json({ success: false, message: "Event not found or access denied" });
       }
     }
 
-    const eventTitle = event?.title || "Event";
+    const { canViewEventFinances } = require("../../services/eventFinanceAccess.service");
+    const fullEvent = event || (await Event.findById(eventId).select("_id title createdBy").lean());
+    const hasFinancePerm = fullEvent ? await canViewEventFinances(fullEvent, organiserId) : false;
+
+    const eventTitle = fullEvent?.title || "Event";
 
     // 2. Build Query
     const query = { eventId };
     if (tier && tier !== "All") query.ticketName = tier;
+    if (req.query.channel && ["ONLINE", "MANUAL", "COMP"].includes(req.query.channel)) {
+      query.saleChannel = req.query.channel;
+    }
 
     if (status === "SCANNED") {
       query.status = "REDEEMED";
@@ -609,6 +699,17 @@ const exportEventAttendeesCSV = async (req, res) => {
     } else if (status === "CANCELLED") {
       query.status = "CANCELLED";
     }
+
+    const { recordEventActivity } = require("../../services/recordAudit.service");
+    recordEventActivity({
+      event: eventId,
+      eventDoc: fullEvent,
+      action: "DATA_EXPORTED",
+      actorId: organiserId,
+      summary: `Exported event attendee CSV (${hasFinancePerm ? "full" : "price-redacted"})`,
+      metadata: { exportType: "EVENT_ATTENDEES_CSV", tier: tier || "All", status: status || "All", hasFinancePerm },
+      req,
+    }).catch(() => {});
 
     // 3. Format filename safely
     const safeTitle = eventTitle.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 30);
@@ -633,6 +734,7 @@ const exportEventAttendeesCSV = async (req, res) => {
       "Surname",
       "Email",
       "Phone Number",
+      "Sale Channel",
       "Ticket Tier",
       "Ticket Type",
       "Price Amount",
@@ -654,13 +756,19 @@ const exportEventAttendeesCSV = async (req, res) => {
 
     for await (const doc of cursor) {
       const owner = doc.owner || {};
-      const firstName = owner.firstName || "";
-      const surname = owner.surname || owner.lastName || "";
-      const fullName = `${firstName} ${surname}`.trim() || "Guest";
+      const guest = doc.guestDetails || {};
+      const firstName = guest.fullName ? guest.fullName.split(" ")[0] : owner.firstName || "";
+      const surname = guest.fullName
+        ? guest.fullName.split(" ").slice(1).join(" ")
+        : owner.surname || owner.lastName || "";
+      const fullName = guest.fullName || `${owner.firstName || ""} ${owner.surname || owner.lastName || ""}`.trim() || "Guest";
       const isCheckedIn = doc.status === "REDEEMED" || doc.checkIn?.isCheckedIn ? "Yes" : "No";
       const checkInTime = formatDateForCsv(doc.checkIn?.checkedInAt || doc.redeemedAt);
-      const price = doc.ticketSnapshot?.price?.amount !== undefined ? doc.ticketSnapshot.price.amount : "";
-      const currency = doc.ticketSnapshot?.price?.currency || "NGN";
+      const price =
+        hasFinancePerm && doc.ticketSnapshot?.price?.amount !== undefined
+          ? doc.ticketSnapshot.price.amount
+          : "";
+      const currency = hasFinancePerm ? doc.ticketSnapshot?.price?.currency || "NGN" : "";
       const orderDate = formatDateForCsv(doc.createdAt);
 
       const row = [
@@ -668,8 +776,9 @@ const exportEventAttendeesCSV = async (req, res) => {
         fullName,
         firstName,
         surname,
-        owner.email || "",
-        owner.phoneNumber || "",
+        guest.email || owner.email || "",
+        guest.phoneNumber || owner.phoneNumber || "",
+        doc.saleChannel || "ONLINE",
         doc.ticketName || "",
         doc.ticketSnapshot?.ticketType || "",
         price,
@@ -696,10 +805,488 @@ const exportEventAttendeesCSV = async (req, res) => {
   }
 };
 
+/**
+ * @desc    Issue manual / door sale or complimentary (VIP/sponsor) tickets for an event
+ * @route   POST /api/ticket-dashboard/stats/:eventId/manual-tickets
+ * @access  Private (Organiser or co-organiser with MANAGE_BOOKINGS / VIEW_FINANCES / ALL_ACCESS)
+ */
+const issueManualEventTickets = async (req, res) => {
+  const { eventId } = req.params;
+  const organiserId = req.user.id;
+  const {
+    ticketTypeId,
+    quantity = 1,
+    saleChannel = "MANUAL",
+    paymentMethod = "CASH",
+    unitPriceOverride,
+    guestName,
+    guestEmail = "",
+    guestPhone = "",
+    reference = "",
+    notes = "",
+  } = req.body || {};
+
+  try {
+    if (!mongoose.Types.ObjectId.isValid(eventId) || !mongoose.Types.ObjectId.isValid(ticketTypeId)) {
+      return res.status(400).json({ success: false, message: "Valid event and ticket tier are required." });
+    }
+    const qty = Number(quantity);
+    if (!Number.isInteger(qty) || qty < 1 || qty > 50) {
+      return res.status(400).json({ success: false, message: "Quantity must be an integer between 1 and 50." });
+    }
+    if (!["MANUAL", "COMP"].includes(saleChannel)) {
+      return res.status(400).json({ success: false, message: "Sale channel must be MANUAL or COMP." });
+    }
+    const resolvedMethod = saleChannel === "COMP" ? "FREE" : paymentMethod;
+    if (!["CASH", "POS", "TRANSFER", "CARD", "FREE"].includes(resolvedMethod)) {
+      return res.status(400).json({ success: false, message: "Invalid payment method." });
+    }
+    if (!guestName || typeof guestName !== "string" || !guestName.trim()) {
+      return res.status(400).json({ success: false, message: "Guest full name is required." });
+    }
+
+    const event = await Event.findById(eventId)
+      .populate("createdBy", "firstName surname email phoneNumber")
+      .lean();
+    if (!event) {
+      return res.status(404).json({ success: false, message: "Event not found." });
+    }
+    if (["CANCELLED", "COMPLETED"].includes(event.status)) {
+      return res.status(409).json({ success: false, message: "Cannot issue tickets for a cancelled or completed event." });
+    }
+
+    const isOwner = String(event.createdBy?._id || event.createdBy) === String(organiserId);
+    if (!isOwner) {
+      const hasPriceOverride =
+        saleChannel === "MANUAL" &&
+        unitPriceOverride != null &&
+        Number.isFinite(Number(unitPriceOverride));
+      const requiredPermissions = hasPriceOverride
+        ? ["ALL_ACCESS", "VIEW_FINANCES"]
+        : ["ALL_ACCESS", "VIEW_FINANCES", "MANAGE_TICKETS"];
+      const invite = await CoOrganiserInvitation.findOne({
+        coOrganiser: organiserId,
+        host: event.createdBy?._id || event.createdBy,
+        status: "ACCEPTED",
+        listings: { $elemMatch: { listingId: event._id, listingType: "Event" } },
+        permissions: { $in: requiredPermissions },
+      }).lean();
+      if (!invite) {
+        return res.status(403).json({ success: false, message: "Not authorized to issue door or comp tickets for this event." });
+      }
+    }
+
+    const normalizedEmail = String(guestEmail || "").trim().toLowerCase();
+    const matchedUser = normalizedEmail
+      ? await User.findOne({ email: normalizedEmail }).select("_id").lean()
+      : null;
+    const isWalkInBuyer = !matchedUser;
+    const ownerId = matchedUser?._id || new mongoose.Types.ObjectId(organiserId);
+    const trimmedName = guestName.trim().slice(0, 120);
+    const trimmedPhone = String(guestPhone || "").trim().slice(0, 40);
+    const paymentRef =
+      String(reference || "").trim().slice(0, 120) ||
+      `${saleChannel}_${Date.now().toString(36).toUpperCase()}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+
+    const { generateTicketNumber, generateQRPayload } = require("../../utils/qr");
+
+    const issued = await mongoose.connection.transaction(async (session) => {
+      // Reserve capacity atomically inside the transaction so manual issuance can never oversell or leak soldQuantity
+      const tier = await Ticket.findOneAndUpdate(
+        {
+          _id: ticketTypeId,
+          eventId: event._id,
+          $expr: { $lte: [{ $add: ["$soldQuantity", qty] }, "$totalQuantity"] },
+        },
+        { $inc: { soldQuantity: qty } },
+        { new: true, session },
+      ).lean();
+
+      if (!tier) {
+        const err = new Error("Not enough remaining ticket capacity for this tier.");
+        err.statusCode = 409;
+        throw err;
+      }
+
+      const unitPriceCents =
+        saleChannel === "COMP"
+          ? 0
+          : unitPriceOverride != null && Number.isFinite(Number(unitPriceOverride)) && Number(unitPriceOverride) >= 0
+            ? Math.round(Number(unitPriceOverride) * 100)
+            : tier.price?.amountCents || 0;
+      const subtotalCents = unitPriceCents * qty;
+      const currency = tier.currency?.code || "NGN";
+      const symbol = tier.currency?.symbol || "₦";
+
+      const [booking] = await EventBooking.create(
+        [
+          {
+            occurrence: event.occurrence || 0,
+            eventId: event._id,
+            buyer: ownerId,
+            walkInBuyer: isWalkInBuyer,
+            guestDetails: {
+              fullName: trimmedName,
+              email: normalizedEmail,
+              phoneNumber: trimmedPhone,
+            },
+            items: [
+              {
+                ticketId: tier._id,
+                name: tier.name,
+                quantity: qty,
+                pricePerUnit: unitPriceCents,
+                totalPrice: subtotalCents,
+                subtotalAmount: subtotalCents,
+                feeMode: "ABSORB_BY_ORGANISER",
+                feeAmount: 0,
+                buyerFeeAmount: 0,
+                organiserFeeAmount: 0,
+              },
+            ],
+            subtotalAmount: subtotalCents,
+            platformFeeAmount: 0,
+            buyerFeeAmount: 0,
+            organiserFeeAmount: 0,
+            organiserPayoutAmount: subtotalCents,
+            feePercentage: 0,
+            feeMode: "ABSORB_BY_ORGANISER",
+            fixedFeeAmount: 0,
+            totalAmount: subtotalCents,
+            currency,
+            paymentStatus: "COMPLETED",
+            paymentMethod: resolvedMethod,
+            saleChannel,
+            issuedBy: new mongoose.Types.ObjectId(organiserId),
+            notes: String(notes || "").trim().slice(0, 500),
+            paymentReference: paymentRef,
+            referralPaymentAt: new Date(),
+            status: "ACTIVE",
+          },
+        ],
+        { session },
+      );
+
+      const eventSnapshot = {
+        title: event.title,
+        shortDescription: event.shortDescription,
+        coverImage: event.images?.[0]?.url || "",
+        eventType: event.eventType,
+        organiser: {
+          name: `${event.createdBy?.firstName || ""} ${event.createdBy?.surname || ""}`.trim() || "Munasaba Organiser",
+          email: event.createdBy?.email || "",
+          phoneNumber: event.createdBy?.phoneNumber || "",
+        },
+        location: {
+          addressString: event.location?.addressString || "",
+          city: event.location?.city || "",
+          state: event.location?.state || "",
+          country: event.location?.country || "",
+          coordinates: event.location?.coordinates,
+        },
+        schedule: {
+          startDate: event.schedule?.from || new Date(),
+          endDate: event.schedule?.to || new Date(),
+        },
+      };
+      const ticketSnapshot = {
+        name: tier.name,
+        description: tier.description,
+        additionalInstruction: tier.additionalInstruction,
+        ticketType: saleChannel === "COMP" ? "FREE" : tier.ticketType,
+        price: { amount: unitPriceCents / 100, currency, symbol },
+      };
+
+      const ticketDocs = [];
+      for (let i = 0; i < qty; i++) {
+        const ticketNumber = generateTicketNumber("MNB");
+        const qrPayload = generateQRPayload(ticketNumber, event._id, "EVENT");
+        ticketDocs.push({
+          bookingId: booking._id,
+          occurrence: event.occurrence || 0,
+          validSchedule: event.schedule,
+          eventId: event._id,
+          ticketTypeId: tier._id,
+          owner: ownerId,
+          walkInBuyer: isWalkInBuyer,
+          guestDetails: {
+            fullName: trimmedName,
+            email: normalizedEmail,
+            phoneNumber: trimmedPhone,
+          },
+          saleChannel,
+          ticketName: tier.name,
+          ticketNumber,
+          qrPayload,
+          status: "UNREDEEMED",
+          eventSnapshot,
+          ticketSnapshot,
+        });
+      }
+
+      const savedTickets = await UserEventTicket.insertMany(ticketDocs, { ordered: true, session });
+
+      await EventActivity.create(
+        [
+          {
+            event: event._id,
+            action: saleChannel === "COMP" ? "COMP_TICKET_ISSUED" : "MANUAL_TICKET_ISSUED",
+            performedBy: new mongoose.Types.ObjectId(organiserId),
+            summary:
+              saleChannel === "COMP"
+                ? `Issued ${qty} complimentary ${tier.name} ticket(s) to ${trimmedName}`
+                : `Recorded ${qty} door/manual ${tier.name} ticket(s) for ${trimmedName} via ${resolvedMethod}`,
+            ticketNumber: savedTickets[0]?.ticketNumber || "",
+            tierName: tier.name,
+            guestName: trimmedName,
+            quantity: qty,
+            amountMinor: subtotalCents,
+            currency,
+            reason: String(notes || "").trim().slice(0, 500),
+            metadata: {
+              bookingId: booking._id,
+              paymentMethod: resolvedMethod,
+              paymentReference: paymentRef,
+              walkInBuyer: isWalkInBuyer,
+            },
+          },
+        ],
+        { session },
+      );
+
+      return { booking, savedTickets, subtotalCents, currency };
+    });
+
+    const { booking, savedTickets, subtotalCents, currency } = issued;
+
+    res.status(201).json({
+      success: true,
+      message: `${qty} ${saleChannel === "COMP" ? "complimentary" : "door"} ticket(s) issued successfully.`,
+      data: {
+        bookingId: booking._id,
+        paymentReference: paymentRef,
+        amount: subtotalCents / 100,
+        currency,
+        tickets: savedTickets.map((t) => ({
+          _id: t._id,
+          ticketNumber: t.ticketNumber,
+          ticketName: t.ticketName,
+          saleChannel: t.saleChannel,
+          status: t.status,
+        })),
+      },
+    });
+  } catch (error) {
+    if (error?.statusCode) {
+      return res.status(error.statusCode).json({ success: false, message: error.message });
+    }
+    console.error("[ISSUE MANUAL EVENT TICKETS ERROR]", error);
+    res.status(500).json({ success: false, message: "Server error issuing tickets" });
+  }
+};
+
+/**
+ * @desc    Get immutable event audit activity timeline
+ * @route   GET /api/ticket-dashboard/stats/:eventId/activity
+ * @access  Private (Organiser/Co-organiser/Staff)
+ */
+const getEventActivity = async (req, res) => {
+  const { eventId } = req.params;
+  const { action, page = 1, limit = 25 } = req.query;
+  const organiserId = req.user.id;
+
+  try {
+    if (!mongoose.Types.ObjectId.isValid(eventId)) {
+      return res.status(400).json({ success: false, message: "Invalid event ID." });
+    }
+    const event = await Event.findOne({
+      _id: eventId,
+      $or: [{ createdBy: organiserId }, { coOrganisers: organiserId }, { staff: organiserId }],
+    })
+      .select("_id title")
+      .lean();
+    if (!event) {
+      return res.status(404).json({ success: false, message: "Event not found or access denied" });
+    }
+
+    const query = { event: event._id };
+    if (action) query.action = action;
+    const pageNum = Math.max(1, parseInt(page, 10) || 1);
+    const limitNum = Math.min(100, Math.max(1, parseInt(limit, 10) || 25));
+    const skip = (pageNum - 1) * limitNum;
+
+    const [entries, total] = await Promise.all([
+      EventActivity.find(query)
+        .populate("performedBy", "firstName surname")
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limitNum)
+        .lean(),
+      EventActivity.countDocuments(query),
+    ]);
+
+    res.status(200).json({
+      success: true,
+      data: entries,
+      pagination: {
+        total,
+        page: pageNum,
+        limit: limitNum,
+        totalPages: Math.ceil(total / limitNum),
+      },
+    });
+  } catch (error) {
+    console.error("[GET EVENT ACTIVITY ERROR]", error);
+    res.status(500).json({ success: false, message: "Server error fetching event activity" });
+  }
+};
+
+/**
+ * @desc    Export order-level financial sales report CSV for a single event
+ * @route   GET /api/ticket-dashboard/stats/:eventId/sales/export
+ * @access  Private (Organiser or co-organiser with VIEW_FINANCES / ALL_ACCESS)
+ */
+const exportEventSalesCSV = async (req, res) => {
+  const { eventId } = req.params;
+  const organiserId = req.user.id;
+
+  try {
+    if (!mongoose.Types.ObjectId.isValid(eventId)) {
+      return res.status(400).json({ success: false, message: "Invalid event ID." });
+    }
+    const event = await Event.findById(eventId).select("_id title createdBy coOrganisers").lean();
+    if (!event) {
+      return res.status(404).json({ success: false, message: "Event not found." });
+    }
+    const isOwner = String(event.createdBy) === String(organiserId);
+    if (!isOwner) {
+      const invite = await CoOrganiserInvitation.findOne({
+        coOrganiser: organiserId,
+        host: event.createdBy,
+        status: "ACCEPTED",
+        listings: { $elemMatch: { listingId: event._id, listingType: "Event" } },
+        permissions: { $in: ["VIEW_FINANCES", "ALL_ACCESS"] },
+      }).lean();
+      if (!invite) {
+        return res.status(403).json({ success: false, message: "Finance access is required to export event sales." });
+      }
+    }
+
+    const [bookings, refunds] = await Promise.all([
+      EventBooking.find({ eventId: event._id })
+        .populate("buyer", "firstName surname email phoneNumber")
+        .sort({ createdAt: -1 })
+        .lean(),
+      EventRefund.find({ eventId: event._id })
+        .select("bookingId amountMinor status markedPaidAt")
+        .lean(),
+    ]);
+
+    const refundByBooking = new Map();
+    for (const f of refunds) {
+      const key = String(f.bookingId);
+      const prev = refundByBooking.get(key) || { sent: 0, owed: 0 };
+      const isSent = Boolean(f.markedPaidAt) || f.status === "CONFIRMED_BY_BUYER";
+      if (isSent) prev.sent += f.amountMinor || 0;
+      else prev.owed += f.amountMinor || 0;
+      refundByBooking.set(key, prev);
+    }
+
+    const safeTitle = (event.title || "event").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 30);
+    const dateStamp = new Date().toISOString().slice(0, 10);
+
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="sales_report_${safeTitle}_${dateStamp}.csv"`);
+    res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+    res.write("\uFEFF");
+
+    const headers = [
+      "Order Date",
+      "Order Reference",
+      "Sale Channel",
+      "Buyer Name",
+      "Buyer Email",
+      "Buyer Phone",
+      "Ticket Items",
+      "Total Qty",
+      "Payment Method",
+      "Payment Status",
+      "Order Status",
+      "Currency",
+      "Gross Subtotal",
+      "Platform Fee",
+      "Organiser Net",
+      "Refunds Sent",
+      "Refunds Owed",
+      "Notes",
+    ];
+    res.write(formatCsvRow(headers) + "\r\n");
+
+    for (const b of bookings) {
+      const buyerName =
+        b.guestDetails?.fullName ||
+        (b.buyer ? `${b.buyer.firstName || ""} ${b.buyer.surname || ""}`.trim() : "") ||
+        "Buyer";
+      const itemsText = (b.items || []).map((i) => `${i.name} x${i.quantity}`).join("; ");
+      const qty = (b.items || []).reduce((s, i) => s + Number(i.quantity || 1), 0);
+      const gross = (b.subtotalAmount ?? b.totalAmount ?? 0) / 100;
+      const fee = (b.platformFeeAmount ?? ((b.buyerFeeAmount || 0) + (b.organiserFeeAmount || 0))) / 100;
+      const net = (b.organiserPayoutAmount ?? b.subtotalAmount ?? b.totalAmount ?? 0) / 100;
+      const refInfo = refundByBooking.get(String(b._id)) || { sent: 0, owed: 0 };
+
+      res.write(
+        formatCsvRow([
+          formatDateForCsv(b.referralPaymentAt || b.createdAt),
+          b.paymentReference || b.paystackReference || String(b._id),
+          b.saleChannel || "ONLINE",
+          buyerName,
+          b.guestDetails?.email || b.buyer?.email || "",
+          b.guestDetails?.phoneNumber || b.buyer?.phoneNumber || "",
+          itemsText,
+          qty,
+          b.paymentMethod || "",
+          b.paymentStatus || "",
+          b.status || "",
+          b.currency || "NGN",
+          gross.toFixed(2),
+          fee.toFixed(2),
+          net.toFixed(2),
+          (refInfo.sent / 100).toFixed(2),
+          (refInfo.owed / 100).toFixed(2),
+          b.notes || "",
+        ]) + "\r\n",
+      );
+    }
+
+    const { recordEventActivity } = require("../../services/recordAudit.service");
+    recordEventActivity({
+      event: event._id,
+      eventDoc: event,
+      action: "DATA_EXPORTED",
+      actorId: organiserId,
+      summary: `Exported event sales CSV (${bookings.length} order(s))`,
+      metadata: { exportType: "EVENT_SALES_CSV", orderCount: bookings.length },
+      req,
+    }).catch(() => {});
+
+    res.end();
+  } catch (error) {
+    console.error("[EXPORT EVENT SALES CSV ERROR]", error);
+    if (!res.headersSent) {
+      res.status(500).json({ success: false, message: "Server error exporting sales report" });
+    } else {
+      res.end();
+    }
+  }
+};
+
 module.exports = {
   getOrganiserTicketStats,
   getSingleEventTicketStats,
   getEventAttendees,
   exportEventAttendeesCSV,
+  issueManualEventTickets,
+  getEventActivity,
+  exportEventSalesCSV,
 };
 

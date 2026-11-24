@@ -8,6 +8,11 @@ const verifyJWT = require("../../middleware/verifyJWT");
  */
 
 router.get("/stats", verifyJWT, financeDashboardController.getFinanceStats);
+router.get("/ledger", verifyJWT, financeDashboardController.getFinanceLedger);
+router.get("/export.csv", verifyJWT, financeDashboardController.exportFinanceLedgerCSV);
+router.get("/tax-summary", verifyJWT, financeDashboardController.getTaxSummary);
+router.get("/tax-summary/:year/export.csv", verifyJWT, financeDashboardController.exportTaxSummaryCSV);
+router.get("/tax-summary/:year/export.pdf", verifyJWT, financeDashboardController.exportTaxSummaryPDF);
 router.get("/banks", verifyJWT, financeDashboardController.getBanksList);
 router.post("/verify-account", verifyJWT, financeDashboardController.verifyAccount);
 router.post("/verify-password", verifyJWT, financeDashboardController.verifyPassword);

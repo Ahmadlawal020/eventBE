@@ -29,7 +29,7 @@ async function authorizeBookingAccess(userId, eventCenterId) {
     organiser: eventCenter.createdBy,
     status: "ACCEPTED",
     "listings.listingId": eventCenter._id,
-    permissions: "MANAGE_BOOKINGS",
+    permissions: { $in: ["MANAGE_BOOKINGS", "ALL_ACCESS"] },
   });
   if (staffInvite) return { authorized: true };
 
@@ -176,40 +176,46 @@ const createHistoryEntry = async (req, res) => {
 
 // ============================================================================
 // GET UNIFIED BOOKINGS — Unique bookings across all venues (platform + manual)
+// Supports status, bookingType, venueId, search, from, to, balanceStatus
 // ============================================================================
-const getUnifiedBookings = async (req, res) => {
-  const { status, bookingType, page = 1, limit = 20 } = req.query;
-  const organiserId = req.user.id;
+async function loadFilteredUnifiedBookings(organiserId, queryParams = {}) {
+  const { status, bookingType, venueId, search, from, to, balanceStatus } = queryParams;
 
-  try {
-    const venues = await EventCenter.find({
-      $or: [
-        { createdBy: organiserId },
-        { coOrganisers: organiserId },
-      ],
-      staff: { $ne: organiserId },
-    }).select("_id venueName availability basePrice images location createdAt updatedAt").lean();
+  const venueFilter = {
+    $or: [{ createdBy: organiserId }, { coOrganisers: organiserId }],
+    staff: { $ne: organiserId },
+  };
+  if (venueId && mongoose.Types.ObjectId.isValid(venueId)) {
+    venueFilter._id = new mongoose.Types.ObjectId(venueId);
+  }
 
-    const venueIds = venues.map((v) => v._id);
+  const venues = await EventCenter.find(venueFilter)
+    .select("_id createdBy venueName availability basePrice images location createdAt updatedAt")
+    .lean();
 
-    if (venueIds.length === 0) {
-      return res.status(200).json({
-        success: true,
-        data: [],
-        pagination: { total: 0, page: 1, limit: parseInt(limit), totalPages: 0 },
-      });
-    }
+  const venueIds = venues.map((v) => v._id);
+  if (venueIds.length === 0) return { bookings: [], opsByBookingId: new Map(), venues };
 
-    // 1. Fetch platform bookings (EventCenterBooking)
-    const ticketQuery = { eventCenter: { $in: venueIds } };
-    if (status) ticketQuery.status = status;
+  const ticketQuery = { eventCenter: { $in: venueIds } };
+  if (status) ticketQuery.status = status;
 
-    const platformTickets = await EventCenterBooking.find(ticketQuery)
+  const BookingOperations = require("../../models/client/bookingOperations.schema");
+  const { paymentSummary } = require("../../services/bookingOperations.service");
+
+  const [platformTickets, opsRecords] = await Promise.all([
+    EventCenterBooking.find(ticketQuery)
       .populate("eventCenter", "venueName")
       .sort({ createdAt: -1 })
-      .lean();
+      .lean(),
+    BookingOperations.find({ eventCenter: { $in: venueIds } }).lean(),
+  ]);
 
-    const platformBookings = platformTickets.map((t) => ({
+  const opsByBookingId = new Map(opsRecords.map((o) => [String(o.bookingId), o]));
+
+  const platformBookings = platformTickets.map((t) => {
+    const ops = opsByBookingId.get(String(t._id)) || {};
+    const summary = paymentSummary(t, ops);
+    return {
       bookingId: String(t._id),
       bookingType: "PLATFORM",
       status: t.status,
@@ -220,6 +226,7 @@ const getUnifiedBookings = async (req, res) => {
       totalPrice: t.totalPrice,
       subtotalPrice: t.subtotalPrice,
       rescheduledPrice: t.rescheduledPrice,
+      platformFeeAmount: t.platformFeeAmount,
       organiserPayoutAmount:
         t.organiserPayoutAmount ??
         t.subtotalPrice?.amount ??
@@ -239,42 +246,304 @@ const getUnifiedBookings = async (req, res) => {
       eventCenter: t.eventCenter,
       bookingMode: t.bookingMode,
       reviewDeadline: t.reviewDeadline,
+      paidMinor: summary.paidMinor,
+      outstandingBalanceMinor: t.status === "CANCELLED" ? 0 : summary.balanceMinor,
+      isOverdue: summary.overdue,
+      paymentDueDate: ops.paymentDueDate || null,
       createdAt: t.createdAt,
       updatedAt: t.updatedAt,
-    }));
+    };
+  });
 
-    // Read current grouped availability, retaining cancelled bookings from history.
-    const manualBookings = (await getManualBookings(venues)).filter(booking => !status || booking.status === status);
+  const manualBookings = (await getManualBookings(venues))
+    .filter((booking) => !status || booking.status === status)
+    .map((b) => {
+      const ops = opsByBookingId.get(String(b.bookingId || b._id)) || {};
+      const summary = paymentSummary(b, ops);
+      return {
+        ...b,
+        paidMinor: summary.paidMinor,
+        outstandingBalanceMinor: b.status === "CANCELLED" ? 0 : summary.balanceMinor,
+        isOverdue: summary.overdue,
+        paymentDueDate: ops.paymentDueDate || null,
+      };
+    });
 
-    // 3. Merge and sort
-    let allBookings = [...platformBookings, ...manualBookings];
+  let allBookings = [...platformBookings, ...manualBookings];
 
-    // Apply bookingType filter
-    if (bookingType) {
-      allBookings = allBookings.filter((b) => b.bookingType === bookingType);
+  if (bookingType) {
+    allBookings = allBookings.filter((b) => b.bookingType === bookingType);
+  }
+  if (balanceStatus === "OVERDUE") {
+    allBookings = allBookings.filter((b) => b.isOverdue);
+  } else if (balanceStatus === "UNPAID") {
+    allBookings = allBookings.filter((b) => b.status !== "CANCELLED" && (b.outstandingBalanceMinor || 0) > 0);
+  } else if (balanceStatus === "PAID") {
+    allBookings = allBookings.filter((b) => b.status !== "CANCELLED" && (b.outstandingBalanceMinor || 0) === 0);
+  }
+
+  if (from || to) {
+    const startMs = from ? new Date(from).getTime() : null;
+    let endMs = null;
+    if (to) {
+      const endDate = new Date(to);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(String(to))) endDate.setUTCHours(23, 59, 59, 999);
+      endMs = endDate.getTime();
     }
+    allBookings = allBookings.filter((b) => {
+      const primaryDate = b.dates?.[0]?.date || b.createdAt;
+      const ts = new Date(primaryDate || 0).getTime();
+      if (startMs && Number.isFinite(startMs) && ts < startMs) return false;
+      if (endMs && Number.isFinite(endMs) && ts > endMs) return false;
+      return true;
+    });
+  }
 
-    // Sort by most recent activity
-    allBookings.sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt));
+  const needle = typeof search === "string" ? search.trim().toLowerCase() : "";
+  if (needle) {
+    allBookings = allBookings.filter((b) => {
+      const hay = [
+        b.guestName,
+        b.guestEmail,
+        b.guestPhone,
+        b.ticketNumber,
+        b.bookingId,
+        b.eventCenter?.venueName,
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(needle);
+    });
+  }
 
-    // Paginate
+  allBookings.sort((a, b) => new Date(b.updatedAt || b.createdAt || 0) - new Date(a.updatedAt || a.createdAt || 0));
+
+  return { bookings: allBookings, opsByBookingId, venues };
+}
+
+const getUnifiedBookings = async (req, res) => {
+  const { page = 1, limit = 20 } = req.query;
+  const organiserId = req.user.id;
+
+  try {
+    const { bookings: allBookings, venues } = await loadFilteredUnifiedBookings(organiserId, req.query);
+    const financeInvites = await CoOrganiserInvitation.find({
+      coOrganiser: organiserId,
+      status: "ACCEPTED",
+      permissions: { $in: ["VIEW_FINANCES", "ALL_ACCESS"] },
+    })
+      .select("listings.listingId")
+      .lean();
+    const allowedFinanceVenueIds = new Set(
+      financeInvites.flatMap((inv) => (inv.listings || []).map((l) => String(l.listingId)))
+    );
+    const ownedVenueIds = new Set(
+      venues.filter((v) => String(v.createdBy) === String(organiserId)).map((v) => String(v._id))
+    );
+
     const total = allBookings.length;
-    const skip = (parseInt(page) - 1) * parseInt(limit);
-    const paginated = allBookings.slice(skip, skip + parseInt(limit));
+    const pageNum = Math.max(1, parseInt(page, 10) || 1);
+    const limitNum = Math.min(100, Math.max(1, parseInt(limit, 10) || 20));
+    const skip = (pageNum - 1) * limitNum;
+    const paginated = allBookings.slice(skip, skip + limitNum).map((b) => {
+      const vId = String(b.eventCenter?._id || b.eventCenter || "");
+      if (ownedVenueIds.has(vId) || allowedFinanceVenueIds.has(vId)) return b;
+      return {
+        ...b,
+        totalPrice: undefined,
+        subtotalPrice: undefined,
+        rescheduledPrice: undefined,
+        platformFeeAmount: undefined,
+        organiserPayoutAmount: undefined,
+        organiserNetAmount: undefined,
+        paidMinor: undefined,
+        outstandingBalanceMinor: undefined,
+        depositAmount: undefined,
+      };
+    });
 
     res.status(200).json({
       success: true,
       data: paginated,
       pagination: {
         total,
-        page: parseInt(page),
-        limit: parseInt(limit),
-        totalPages: Math.ceil(total / parseInt(limit)),
+        page: pageNum,
+        limit: limitNum,
+        totalPages: Math.ceil(total / limitNum),
       },
     });
   } catch (err) {
     console.error("[GET UNIFIED BOOKINGS ERROR]", err);
     res.status(500).json({ success: false, message: "Server error fetching bookings" });
+  }
+};
+
+// ============================================================================
+// EXPORT VENUE BOOKINGS CSV (Platform + Manual + Handover + Balances)
+// ============================================================================
+const exportBookingsCSV = async (req, res) => {
+  try {
+    const { bookings, opsByBookingId, venues } = await loadFilteredUnifiedBookings(req.user.id, req.query);
+    const nonOwnedVenueIds = venues
+      .filter((v) => String(v.createdBy) !== String(req.user.id))
+      .map((v) => String(v._id));
+
+    let hasFinancePerm = venues.length > 0;
+    if (nonOwnedVenueIds.length > 0) {
+      const financeInvites = await CoOrganiserInvitation.find({
+        coOrganiser: req.user.id,
+        status: "ACCEPTED",
+        permissions: { $in: ["VIEW_FINANCES", "ALL_ACCESS"] },
+      })
+        .select("listings.listingId")
+        .lean();
+      const allowedFinanceVenueIds = new Set(
+        financeInvites.flatMap((inv) =>
+          (inv.listings || []).map((l) => String(l.listingId))
+        )
+      );
+      hasFinancePerm = nonOwnedVenueIds.every((id) => allowedFinanceVenueIds.has(id));
+    }
+
+    const { formatVenueBookingsCsv } = require("../../services/venueExport.service");
+    const csv = formatVenueBookingsCsv({
+      bookings,
+      operationsByBookingId: opsByBookingId,
+      hasFinancePerm,
+    });
+    const { recordVenueActivity } = require("../../services/recordAudit.service");
+    for (const v of venues.slice(0, 10)) {
+      recordVenueActivity({
+        eventCenter: v._id,
+        venueDoc: v,
+        action: "DATA_EXPORTED",
+        actorId: req.user.id,
+        summary: `Exported venue bookings CSV (${bookings.length} row(s), finance=${hasFinancePerm ? "included" : "redacted"})`,
+        metadata: { exportType: "VENUE_BOOKINGS_CSV", rowCount: bookings.length, hasFinancePerm },
+        req,
+      }).catch(() => {});
+    }
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="munasaba_venue_bookings_${dateStamp}.csv"`);
+    res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+    res.send(csv);
+  } catch (err) {
+    console.error("[EXPORT VENUE BOOKINGS CSV ERROR]", err);
+    res.status(500).json({ success: false, message: "Server error exporting venue bookings" });
+  }
+};
+
+// ============================================================================
+// GENERATE BRANDED PDF BOOKING INVOICE / RECEIPT
+// ============================================================================
+const generateBookingInvoicePDF = async (req, res) => {
+  const { bookingId } = req.params;
+  try {
+    let booking = null;
+    let eventCenterId = null;
+    let venueDoc = null;
+
+    if (mongoose.Types.ObjectId.isValid(bookingId)) {
+      booking = await EventCenterBooking.findById(bookingId)
+        .populate("eventCenter", "venueName location createdBy")
+        .lean();
+      if (booking) {
+        venueDoc = booking.eventCenter;
+        eventCenterId = booking.eventCenter?._id || booking.eventCenter;
+      }
+    }
+
+    if (!booking) {
+      venueDoc = await EventCenter.findOne({
+        $or: [
+          { "availability.unavailableDates": { $elemMatch: { bookingId, type: "MANUAL" } } },
+          { "availability.unavailableSlots": { $elemMatch: { bookingId, type: "MANUAL" } } },
+        ],
+      }).lean();
+      if (!venueDoc) {
+        const hist = await BookingHistory.findOne({ bookingId, bookingType: "MANUAL" }).lean();
+        if (hist) venueDoc = await EventCenter.findById(hist.eventCenter).lean();
+      }
+      if (!venueDoc) {
+        const saved = await require("../../models/client/bookingOperations.schema")
+          .findOne({ bookingId, bookingSnapshot: { $exists: true } })
+          .select("eventCenter")
+          .lean();
+        if (saved) venueDoc = await EventCenter.findById(saved.eventCenter).lean();
+      }
+      if (!venueDoc) return res.status(404).json({ success: false, message: "Booking not found" });
+      eventCenterId = venueDoc._id;
+      booking = (await getManualBookings([venueDoc])).find((item) => item.bookingId === bookingId);
+      if (!booking) return res.status(404).json({ success: false, message: "Booking not found" });
+    }
+
+    const auth = await authorizeBookingAccess(req.user.id, eventCenterId);
+    if (!auth.authorized) {
+      return res.status(403).json({ success: false, message: auth.error });
+    }
+    const { hasVenuePermission } = require("../../services/venueAccess.service");
+    const fullVenue = venueDoc?.createdBy ? venueDoc : await EventCenter.findById(eventCenterId).select("createdBy venueName").lean();
+    if (!(await hasVenuePermission(req.user.id, fullVenue, ["VIEW_FINANCES"]))) {
+      return res.status(403).json({ success: false, message: "Finance access is required to download financial booking invoices." });
+    }
+
+    const opsRecord = await require("../../models/client/bookingOperations.schema")
+      .findById(`${eventCenterId}:${booking._id || bookingId}`)
+      .lean();
+    const { ensureVenueBookingInvoiceNumber } = require("../../services/invoiceSequence.service");
+    const invoiceNumber = await ensureVenueBookingInvoiceNumber({
+      booking,
+      opsRecord,
+      eventCenterId,
+    });
+    if (invoiceNumber) {
+      booking = { ...booking, invoiceNumber };
+    }
+    const { attendanceForBookings } = require("../../services/bookingAttendance.service");
+    const attendanceList = await attendanceForBookings([booking]);
+    const sessions = attendanceList?.[0]?.attendance?.sessions || [];
+
+    const loc = venueDoc?.location;
+    const venueAddress = loc
+      ? [loc.addressString || loc.address, loc.city, loc.state, loc.country].filter(Boolean).join(", ")
+      : "";
+
+    const { generateVenueInvoicePDF } = require("../../services/venueExport.service");
+    const pdfBuffer = await generateVenueInvoicePDF({
+      booking,
+      invoiceNumber,
+      venueName: venueDoc?.venueName || booking.eventCenter?.venueName || "Event Center",
+      venueAddress,
+      opsRecord: opsRecord || {},
+      sessions,
+    });
+
+    const safeRef = String(invoiceNumber || booking.ticketNumber || booking.bookingId || booking._id).replace(/[^a-zA-Z0-9_-]/g, "");
+    const { recordVenueActivity } = require("../../services/recordAudit.service");
+    recordVenueActivity({
+      eventCenter: eventCenterId,
+      venueDoc: fullVenue,
+      action: "DATA_EXPORTED",
+      actorId: req.user.id,
+      bookingId: String(booking._id || bookingId),
+      guestName: booking.guestName || booking.guestDetails?.fullName || "",
+      summary: `Exported PDF invoice ${invoiceNumber || safeRef}`,
+      metadata: {
+        exportType: "BOOKING_INVOICE_PDF",
+        bookingId: String(booking._id || bookingId),
+        invoiceNumber: invoiceNumber || null,
+      },
+      req,
+    }).catch(() => {});
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `attachment; filename="munasaba_invoice_${safeRef}.pdf"`);
+    res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+    res.send(pdfBuffer);
+  } catch (err) {
+    console.error("[GENERATE BOOKING INVOICE PDF ERROR]", err);
+    res.status(500).json({ success: false, message: "Server error generating booking invoice" });
   }
 };
 
@@ -406,16 +675,40 @@ const getBookingFullDetails = async (req, res) => {
         Math.max(0, Number(booking.totalPrice?.amount || 0) - Number(booking.platformFeeAmount || 0))
       : booking.rescheduledPrice?.amount ?? booking.totalPrice?.amount ?? 0;
 
+    const { hasVenuePermission } = require("../../services/venueAccess.service");
+    const venueForPerm = await EventCenter.findById(eventCenterId).select("createdBy").lean();
+    const canFinance = await hasVenuePermission(req.user.id, venueForPerm, ["VIEW_FINANCES"]);
+
     res.status(200).json({
       success: true,
       data: {
-        booking: {
-          ...booking,
-          organiserNetAmount,
-        },
-        activity,
+        booking: canFinance
+          ? {
+              ...booking,
+              organiserNetAmount,
+            }
+          : {
+              ...booking,
+              totalPrice: undefined,
+              subtotalPrice: undefined,
+              rescheduledPrice: undefined,
+              platformFeeAmount: undefined,
+              organiserPayoutAmount: undefined,
+              organiserNetAmount: undefined,
+              depositAmount: undefined,
+            },
+        activity: canFinance
+          ? activity
+          : activity.map((entry) => ({
+              ...entry,
+              totalPrice: undefined,
+              previousPrice: undefined,
+              priceDifferenceMinor: undefined,
+              balanceMinor: undefined,
+              refundMinor: undefined,
+            })),
         isPlatform,
-        paymentSummary,
+        paymentSummary: canFinance ? paymentSummary : null,
         hasRescheduleAdjustment: Boolean(opsRecord?.rescheduleAdjustment),
         isCustomerLinked: Boolean(opsRecord?.customerId),
       },
@@ -434,4 +727,6 @@ module.exports = {
   getUnifiedBookings,
   getBookingActivity,
   getBookingFullDetails,
+  exportBookingsCSV,
+  generateBookingInvoicePDF,
 };

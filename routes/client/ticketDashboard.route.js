@@ -18,4 +18,13 @@ router.get("/stats/:eventId/attendees", ticketDashboardController.getEventAttend
 // GET /api/ticket-dashboard/stats/:eventId/attendees/export
 router.get("/stats/:eventId/attendees/export", ticketDashboardController.exportEventAttendeesCSV);
 
+// GET /api/ticket-dashboard/stats/:eventId/sales/export
+router.get("/stats/:eventId/sales/export", ticketDashboardController.exportEventSalesCSV);
+
+// POST /api/ticket-dashboard/stats/:eventId/manual-tickets
+router.post("/stats/:eventId/manual-tickets", ticketDashboardController.issueManualEventTickets);
+
+// GET /api/ticket-dashboard/stats/:eventId/activity
+router.get("/stats/:eventId/activity", ticketDashboardController.getEventActivity);
+
 module.exports = router;

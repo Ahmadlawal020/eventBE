@@ -27,7 +27,7 @@ const getStaffMembers = asyncHandler(async (req, res) => {
   }
 
   if (role) query.roles = role;
-  
+
   if (status === "active") {
     const activeStatus = [{ status: "active" }, { status: { $exists: false } }];
     if (query.$or) {
@@ -277,7 +277,7 @@ const updateStaffStatus = asyncHandler(async (req, res) => {
 
   // Prevent suspending oneself
   if (req.user && req.user.id === id) {
-     return res.status(403).json({ success: false, message: "Cannot suspend your own account" });
+    return res.status(403).json({ success: false, message: "Cannot suspend your own account" });
   }
 
   const previousValue = { isActive: staff.isActive, status: staff.status };
@@ -382,25 +382,17 @@ const getStaffActivity = asyncHandler(async (req, res) => {
     return res.status(404).json({ success: false, message: "Staff member not found" });
   }
 
-  let StaffActivity;
-  try {
-    StaffActivity = require("../../models/client/staffActivity.schema");
-  } catch {
-    return res.status(200).json({
-      success: true,
-      data: { activities: [], pagination: { total: 0, page: 1, pages: 0 } },
-    });
-  }
-
-  const skip = (Number(page) - 1) * Number(limit);
+  const AdminAuditLog = require("../../models/management/adminAuditLog.schema");
+  const pageNum = Math.max(1, Number(page) || 1);
+  const limitNum = Math.min(100, Math.max(1, Number(limit) || 20));
+  const skip = (pageNum - 1) * limitNum;
   const [activities, total] = await Promise.all([
-    StaffActivity.find({ staff: id })
-      .populate("organiser", "firstName surname email")
+    AdminAuditLog.find({ admin: id })
       .sort({ createdAt: -1 })
       .skip(skip)
-      .limit(Number(limit))
+      .limit(limitNum)
       .lean(),
-    StaffActivity.countDocuments({ staff: id }),
+    AdminAuditLog.countDocuments({ admin: id }),
   ]);
 
   res.status(200).json({
@@ -410,8 +402,8 @@ const getStaffActivity = asyncHandler(async (req, res) => {
       activities,
       pagination: {
         total,
-        page: Number(page),
-        pages: Math.ceil(total / Number(limit)),
+        page: pageNum,
+        pages: Math.ceil(total / limitNum),
       },
     },
   });
@@ -511,20 +503,28 @@ const deleteStaff = asyncHandler(async (req, res) => {
 
   // Prevent deleting oneself
   if (req.user && req.user.id === id) {
-     return res.status(403).json({ success: false, message: "Cannot delete your own account" });
+    return res.status(403).json({ success: false, message: "Cannot delete your own account" });
   }
 
-  await Staff.deleteOne({ _id: id });
+  // Deactivate & lock staff account instead of hard-deleting (preserves foreign-key attribution in AdminAuditLog, refunds & moderation)
+  staff.isActive = false;
+  staff.accountStatus = "Locked";
+  staff.refreshToken = null;
+  staff.sessionVersion = (staff.sessionVersion || 0) + 1;
+  staff.suspendedAt = new Date();
+  staff.suspendedBy = req.user?.id || null;
+  staff.suspensionReason = "Account terminated by administrator";
+  await staff.save();
 
   await recordAdminAction({
     req,
-    action: "STAFF_DELETED",
+    action: "STAFF_TERMINATED",
     targetType: "Staff",
     targetId: staff._id,
-    metadata: { email: staff.email },
+    metadata: { email: staff.email, employeeId: staff.employeeId },
   });
 
-  res.status(200).json({ success: true, message: "Staff member deleted successfully" });
+  res.status(200).json({ success: true, message: "Staff member terminated and access revoked" });
 });
 
 module.exports = {

@@ -125,18 +125,55 @@ exports.getCoOrganiserDetailedProfile = async (req, res) => {
       return res.status(404).json({ success: false, message: "Co-organiser not found" });
     }
 
-    // Find all accepted invitations to see which listings and permissions they have
-    const invitations = await CoOrganiserInvitation.find({
-      host: organiserId,
-      coOrganiser: coOrganiserId,
-      status: "ACCEPTED"
-    }).populate("listings.listingId", "title name venueName images bannerImage type");
+    // Find active and historical invitations + unified co-organiser activity timeline
+    const { getUnifiedOrganiserActivities } = require("../../services/recordAudit.service");
+    const [allInvitations, activityFeed] = await Promise.all([
+      CoOrganiserInvitation.find({
+        host: organiserId,
+        coOrganiser: coOrganiserId,
+        status: { $in: ["ACCEPTED", "REMOVED", "LEFT", "REVOKED"] },
+      })
+        .populate("listings.listingId", "title name venueName images bannerImage type")
+        .populate("permissionHistory.changedBy", "firstName surname email")
+        .sort({ updatedAt: -1 }),
+      getUnifiedOrganiserActivities({
+        userId: organiserId,
+        actorId: coOrganiserId,
+        limit: 40,
+      }),
+    ]);
+
+    const invitations = allInvitations.filter((inv) => inv.status === "ACCEPTED");
+    const historicalInvitations = allInvitations.filter((inv) => inv.status !== "ACCEPTED");
+    const permissionHistory = allInvitations
+      .flatMap((inv) => {
+        const listingLabel = (inv.listings || [])
+          .map((l) => l.listingId?.title || l.listingId?.venueName)
+          .filter(Boolean)
+          .join(", ");
+        return (inv.permissionHistory || []).map((entry) => ({
+          action: entry.action,
+          listingTitle: listingLabel || "",
+          previousPermissions: entry.previousPermissions || [],
+          newPermissions: entry.newPermissions || [],
+          changedAt: entry.changedAt || inv.updatedAt,
+          reason: entry.reason || "",
+          changedByName:
+            entry.changedBy && typeof entry.changedBy === "object"
+              ? `${entry.changedBy.firstName || ""} ${entry.changedBy.surname || ""}`.trim() || entry.changedBy.email
+              : "Organiser",
+        }));
+      })
+      .sort((a, b) => new Date(b.changedAt || 0).getTime() - new Date(a.changedAt || 0).getTime());
 
     res.json({
       success: true,
       data: {
         profile: coOrganiserUser,
-        invitations
+        invitations,
+        historicalInvitations,
+        permissionHistory,
+        activities: activityFeed.items || [],
       }
     });
   } catch (error) {

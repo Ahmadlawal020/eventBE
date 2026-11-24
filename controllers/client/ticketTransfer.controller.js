@@ -209,12 +209,43 @@ const acceptTransfer = async (req, res) => {
       const newTicketNumber = generateTicketNumber(prefix);
       const changes = { [ownerField]: userId, ticketNumber: newTicketNumber, qrPayload: generateQRPayload(newTicketNumber, entityId, qrType) };
       if (request.ticketCategory !== "USER_EVENT") {
+        if (!ticket.originalBuyer) {
+          changes.originalBuyer = ticket.buyer;
+        }
+        if (!ticket.originalGuestDetails?.fullName && ticket.guestDetails) {
+          changes.originalGuestDetails = ticket.guestDetails;
+        }
         const recipient = await User.findById(userId).select("firstName surname email phoneNumber").session(session).lean();
         if (recipient) Object.assign(changes, { "guestDetails.fullName": `${recipient.firstName} ${recipient.surname}`.trim(), "guestDetails.email": recipient.email, ...(recipient.phoneNumber ? { "guestDetails.phoneNumber": recipient.phoneNumber } : {}) });
       }
       const updatedTicket = await Model.findOneAndUpdate({ _id: request.ticketId, ticketNumber: ticket.ticketNumber, [ownerField]: request.sender, ...statusFilter },
         { $set: changes, $push: { transferHistory: { fromUser: request.sender, toUser: userId, transferredAt: new Date(), previousTicketNumber: ticket.ticketNumber } } }, { new: true, session });
       if (!updatedTicket) throw Object.assign(new Error("Ticket changed. Refresh before accepting again."), { statusCode: 409 });
+      const { recordEventActivity, recordVenueActivity } = require("../../services/recordAudit.service");
+      if (request.ticketCategory === "USER_EVENT") {
+        await recordEventActivity({
+          event: entityId,
+          action: "TICKET_TRANSFERRED",
+          actorId: userId,
+          actorRole: "GUEST",
+          ticketNumber: newTicketNumber,
+          tierName: ticket.ticketName || "",
+          summary: `Transferred ticket ${ticket.ticketNumber} → ${newTicketNumber}`,
+          metadata: { fromUser: request.sender, toUser: userId, previousTicketNumber: ticket.ticketNumber },
+          session,
+        });
+      } else {
+        await recordVenueActivity({
+          eventCenter: entityId,
+          action: "BOOKING_TRANSFERRED",
+          actorId: userId,
+          actorRole: "GUEST",
+          bookingId: String(request.ticketId),
+          summary: `Transferred venue booking pass ${ticket.ticketNumber} → ${newTicketNumber}`,
+          metadata: { fromUser: request.sender, toUser: userId, previousTicketNumber: ticket.ticketNumber },
+          session,
+        });
+      }
       if (request.ticketCategory !== "USER_EVENT") {
         const Operations = require("../../models/client/bookingOperations.schema");
         await Operations.updateOne(
@@ -305,11 +336,17 @@ const cancelTransfer = async (req, res) => {
   const { requestId } = req.params;
 
   try {
-    const request = await TicketTransferRequest.findOneAndDelete({
-      _id: requestId,
-      sender: senderId,
-      status: "PENDING",
-    });
+    const request = await TicketTransferRequest.findOneAndUpdate(
+      {
+        _id: requestId,
+        sender: senderId,
+        status: "PENDING",
+      },
+      {
+        $set: { status: "CANCELLED" },
+      },
+      { new: true }
+    );
 
     if (!request) {
       const exists = await TicketTransferRequest.findById(requestId).select("sender status").lean();
@@ -317,13 +354,6 @@ const cancelTransfer = async (req, res) => {
       if (String(exists.sender) !== senderId) return res.status(403).json({ success: false, message: "You did not initiate this transfer." });
       return res.status(400).json({ success: false, message: `Request is no longer pending (status: ${exists.status}).` });
     }
-
-    // Clean up the notification sent to recipient
-    await Notification.deleteOne({
-      recipient: request.recipient,
-      type: "TICKET_TRANSFER_REQUEST",
-      referenceId: request._id,
-    });
 
     res.status(200).json({
       success: true,
@@ -372,7 +402,7 @@ const getPendingTransfers = async (req, res) => {
         // A list read must not cancel a request using a stale snapshot. Admission
         // and transfer acceptance share the current occurrence/end-time rules.
         if (!ticket || ticket.status !== "UNREDEEMED" || ticket.refundHold ||
-            String(ticket.owner) !== String(request.sender?._id || request.sender)) continue;
+          String(ticket.owner) !== String(request.sender?._id || request.sender)) continue;
         try {
           require("../../services/eventEntry.service").assertEntryOpen(ticket.eventId);
           require("../../services/eventOccurrence.service").assertTicketOccurrence(ticket, ticket.eventId);

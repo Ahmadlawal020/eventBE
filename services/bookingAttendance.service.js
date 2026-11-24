@@ -72,11 +72,15 @@ function attendanceFor(booking, records = [], now = new Date()) {
     const phase = now < new Date(session.startsAt) ? "UPCOMING" : now >= new Date(session.endsAt) ? "ENDED" : "ONGOING";
     const legacyApplies = legacy && new Date(legacy.checkedInAt) >= new Date(session.startsAt) && new Date(legacy.checkedInAt) < new Date(session.endsAt);
     if (legacyApplies) legacyMatched = true;
-    const status = record?.status || (legacyApplies ? "ATTENDED" : phase === "ENDED" ? "UNCONFIRMED" : phase === "ONGOING" ? "AWAITING_CHECK_IN" : "UPCOMING");
+    const rawStatus = record?.status || (legacyApplies ? "ATTENDED" : phase === "ENDED" ? "UNCONFIRMED" : phase === "ONGOING" ? "AWAITING_CHECK_IN" : "UPCOMING");
+    const status = rawStatus === "UNCHECKED_IN"
+      ? (phase === "ENDED" ? "UNCONFIRMED" : phase === "ONGOING" ? "AWAITING_CHECK_IN" : "UPCOMING")
+      : rawStatus;
     return { ...session, phase, status, revision: record?.revision || 0,
       audit: record?.audit || (legacyApplies ? [{ status: "ATTENDED", actor: legacy.checkedInBy, at: legacy.checkedInAt, method: legacy.method || "MANUAL", reason: "Previous check-in matched to this session" }] : []),
       canMarkAttended: eligible && phase !== "UPCOMING" && status !== "ATTENDED",
       canMarkNoShow: eligible && phase === "ENDED" && status !== "NO_SHOW",
+      canUndoCheckIn: eligible && phase === "ONGOING" && status === "ATTENDED",
     };
   });
   const summary = { attended: 0, noShow: 0, unconfirmed: 0, awaiting: 0, upcoming: 0, total: sessions.length };
@@ -99,7 +103,7 @@ async function loadBooking(eventCenterId, bookingId) {
 }
 async function saveAttendance({ eventCenterId, bookingId, sessionId, status, expectedRevision, reason, proofVerified, actor, method = "MANUAL", booking, now = new Date() }) {
   const Attendance = require("../models/client/bookingAttendance.schema");
-  if (!["ATTENDED", "NO_SHOW"].includes(status)) fail(400, "Choose attended or no-show.");
+  if (!["ATTENDED", "NO_SHOW", "UNCHECKED_IN"].includes(status)) fail(400, "Choose attended, no-show, or undo check-in.");
   if (!Number.isInteger(expectedRevision) || expectedRevision < 0) fail(400, "Refresh attendance before saving.");
   booking ||= await loadBooking(eventCenterId, bookingId);
   const records = await Attendance.find({ eventCenter: eventCenterId, bookingId }).lean();
@@ -109,12 +113,41 @@ async function saveAttendance({ eventCenterId, bookingId, sessionId, status, exp
   if (!session) fail(409, "The booking dates changed. Refresh and select a current session.");
   if (session.revision !== expectedRevision) fail(409, "Attendance was changed by someone else. Refresh and try again.");
   if (session.status === status) fail(409, "This session already has that attendance status.");
-  if (status === "ATTENDED" ? !session.canMarkAttended : !session.canMarkNoShow) fail(400, "This attendance action is not available yet.");
+  if (
+    status === "ATTENDED"
+      ? !session.canMarkAttended
+      : status === "UNCHECKED_IN"
+        ? !session.canUndoCheckIn
+        : !session.canMarkNoShow
+  ) {
+    fail(400, "This attendance action is not available yet.");
+  }
   const note = typeof reason === "string" ? reason.trim() : "";
   if (note.length > 500) fail(400, "Keep the reason under 500 characters.");
-  if ((session.phase === "ENDED" || ["ATTENDED", "NO_SHOW"].includes(session.status)) && !note) fail(400, "A reason is required for attendance decisions and corrections.");
+  if ((session.phase === "ENDED" || status === "UNCHECKED_IN" || ["ATTENDED", "NO_SHOW"].includes(session.status)) && !note) fail(400, "A reason is required for attendance decisions and corrections.");
   if (status === "ATTENDED" && proofVerified !== true) fail(400, "Confirm the guest's proof of booking before marking attendance.");
-  const audit = { status, previousStatus: session.status, actor, at: now, reason: note, method, proofVerified: proofVerified === true };
+  let actorCtx = { actorRole: "ORGANISER", actorSnapshot: { name: "", email: "", role: "ORGANISER" } };
+  let recordVenueActivity = null;
+  if (typeof __dirname === "string") {
+    const auditSvc = require("./recordAudit.service");
+    recordVenueActivity = auditSvc.recordVenueActivity;
+    actorCtx = await auditSvc.resolveActorContext({
+      actorId: actor,
+      listingType: "EventCenter",
+      listingId: eventCenterId,
+    });
+  }
+  const audit = {
+    status,
+    previousStatus: session.status,
+    actor,
+    actorRole: actorCtx.actorRole,
+    actorSnapshot: actorCtx.actorSnapshot,
+    at: now,
+    reason: note,
+    method,
+    proofVerified: proofVerified === true,
+  };
   const id = `${eventCenterId}:${bookingId}:${sessionId}`;
   try {
     if (expectedRevision === 0) {
@@ -128,6 +161,49 @@ async function saveAttendance({ eventCenterId, bookingId, sessionId, status, exp
   } catch (error) {
     if (error.code === 11000) fail(409, "Attendance was changed by someone else. Refresh and try again.");
     throw error;
+  }
+
+  if (typeof __dirname === "string") {
+    const mongoose = require("mongoose");
+    if (mongoose.connection.readyState === 1) {
+      const History = require("../models/client/bookingHistory.schema");
+      const guestLabel = booking.guestName || booking.guestDetails?.fullName || "Guest";
+      if (status === "ATTENDED") {
+        await History.create({
+          eventCenter: eventCenterId,
+          ticket: mongoose.Types.ObjectId.isValid(bookingId) ? bookingId : null,
+          bookingId: String(bookingId),
+          bookingType: booking.bookingType === "MANUAL" || String(bookingId).startsWith("manual-") ? "MANUAL" : "PLATFORM",
+          bookingUnit: booking.bookingUnit || "day",
+          action: "CHECKED_IN",
+          performedBy: actor,
+          actorRole: actorCtx.actorRole,
+          actorSnapshot: actorCtx.actorSnapshot,
+          dates: booking.selectedDates || booking.dates || [],
+          guestName: guestLabel,
+          reason: note || undefined,
+          totalPrice: booking.totalPrice,
+        }).catch(() => {});
+      }
+      if (typeof recordVenueActivity === "function") {
+        await recordVenueActivity({
+          eventCenter: eventCenterId,
+          action: status === "ATTENDED" ? "BOOKING_CHECKED_IN" : "BOOKING_ATTENDANCE_UPDATED",
+          actorId: actor,
+          actorRole: actorCtx.actorRole,
+          bookingId: String(bookingId),
+          guestName: guestLabel,
+          summary:
+            status === "ATTENDED"
+              ? `Checked in ${guestLabel} (${session.date}) via ${method}`
+              : status === "UNCHECKED_IN"
+                ? `Reverted check-in for ${guestLabel} (${session.date})`
+                : `Marked ${guestLabel} as no-show (${session.date})`,
+          reason: note,
+          metadata: { sessionId, method, status },
+        }).catch(() => {});
+      }
+    }
   }
   return { sessionId, status, revision: expectedRevision + 1, recordedAt: now };
 }

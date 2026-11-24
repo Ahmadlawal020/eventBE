@@ -11,13 +11,15 @@ function cancellationTerms(booking, now = new Date()) {
   const policy = booking.cancellationPolicy || {};
   const sessions = bookingSessions(booking);
   const startsAt = sessions.length ? new Date(Math.min(...sessions.map(s => +new Date(s.startsAt)))) : null;
+  const hasStarted = Boolean(startsAt && now >= startsAt);
+  const hasUpcomingSession = sessions.some(s => new Date(s.startsAt) > now);
   const noticeHours = policy.noticeHours ?? 24;
   const deadline = startsAt ? new Date(+startsAt - noticeHours * 3600000) : null;
-  const active = ["ACTIVE", "CONFIRMED"].includes(booking.status) && booking.paymentStatus === "COMPLETED" &&
-    !booking.paymentResolutionRequired && !booking.checkIn?.isCheckedIn && !booking.refund?.state;
-  const canOrganiserCancel = Boolean(active && startsAt && now < startsAt);
-  return { policy, deadline, canOrganiserCancel,
-    canGuestCancel: Boolean(canOrganiserCancel && policy.allowGuestCancellation === true && deadline && now <= deadline) };
+  const activeBase = ["ACTIVE", "CONFIRMED"].includes(booking.status) && booking.paymentStatus === "COMPLETED" &&
+    !booking.paymentResolutionRequired && !booking.refund?.state;
+  const canOrganiserCancel = Boolean(activeBase && hasUpcomingSession);
+  return { policy, deadline, hasStarted, canOrganiserCancel,
+    canGuestCancel: Boolean(activeBase && !booking.checkIn?.isCheckedIn && startsAt && now < startsAt && policy.allowGuestCancellation === true && deadline && now <= deadline) };
 }
 function refundAmount(booking) {
   const amount = booking.subtotalPrice?.amount;
@@ -37,22 +39,19 @@ async function adjustedRefund(booking, session = null) {
 async function preview(booking, guest = false) {
   const terms = cancellationTerms(booking);
   const payout = await Payout.findOne({ booking: booking._id }).lean();
-  const payoutInFlight = booking.bookingMode === "REVIEW" && payout && ["PREPARING", "SUBMITTING", "PENDING"].includes(payout.status);
   let amount = null;
   let priceError;
   try { amount = await adjustedRefund(booking); } catch (error) { priceError = error.message; }
-  const providerRefund = booking.bookingMode === "REVIEW" && (!payout || ["READY", "FAILED", "NEEDS_ATTENTION", "CANCELLED"].includes(payout.status));
   const maxDays = terms.policy.refundDays || 7;
   const minDays = terms.policy.refundMinDays != null ? Math.min(terms.policy.refundMinDays, maxDays) : maxDays;
   const deadlineText = minDays < maxDays ? `${minDays}-${maxDays} days` : `${maxDays} ${maxDays === 1 ? "day" : "days"}`;
-  return { ...terms, payoutStatus: payout?.status || null, canCancel: (guest ? terms.canGuestCancel : terms.canOrganiserCancel) && !payoutInFlight && amount !== null,
+  return { ...terms, payoutStatus: payout?.status || null, canCancel: (guest ? terms.canGuestCancel : terms.canOrganiserCancel) && amount !== null,
     refundMinor: amount, currency: booking.totalPrice.currency,
-    terms: providerRefund
-      ? "The booking payout has not been settled to the organiser yet. Cancelling will queue a full provider refund of the collected payment."
-      : "The organiser refunds the booking price directly within " + deadlineText +
+    terms: terms.hasStarted
+      ? "This booking has already started. Any refund for the remaining cancelled time is handled manually by the organiser within " + deadlineText + ". Platform fees are excluded."
+      : "The organiser refunds the booking price manually within " + deadlineText +
         ". Platform fees are excluded. Submit bank details from your ticket, then confirm only after receiving the money.",
-    unavailableReason: payoutInFlight ? "The booking payout is currently in flight with the payment provider. Refresh shortly or contact support." :
-      amount === null ? priceError || "This booking needs a price review by support." : "Cancellation is unavailable or its deadline has passed." };
+    unavailableReason: amount === null ? priceError || "This booking needs a price review by support." : "Cancellation is unavailable or its deadline has passed." };
 }
 async function cancel(id, { actor, guest = false, reason = "", expectedRefundMinor, adminOverride = false } = {}) {
   if (typeof reason !== "string" || reason.length > 1000) throw fail("Keep the cancellation reason under 1000 characters.");
@@ -67,59 +66,6 @@ async function cancel(id, { actor, guest = false, reason = "", expectedRefundMin
       throw fail(guest ? "Cancellation is not allowed or the cancellation deadline has passed." : "Only paid bookings that have not started can be cancelled.", 409);
     if (adminOverride && (!["ACTIVE", "CONFIRMED"].includes(booking.status) || booking.paymentStatus !== "COMPLETED"))
       throw fail("Only active or confirmed paid bookings can be cancelled.", 409);
-    const payout = await Payout.findOne({ booking: id }).session(session);
-    if (booking.bookingMode === "REVIEW" && payout && ["PREPARING", "SUBMITTING", "PENDING"].includes(payout.status))
-      throw fail("The booking payout is currently in flight with the payment provider. Resolve the payout before cancelling.", 409);
-    const useProviderRefund = booking.bookingMode === "REVIEW" && (!payout || ["READY", "FAILED", "NEEDS_ATTENTION", "CANCELLED"].includes(payout.status));
-    if (useProviderRefund) {
-      if (payout && payout.status !== "CANCELLED") {
-        payout.status = "CANCELLED";
-        payout.lastError = "Cancelled before payout settlement due to booking cancellation";
-        await payout.save({ session });
-      }
-      const providerRefundMinor = booking.paymentStatus === "COMPLETED" && booking.paymentReference ? Math.round(booking.totalPrice.amount * 100) : 0;
-      const venue = await Venue.findById(booking.eventCenter).session(session);
-      if (!venue) throw fail("Venue not found.", 404);
-      const now = new Date();
-      booking.status = "CANCELLED";
-      booking.cancellation = { at: now, actor, mode: "cancel", ...(reason.trim() ? { reason: reason.trim() } : {}) };
-      require("./venueReschedulePolicy.service").closeCancelledBookingRequest(booking, actor, now);
-      if (providerRefundMinor) {
-        booking.paymentResolutionRequired = true;
-        booking.refund = { state: "QUEUED", requestedAt: now, amountMinor: providerRefundMinor };
-      }
-      await booking.save({ session });
-      await Venue.updateOne({ _id: venue._id }, { $pull: {
-        "availability.unavailableDates": { bookingId: String(id) },
-        "availability.unavailableSlots": { bookingId: String(id) },
-      } }, { session });
-      await require("../models/client/bookingHistory.schema").create([{
-        eventCenter: venue._id, ticket: id, bookingId: String(id), bookingType: "PLATFORM",
-        bookingUnit: booking.bookingUnit, action: "CANCELLED", performedBy: actor,
-        dates: booking.selectedDates, totalPrice: booking.rescheduledPrice || booking.totalPrice, refundMinor: providerRefundMinor, reason: reason.trim(),
-      }], { session });
-      const providerNotices = [{
-        key: "venue-cancelled:" + id, recipient: booking.buyer, type: "BOOKING_CANCELLED",
-        title: "Booking cancelled", message: providerRefundMinor ? "Your booking was cancelled before organiser payout. Your refund has been queued with the payment provider." : "Your booking was cancelled.",
-        data: { screen: "TicketDetails", ticketId: String(id), bookingId: String(id) },
-      }];
-      const hostRecipients = [...new Set([booking.organiser, ...(venue.coOrganisers || [])].filter(Boolean).map(String))]
-        .filter((r) => guest || r !== String(actor));
-      for (const recipient of hostRecipients) {
-        providerNotices.push({
-          key: `venue-cancelled-host:${id}:${recipient}`,
-          recipient,
-          type: "BOOKING_CANCELLED",
-          title: "Event center booking cancelled",
-          message: providerRefundMinor
-            ? `${venue.venueName || "Venue"}: a booking was cancelled before payout and a provider refund was queued.`
-            : `${venue.venueName || "Venue"}: a booking was cancelled.`,
-          data: { screen: "OrganiserVenueRefund", bookingId: String(id), venueId: String(venue._id) },
-        });
-      }
-      await queueNotices(providerNotices, session);
-      return booking;
-    }
     const amountMinor = await adjustedRefund(booking, session);
     if (expectedRefundMinor !== undefined && expectedRefundMinor !== amountMinor) throw fail("The refund amount changed. Refresh before cancelling.", 409);
     const venue = await Venue.findById(booking.eventCenter).session(session);
@@ -139,11 +85,36 @@ async function cancel(id, { actor, guest = false, reason = "", expectedRefundMin
       "availability.unavailableDates": { bookingId: String(id) },
       "availability.unavailableSlots": { bookingId: String(id) },
     } }, { session });
+    const { resolveActorContext, recordVenueActivity } = require("./recordAudit.service");
+    const actorCtx = await resolveActorContext({
+      actorId: actor,
+      listing: venue,
+      listingType: "EventCenter",
+      listingId: venue._id,
+      explicitRole: adminOverride ? "ADMIN" : guest ? "GUEST" : null,
+      session,
+    });
     await require("../models/client/bookingHistory.schema").create([{
       eventCenter: venue._id, ticket: id, bookingId: String(id), bookingType: "PLATFORM",
       bookingUnit: booking.bookingUnit, action: "CANCELLED", performedBy: actor,
+      actorRole: actorCtx.actorRole, actorSnapshot: actorCtx.actorSnapshot,
       dates: booking.selectedDates, totalPrice: booking.rescheduledPrice || booking.totalPrice, refundMinor: amountMinor, reason: reason.trim(),
     }], { session });
+    await recordVenueActivity({
+      eventCenter: venue._id,
+      venueDoc: venue,
+      organiser: booking.organiser,
+      action: "BOOKING_CANCELLED",
+      actorId: actor,
+      actorRole: actorCtx.actorRole,
+      bookingId: String(id),
+      guestName: booking.guestDetails?.fullName || "Guest",
+      amountMinor,
+      currency: booking.totalPrice?.currency || "NGN",
+      summary: `${guest ? "Guest" : adminOverride ? "Admin" : "Host"} cancelled venue booking (${String(id).slice(-6)})`,
+      reason: reason.trim(),
+      session,
+    });
     const directNotices = [
       { key: "venue-direct-cancelled:" + id, recipient: booking.buyer, type: "BOOKING_CANCELLED",
         title: "Booking cancelled", message: amountMinor ? "Open your refund details to submit bank details and track your direct refund." : "Your event center booking was cancelled. No payment refund is due.",

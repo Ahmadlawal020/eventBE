@@ -114,30 +114,49 @@ exports.getStaffDetailedProfile = async (req, res) => {
       ...centers.map(c => c._id)
     ];
 
-    // Find the accepted staff invitation that has at least one listing managed by the user or organized by this user
-    const invitation = await StaffInvitation.findOne({
+    // Find active or historical staff invitations managed by this organiser
+    const allInvitations = await StaffInvitation.find({
       staff: staffId,
-      status: "ACCEPTED",
+      status: { $in: ["ACCEPTED", "REMOVED", "LEFT", "REVOKED"] },
       $or: [
         { organiser: organiserId },
         { "listings.listingId": { $in: listingIds } }
       ]
-    }).select("permissions listings organiser");
+    })
+      .populate("listings.listingId", "title venueName images")
+      .populate("permissionHistory.changedBy", "firstName surname email")
+      .select("permissions listings organiser status permissionHistory acceptedAt revokedAt leftAt createdAt updatedAt")
+      .sort({ updatedAt: -1 });
 
-    if (!invitation) {
+    if (!allInvitations.length) {
       return res.status(403).json({ success: false, message: "Authorization failed: You do not manage this staff member." });
     }
 
+    const invitation = allInvitations.find((inv) => inv.status === "ACCEPTED") || null;
+    const permissionHistory = allInvitations
+      .flatMap((inv) =>
+        (inv.permissionHistory || []).map((entry) => ({
+          action: entry.action,
+          previousPermissions: entry.previousPermissions || [],
+          newPermissions: entry.newPermissions || [],
+          changedAt: entry.changedAt || inv.updatedAt,
+          reason: entry.reason || "",
+          changedByName:
+            entry.changedBy && typeof entry.changedBy === "object"
+              ? `${entry.changedBy.firstName || ""} ${entry.changedBy.surname || ""}`.trim() || entry.changedBy.email
+              : "Organiser",
+        }))
+      )
+      .sort((a, b) => new Date(b.changedAt || 0).getTime() - new Date(a.changedAt || 0).getTime());
+
     // 3. Fetch Recent Activities
+    const organiserIdsForActs = [...new Set([organiserId, ...allInvitations.map((i) => i.organiser)].filter(Boolean))];
     const activities = await StaffActivity.find({ 
       staff: staffId,
-      $or: [
-        { organiser: organiserId },
-        { organiser: invitation.organiser }
-      ]
+      organiser: { $in: organiserIdsForActs },
     })
     .sort({ createdAt: -1 })
-    .limit(20);
+    .limit(30);
 
     res.json({
       success: true,
@@ -145,6 +164,7 @@ exports.getStaffDetailedProfile = async (req, res) => {
         profile: staffUser,
         stats: performance[0] || { ticketScans: 0, manualCheckIns: 0 },
         activities,
+        permissionHistory,
         access: invitation || { permissions: [], listings: [] }
       }
     });
@@ -204,25 +224,48 @@ exports.updateStaffAccess = async (req, res) => {
       }
     }
 
-    const invitation = await StaffInvitation.findOneAndUpdate(
-      { 
-        staff: staffId, 
-        status: "ACCEPTED",
-        $or: [
-          { organiser: organiserId },
-          { "listings.listingId": { $in: listings.map(l => l.listingId) } }
-        ]
-      },
-      { permissions, listings },
-      { new: true }
-    );
+    const existingInvitation = await StaffInvitation.findOne({
+      staff: staffId,
+      status: "ACCEPTED",
+      $or: [
+        { organiser: organiserId },
+        { "listings.listingId": { $in: listings.map((l) => l.listingId) } },
+      ],
+    });
 
-    if (!invitation) {
+    if (!existingInvitation) {
       return res.status(404).json({ success: false, message: "Staff relationship not found" });
     }
 
+    const previousPermissions = [...(existingInvitation.permissions || [])];
+    const replaceListings = req.body.replaceListings === true;
+    const mergedListings = replaceListings
+      ? listings
+      : (() => {
+          const byId = new Map();
+          for (const item of existingInvitation.listings || []) {
+            byId.set(String(item.listingId), {
+              listingId: item.listingId,
+              listingType: item.listingType,
+            });
+          }
+          for (const item of listings) {
+            byId.set(String(item.listingId), {
+              listingId: item.listingId,
+              listingType: item.listingType,
+            });
+          }
+          return Array.from(byId.values());
+        })();
+
+    const invitation = await StaffInvitation.findByIdAndUpdate(
+      existingInvitation._id,
+      { permissions, listings: mergedListings },
+      { new: true }
+    );
+
     // Ensure staff is added to the listing documents
-    for (const item of listings) {
+    for (const item of mergedListings) {
       if (item.listingType === "Event") {
         await Event.findByIdAndUpdate(item.listingId, { $addToSet: { staff: staffId } });
       } else if (item.listingType === "EventCenter") {
@@ -230,14 +273,21 @@ exports.updateStaffAccess = async (req, res) => {
       }
     }
 
-    // Log the permission change
+    // Log the permission change under the listing owner with before/after snapshot
     await StaffActivity.create({
       staff: staffId,
-      organiser: organiserId,
+      organiser: invitation.organiser,
       action: "PERMISSION_CHANGE",
       title: "Permissions Updated",
-      description: `Organiser updated permissions for staff`,
-      metadata: { updatedBy: organiserId }
+      description:
+        String(invitation.organiser) === String(organiserId)
+          ? "Organiser updated permissions for staff"
+          : "Co-organiser updated permissions for staff",
+      metadata: {
+        updatedBy: organiserId,
+        previousPermissions,
+        newPermissions: permissions,
+      },
     });
 
     res.json({

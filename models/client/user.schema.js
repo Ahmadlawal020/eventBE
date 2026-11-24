@@ -215,6 +215,7 @@ const userSchema = new mongoose.Schema(
 );
 
 userSchema.add({ sessionVersion: { type: Number, default: 0 } });
+userSchema.plugin(require("../plugins/legalHoldGuard"), { label: "User account" });
 
 // Assign codes across every account creation path.
 userSchema.pre("validate", function () {

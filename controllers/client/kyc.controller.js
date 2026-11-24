@@ -62,16 +62,12 @@ const submitKyc = asyncHandler(async (req, res) => {
     return res.status(409).json({ message: "Your selfie session expired or was already used. Please repeat the challenge." });
   }
 
-  // If there's an existing rejected one, clean up the files first
+  // Preserve rejected KYC submission as immutable historical record instead of hard-deleting
   if (existing) {
-    await Promise.all([
-      destroyCloudinaryImage(existing.idFrontImage?.publicId),
-      destroyCloudinaryImage(existing.idBackImage?.publicId),
-      destroyCloudinaryImage(existing.selfieImage?.publicId),
-    ]);
-
-    // Remove the old record
-    await IdentityVerification.deleteOne({ _id: existing._id });
+    await IdentityVerification.updateOne(
+      { _id: existing._id },
+      { $set: { status: "superseded", supersededAt: new Date() } }
+    );
   }
 
   // ── Create new verification record ──
@@ -123,7 +119,7 @@ const getKycStatus = asyncHandler(async (req, res) => {
     .sort({ createdAt: -1 })
     .lean();
 
-  if (!verification) {
+  if (!verification || verification.status === "cancelled" || verification.status === "superseded") {
     return res.json({
       hasSubmitted: false,
       status: null,
@@ -170,15 +166,10 @@ const cancelKyc = asyncHandler(async (req, res) => {
     });
   }
 
-  // Cleanup files from Cloudinary
-  await Promise.all([
-    destroyCloudinaryImage(verification.idFrontImage?.publicId),
-    destroyCloudinaryImage(verification.idBackImage?.publicId),
-    destroyCloudinaryImage(verification.selfieImage?.publicId),
-  ]);
-
-  // Delete database record
-  await IdentityVerification.deleteOne({ _id: verification._id });
+  // Mark verification cancelled rather than hard-deleting audit evidence
+  verification.status = "cancelled";
+  verification.supersededAt = new Date();
+  await verification.save();
 
   // Update user verified flag to false
   await User.findByIdAndUpdate(userId, { isIdentityVerified: false });

@@ -85,6 +85,24 @@ async function markRefundPaid(req, res) {
       data: { refundId: String(refund._id), screen: "RefundDetails" },
     }));
     if (!refund) return res.status(409).json({ success: false, message: "Upload a receipt for a refund with submitted bank details before marking it paid. Refresh if it was already paid." });
+    let recordEventActivity = null;
+    try {
+      ({ recordEventActivity } = require("../../services/recordAudit.service"));
+    } catch (_) {}
+    if (typeof recordEventActivity === "function") {
+      recordEventActivity({
+        event: refund.eventId,
+        organiser: refund.organiser,
+        action: "REFUND_PAID",
+        actorId: req.user.id,
+        actorRole: "ORGANISER",
+        amountMinor: refund.amountMinor,
+        currency: refund.currency || "NGN",
+        summary: `Marked direct event refund paid (${refund.currency || "NGN"} ${(Number(refund.amountMinor || 0) / 100).toFixed(2)})`,
+        metadata: { refundId: refund._id, organiserReference: organiserReference.trim() },
+        req,
+      }).catch(() => {});
+    }
     return res.json({ success: true, data: refund });
   } catch (error) {
     return res.status(error.name === "CastError" ? 400 : 500).json({ success: false, message: "Could not record refund payment." });

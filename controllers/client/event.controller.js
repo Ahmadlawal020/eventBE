@@ -468,6 +468,68 @@ const updateEvent = async (req, res) => {
           })), session);
         }
       }
+
+      let recordEventActivity = null;
+      try {
+        ({ recordEventActivity } = require("../../services/recordAudit.service"));
+      } catch (_) {}
+      const scheduleChanged =
+        Boolean(updatePayload.schedule) &&
+        (String(locked.schedule?.from || "") !== String(result.schedule?.from || "") ||
+          String(locked.schedule?.to || "") !== String(result.schedule?.to || ""));
+      const statusChanged = locked.status !== result.status;
+      const changedFields = Object.keys(updatePayload).filter((k) => k !== "saleVersion");
+
+      if (typeof recordEventActivity === "function") {
+        if (scheduleChanged) {
+          await recordEventActivity({
+            event: result._id,
+            eventDoc: result,
+            action: "EVENT_RESCHEDULED",
+            actorId: req.user.id,
+            summary: `Rescheduled "${result.title}"`,
+            previousValue: { schedule: locked.schedule },
+            newValue: { schedule: result.schedule },
+            req,
+            session,
+          });
+        } else if (statusChanged) {
+          await recordEventActivity({
+            event: result._id,
+            eventDoc: result,
+            action: result.status === "LISTED" && locked.status === "IN_PROGRESS" ? "EVENT_PUBLISHED" : "EVENT_STATUS_CHANGED",
+            actorId: req.user.id,
+            summary: `Changed event status from ${locked.status} to ${result.status}`,
+            previousValue: { status: locked.status },
+            newValue: { status: result.status },
+            req,
+            session,
+          });
+        } else if (changedFields.length > 0 && result.status !== "IN_PROGRESS") {
+          const beforeSnap = {};
+          const afterSnap = {};
+          for (const field of changedFields) {
+            if (field === "images") {
+              beforeSnap.imageCount = (locked.images || []).length;
+              afterSnap.imageCount = (result.images || []).length;
+            } else {
+              beforeSnap[field] = locked[field];
+              afterSnap[field] = result[field];
+            }
+          }
+          await recordEventActivity({
+            event: result._id,
+            eventDoc: result,
+            action: "EVENT_UPDATED",
+            actorId: req.user.id,
+            summary: `Updated event (${changedFields.slice(0, 4).join(", ")})`,
+            previousValue: beforeSnap,
+            newValue: afterSnap,
+            req,
+            session,
+          });
+        }
+      }
       return result;
     });
 

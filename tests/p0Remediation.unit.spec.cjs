@@ -180,10 +180,11 @@ test("P0 #5 & #7: clientVenueReschedule.complete honors on-time paid_at even whe
   assert.equal(attempt.status, "COMPLETED");
 });
 
-test("P0 #3: REVIEW-mode cancellation with unsettled/failed payout cancels payout and queues provider refund instead of deadlocking", async () => {
+test("P0 #3: Direct confirmed cancellation creates an organiser refund for subtotal, while declining a PENDING_REVIEW booking cancels READY payout and queues provider refund", async () => {
   mock.method(mongoose.connection, "transaction", (fn) => fn({}));
 
-  const booking = {
+  // Part A: Confirmed booking guest cancellation -> creates direct EventCenterRefund for subtotal (100,000 NGN = 10,000,000 minor)
+  const confirmedBooking = {
     _id: id1,
     buyer: id2,
     organiser: id3,
@@ -209,20 +210,62 @@ test("P0 #3: REVIEW-mode cancellation with unsettled/failed payout cancels payou
   mock.method(VenuePayout, "findOne", () => chainQuery(failedPayout));
   mock.method(BookingOperations, "findById", () => chainQuery(null));
 
-  const preview = await venueCancellation.preview(booking, true);
+  const preview = await venueCancellation.preview(confirmedBooking, true);
   assert.equal(preview.canCancel, true);
+  assert.equal(preview.refundMinor, 10000000);
 
-  mock.method(EventCenterBooking, "findById", () => chainQuery(booking));
-  mock.method(EventCenter, "findById", () => chainQuery({ _id: id1, venueName: "Hall A" }));
+  let createdRefundPayload = null;
+  const EventCenterRefund = require("../models/client/eventCenterRefund.schema");
+  mock.method(EventCenterRefund, "create", async (docs) => {
+    createdRefundPayload = docs[0];
+    return [{ _id: id3, ...docs[0] }];
+  });
+  mock.method(EventCenterBooking, "findById", () => chainQuery(confirmedBooking));
+  mock.method(EventCenter, "findById", () => chainQuery({ _id: id1, venueName: "Hall A", createdBy: id3 }));
   mock.method(EventCenter, "updateOne", async () => ({ modifiedCount: 1 }));
   mock.method(require("../models/client/bookingHistory.schema"), "create", async () => [{}]);
   mock.method(EventCenterRefundOutbox, "bulkWrite", async () => ({ upsertedCount: 1 }));
 
   const cancelled = await venueCancellation.cancel(id1, { actor: id2, guest: true, reason: "Change of plans" });
   assert.equal(cancelled.status, "CANCELLED");
-  assert.equal(failedPayout.status, "CANCELLED");
-  assert.equal(cancelled.refund.state, "QUEUED");
-  assert.equal(cancelled.refund.amountMinor, 11500000);
+  assert.equal(cancelled.cancellation.refundMode, "DIRECT");
+  assert.equal(createdRefundPayload.amountMinor, 10000000);
+
+  // Part B: Declining a PENDING_REVIEW booking cancels READY VenuePayout and queues full provider refund (115,000 NGN)
+  const pendingBooking = {
+    _id: id1,
+    buyer: id2,
+    organiser: id3,
+    eventCenter: id1,
+    bookingMode: "REVIEW",
+    bookingUnit: "day",
+    status: "PENDING_REVIEW",
+    paymentStatus: "COMPLETED",
+    paymentReference: "MNS-REV-2",
+    reviewDeadline: new Date(Date.now() + 3600000 * 12),
+    selectedDates: [{ date: future1 }],
+    totalPrice: { amount: 115000, currency: "NGN" },
+    subtotalPrice: { amount: 100000, currency: "NGN" },
+    save: async function () { return this; },
+  };
+  const readyPayout = {
+    _id: id3,
+    booking: id1,
+    status: "READY",
+    leaseUntil: null,
+    save: async function () { return this; },
+  };
+  EventCenterBooking.findById.mock.restore();
+  VenuePayout.findOne.mock.restore();
+  mock.method(EventCenterBooking, "findById", () => chainQuery(pendingBooking));
+  mock.method(VenuePayout, "findOne", () => chainQuery(readyPayout));
+
+  const venueLifecycle = require("../services/venueLifecycle.service");
+  const declined = await venueLifecycle.cancelVenueBooking(id1, { actor: id3, mode: "decline", reason: "Hall under maintenance" });
+  assert.equal(declined.status, "CANCELLED");
+  assert.equal(readyPayout.status, "CANCELLED");
+  assert.equal(declined.refund.state, "QUEUED");
+  assert.equal(declined.refund.amountMinor, 11500000);
 });
 
 test("P0 #9 & #12: RBAC middleware rejects typo/unauthorized roles and listingVisibility blocks archived/moderated venues", () => {

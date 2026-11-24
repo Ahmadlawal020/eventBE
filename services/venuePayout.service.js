@@ -12,8 +12,15 @@ async function confirmReviewBooking(id,actorId){
   if(!booking)throw fail("Booking not found",404);
   const venue=await Venue.findById(booking.eventCenter).session(session);
   const isOwner=String(booking.organiser)===String(actorId);
-  const isCoOrganiser=(venue?.coOrganisers||[]).some(c=>String(c)===String(actorId));
-  if(!isOwner && !isCoOrganiser)throw fail("Not authorised to accept this booking",403);
+  const CoOrganiserInvitation=require("../models/client/coOrganiserInvitation.schema");
+  const hasCoOrgManageAccess=!isOwner && Boolean(venue && await CoOrganiserInvitation.exists({
+    coOrganiser:actorId,
+    host:venue.createdBy||booking.organiser,
+    status:"ACCEPTED",
+    "listings.listingId":venue._id,
+    permissions:{$in:["MANAGE_BOOKINGS","ALL_ACCESS"]},
+  }).session(session));
+  if(!isOwner && !hasCoOrgManageAccess)throw fail("Not authorised to accept this booking",403);
   if(booking.status==="CONFIRMED")return {booking,changed:false};
   if(booking.status!=="PENDING_REVIEW" || booking.paymentStatus!=="COMPLETED" || booking.paymentResolutionRequired)throw fail("Only paid bookings awaiting review can be accepted",409);
   require("./venueReviewPolicy.service").assertReviewOpen(booking);

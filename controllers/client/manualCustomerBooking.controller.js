@@ -10,12 +10,41 @@ exports.invite = handle(async (req,res) => {
   const b = await require("../../services/bookingAttendance.service").loadBooking(v._id, req.params.bookingId);
   if (b.bookingType !== "MANUAL") throw fail(400,"Only manual bookings can be linked.");
   const token = crypto.randomBytes(24).toString("hex");
+  const { resolveActorContext, recordVenueActivity } = require("../../services/recordAudit.service");
+  const actorCtx = await resolveActorContext({
+    actorId: req.user.id,
+    listing: v,
+    listingType: "EventCenter",
+    listingId: v._id,
+    req,
+  });
   const record = await Operations.findOneAndUpdate({ _id: `${v._id}:${b._id}`, customerId: null }, {
     $inc: { revision: 1 },
     $set: { claimHash: hash(token), claimExpiresAt: new Date(Date.now() + 7 * 86400000) },
+    $push: {
+      audit: {
+        action: "CLAIM_CODE_GENERATED",
+        actor: req.user.id,
+        actorRole: actorCtx.actorRole,
+        actorSnapshot: actorCtx.actorSnapshot,
+        at: new Date(),
+        reason: "Generated 7-day customer booking claim code",
+      },
+    },
     $setOnInsert: { eventCenter: v._id, bookingId: String(b._id), bookingSnapshot: { bookingUnit: b.bookingUnit, dates: b.selectedDates, totalPrice: b.totalPrice, guestName: b.guestName, createdAt: b.createdAt }, openingPaidMinor: require("../../services/bookingOperations.service").paymentSummary(b).paidMinor },
   }, { new: true, upsert: true });
   if (!record) throw fail(409,"Customer already linked.");
+  recordVenueActivity({
+    eventCenter: v._id,
+    venueDoc: v,
+    action: "CLAIM_CODE_GENERATED",
+    actorId: req.user.id,
+    actorRole: actorCtx.actorRole,
+    bookingId: String(b._id),
+    guestName: b.guestName || "",
+    summary: `Generated customer claim code for booking ${b._id}`,
+    req,
+  }).catch(() => {});
   res.json({ data: { token, expiresAt: record.claimExpiresAt } });
 });
 exports.claim = handle(async (req,res) => {

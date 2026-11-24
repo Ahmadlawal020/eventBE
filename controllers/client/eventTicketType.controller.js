@@ -441,9 +441,46 @@ const updateTicket = async (req, res) => {
         const updatedTicket = await mongoose.connection.transaction(async session => {
             const locked = await lockTicketEvent(event, session);
             await require("../../services/eventPublishing.service").keepUnreadyEventPending(locked, session);
-            return Ticket.findOneAndUpdate({ _id: id, soldQuantity: prevTicket.soldQuantity, updatedAt: prevTicket.updatedAt }, updatePayload, {
+            const saved = await Ticket.findOneAndUpdate({ _id: id, soldQuantity: prevTicket.soldQuantity, updatedAt: prevTicket.updatedAt }, updatePayload, {
                 new: true, runValidators: true, session,
             });
+            if (saved) {
+                const { recordEventActivity } = require("../../services/recordAudit.service");
+                const prevPriceCents = prevTicket.price?.amountCents ?? null;
+                const nextPriceCents = saved.price?.amountCents ?? null;
+                if (prevPriceCents !== nextPriceCents) {
+                    await recordEventActivity({
+                        event: event._id,
+                        eventDoc: event,
+                        action: "TICKET_PRICE_UPDATED",
+                        actorId: req.user.id,
+                        tierName: saved.name,
+                        amountMinor: nextPriceCents,
+                        currency: saved.currency?.code || "NGN",
+                        summary: `Updated "${saved.name}" ticket price`,
+                        previousValue: { priceCents: prevPriceCents, ticketType: prevTicket.ticketType },
+                        newValue: { priceCents: nextPriceCents, ticketType: saved.ticketType },
+                        req,
+                        session,
+                    });
+                }
+                if (prevTicket.totalQuantity !== saved.totalQuantity) {
+                    await recordEventActivity({
+                        event: event._id,
+                        eventDoc: event,
+                        action: "TICKET_CAPACITY_UPDATED",
+                        actorId: req.user.id,
+                        tierName: saved.name,
+                        quantity: saved.totalQuantity,
+                        summary: `Updated "${saved.name}" capacity from ${prevTicket.totalQuantity} to ${saved.totalQuantity}`,
+                        previousValue: { totalQuantity: prevTicket.totalQuantity },
+                        newValue: { totalQuantity: saved.totalQuantity },
+                        req,
+                        session,
+                    });
+                }
+            }
+            return saved;
         });
 
         if (!updatedTicket) return res.status(409).json({ success: false, message: "Ticket sales or settings changed while editing. Refresh before trying again." });
@@ -503,9 +540,32 @@ const deleteTicket = async (req, res) => {
             });
         }
 
+        const EventBooking = require("../../models/client/eventBooking.schema");
+        if (await EventBooking.exists({ "items.ticketId": id })) {
+            return res.status(409).json({
+                success: false,
+                message: "Cannot delete a ticket tier referenced by historical booking records.",
+            });
+        }
+
         const removed = await mongoose.connection.transaction(async session => {
             await lockTicketEvent(event, session);
-            return Ticket.findOneAndDelete({ _id: id, soldQuantity: { $in: [0, null] }, updatedAt: ticket.updatedAt }, { session });
+            const deleted = await Ticket.findOneAndDelete({ _id: id, soldQuantity: { $in: [0, null] }, updatedAt: ticket.updatedAt }, { session });
+            if (deleted) {
+                const { recordEventActivity } = require("../../services/recordAudit.service");
+                await recordEventActivity({
+                    event: event._id,
+                    eventDoc: event,
+                    action: "TICKET_DELETED",
+                    actorId: req.user.id,
+                    tierName: ticket.name,
+                    summary: `Deleted ticket tier "${ticket.name}"`,
+                    previousValue: { name: ticket.name, totalQuantity: ticket.totalQuantity, price: ticket.price },
+                    req,
+                    session,
+                });
+            }
+            return deleted;
         });
         if (!removed) return res.status(409).json({ success: false, message: "A sale reserved this ticket. Refresh before deleting it." });
 

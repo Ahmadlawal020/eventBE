@@ -272,6 +272,17 @@ const validateTicket = async (req, res) => {
       }
 
       if (existingTicket.status === "REDEEMED") {
+        const { recordEventActivity } = require("../../services/recordAudit.service");
+        recordEventActivity({
+          event: existingTicket.eventId,
+          action: "SCAN_REJECTED",
+          actorId: staffId,
+          summary: `Rejected duplicate scan for ${lookupTicketNumber} (${existingTicket.ticketName})`,
+          ticketNumber: lookupTicketNumber,
+          tierName: existingTicket.ticketName,
+          reason: "DUPLICATE_ENTRY",
+          req,
+        }).catch(() => { });
         return res.status(409).json({
           success: false,
           message: "⚠️ DUPLICATE ENTRY — This ticket has already been used.",
@@ -283,6 +294,17 @@ const validateTicket = async (req, res) => {
       }
 
       if (existingTicket.status === "CANCELLED") {
+        const { recordEventActivity } = require("../../services/recordAudit.service");
+        recordEventActivity({
+          event: existingTicket.eventId,
+          action: "SCAN_REJECTED",
+          actorId: staffId,
+          summary: `Rejected cancelled ticket scan for ${lookupTicketNumber}`,
+          ticketNumber: lookupTicketNumber,
+          tierName: existingTicket.ticketName,
+          reason: "TICKET_CANCELLED",
+          req,
+        }).catch(() => { });
         return res.status(400).json({
           success: false,
           message: "This ticket has been cancelled and cannot be used for entry.",
@@ -295,16 +317,17 @@ const validateTicket = async (req, res) => {
       });
     }
 
-    // Success — entry granted
+    // Success — entry granted (EventActivity + checkInHistory already recorded transactionally in checkInEventTicket)
+
     res.status(200).json({
       success: true,
       message: "✅ Ticket validated — Welcome to the event!",
       data: {
         ticketNumber: ticket.ticketNumber,
         ticketName: ticket.ticketName,
-        ownerName: ticket.owner
-          ? `${ticket.owner.firstName} ${ticket.owner.surname}`
-          : "Guest",
+        ownerName:
+          ticket.guestDetails?.fullName ||
+          (ticket.owner ? `${ticket.owner.firstName} ${ticket.owner.surname}` : "Guest"),
         eventTitle: ticket.eventSnapshot?.title,
         checkedInAt: ticket.checkIn?.checkedInAt,
       },
@@ -349,7 +372,7 @@ const uncheckInTicket = async (req, res) => {
     }
 
     const existingTicket = await UserEventTicket.findOne({ ticketNumber: lookupTicketNumber })
-      .select("eventId status occurrence validSchedule eventSnapshot.schedule")
+      .select("eventId status occurrence validSchedule eventSnapshot.schedule redeemedAt redeemedBy checkIn")
       .lean();
 
     if (!existingTicket) {
@@ -376,7 +399,12 @@ const uncheckInTicket = async (req, res) => {
       });
     }
 
-    // Atomic update from REDEEMED back to UNREDEEMED
+    const uncheckReason =
+      typeof req.body?.reason === "string" && req.body.reason.trim()
+        ? req.body.reason.trim().slice(0, 500)
+        : "Reverted check-in";
+
+    // Atomic update from REDEEMED back to UNREDEEMED with preserved checkInHistory & transactional EventActivity
     const ticket = await require("mongoose").connection.transaction(async session => {
       const activeEvent = await Event.findOneAndUpdate(
         { _id: existingTicket.eventId, status: { $nin: ["CANCELLED", "COMPLETED"] } },
@@ -384,26 +412,80 @@ const uncheckInTicket = async (req, res) => {
       if (!activeEvent || (activeEvent.occurrence || 0) !== (existingTicket.occurrence || 0)) return null;
       require("../../services/eventEntry.service").assertEntryOpen(activeEvent);
       require("../../services/eventOccurrence.service").assertTicketOccurrence(existingTicket, activeEvent);
-      return UserEventTicket.findOneAndUpdate(
-      {
-        ticketNumber: lookupTicketNumber,
-        status: "REDEEMED",
-      },
-      {
-        $set: {
-          status: "UNREDEEMED",
-          "checkIn.isCheckedIn": false,
+      const { resolveActorContext, recordEventActivity } = require("../../services/recordAudit.service");
+      const actorCtx = await resolveActorContext({
+        actorId: staffId,
+        listing: activeEvent,
+        listingType: "Event",
+        listingId: existingTicket.eventId,
+        req,
+        session,
+      });
+      const prevCheckedInAt = existingTicket.checkIn?.checkedInAt || existingTicket.redeemedAt || null;
+      const prevCheckedInBy = existingTicket.checkIn?.checkedInBy || existingTicket.redeemedBy || null;
+      const prevMethod = existingTicket.checkIn?.method || "";
+
+      const reverted = await UserEventTicket.findOneAndUpdate(
+        {
+          ticketNumber: lookupTicketNumber,
+          status: "REDEEMED",
         },
-        $unset: {
-          redeemedAt: 1,
-          redeemedBy: 1,
-          "checkIn.checkedInAt": 1,
-          "checkIn.checkedInBy": 1,
-          "checkIn.method": 1,
+        {
+          $set: {
+            status: "UNREDEEMED",
+            "checkIn.isCheckedIn": false,
+          },
+          $unset: {
+            redeemedAt: 1,
+            redeemedBy: 1,
+            "checkIn.checkedInAt": 1,
+            "checkIn.checkedInBy": 1,
+            "checkIn.method": 1,
+          },
+          $push: {
+            checkInHistory: {
+              action: "UNCHECKED_IN",
+              actor: staffId,
+              actorRole: actorCtx.actorRole,
+              actorSnapshot: actorCtx.actorSnapshot,
+              method: prevMethod,
+              reason: uncheckReason,
+              previousCheckedInAt: prevCheckedInAt,
+              previousCheckedInBy: prevCheckedInBy,
+              at: new Date(),
+            },
+          },
         },
-      },
-      { new: true, session }
-    ).populate("owner", "firstName surname email");
+        { new: true, session }
+      ).populate("owner", "firstName surname email");
+
+      if (reverted) {
+        const guestLabel =
+          reverted.guestDetails?.fullName ||
+          (reverted.owner
+            ? `${reverted.owner.firstName || ""} ${reverted.owner.surname || reverted.owner.lastName || ""}`.trim()
+            : "Guest");
+        await recordEventActivity({
+          event: existingTicket.eventId,
+          eventDoc: activeEvent,
+          action: "TICKET_UNCHECKED_IN",
+          actorId: staffId,
+          actorRole: actorCtx.actorRole,
+          summary: `Reverted check-in for ${guestLabel} (${reverted.ticketName})`,
+          ticketNumber: reverted.ticketNumber,
+          tierName: reverted.ticketName,
+          guestName: guestLabel,
+          reason: uncheckReason,
+          previousValue: {
+            checkedInAt: prevCheckedInAt,
+            checkedInBy: prevCheckedInBy,
+            method: prevMethod,
+          },
+          req,
+          session,
+        });
+      }
+      return reverted;
     });
 
     if (!ticket) {
@@ -420,9 +502,11 @@ const uncheckInTicket = async (req, res) => {
         ticketNumber: ticket.ticketNumber,
         ticketName: ticket.ticketName,
         status: ticket.status,
-        ownerName: ticket.owner
-          ? `${ticket.owner.firstName} ${ticket.owner.surname || ticket.owner.lastName || ""}`.trim()
-          : "Guest",
+        ownerName:
+          ticket.guestDetails?.fullName ||
+          (ticket.owner
+            ? `${ticket.owner.firstName} ${ticket.owner.surname || ticket.owner.lastName || ""}`.trim()
+            : "Guest"),
       },
     });
   } catch (error) {

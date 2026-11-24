@@ -30,13 +30,23 @@ const bookingHistorySchema = new mongoose.Schema(
     },
     action: {
       type: String,
-      enum: ["CREATED", "RESCHEDULED", "CANCELLED", "CHECKED_IN", "PAYMENT_UPDATED", "ACCEPTED", "DECLINED", "UPDATED", "COMPLETED"],
+      enum: ["CREATED", "RESCHEDULED", "CANCELLED", "EXPIRED", "WITHDRAWN", "CHECKED_IN", "PAYMENT_UPDATED", "ACCEPTED", "DECLINED", "UPDATED", "COMPLETED"],
       required: true,
     },
     performedBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
       default: null,
+    },
+    actorRole: {
+      type: String,
+      enum: ["ORGANISER", "CO_ORGANISER", "STAFF", "GUEST", "ADMIN", "SYSTEM"],
+      default: null,
+    },
+    actorSnapshot: {
+      name: { type: String, trim: true, default: "" },
+      email: { type: String, trim: true, default: "" },
+      role: { type: String, trim: true, default: "" },
     },
     dates: [
       {
@@ -70,13 +80,10 @@ const bookingHistorySchema = new mongoose.Schema(
   }
 );
 
+const immutableRecordPlugin = require("../plugins/immutableRecord");
+
 // Prevent updates/deletes — entries are immutable
-bookingHistorySchema.pre("findOneAndUpdate", function () {
-  throw new Error("Booking history entries cannot be modified.");
-});
-bookingHistorySchema.pre("findOneAndDelete", function () {
-  throw new Error("Booking history entries cannot be deleted.");
-});
+bookingHistorySchema.plugin(immutableRecordPlugin, { label: "Booking history" });
 
 // Compound index for venue-scoped queries with sort
 bookingHistorySchema.index({ eventCenter: 1, createdAt: -1 });

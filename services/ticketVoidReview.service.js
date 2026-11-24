@@ -37,6 +37,24 @@ async function requestVoid(ticketId, actor) {
     }
     ticket.status = "CANCELLED"; ticket.invalidatedReason = "STAFF_CANCELLED"; ticket.invalidatedAt = new Date();
     await ticket.save({ session });
+    const EventTicketType = require("../models/client/eventTicketType.schema");
+    await EventTicketType.updateOne(
+      { _id: ticket.ticketTypeId, soldQuantity: { $gt: 0 } },
+      { $inc: { soldQuantity: -1 } },
+      { session },
+    );
+    const { recordEventActivity } = require("./recordAudit.service");
+    await recordEventActivity({
+      event: event._id,
+      eventDoc: event,
+      action: "TICKET_VOIDED",
+      actorId: actor,
+      summary: `Voided free/comp ticket ${ticket.ticketNumber} (${ticket.ticketName})`,
+      ticketNumber: ticket.ticketNumber,
+      tierName: ticket.ticketName,
+      guestName: ticket.guestDetails?.fullName || "",
+      session,
+    });
     return { reviewRequired: false, ticket };
   });
 }
@@ -73,6 +91,51 @@ async function reviewVoid(id, actor, body) {
       ticket.status = "CANCELLED"; ticket.refundHold = false;
       ticket.invalidatedReason = "STAFF_CANCELLED"; ticket.invalidatedAt = new Date();
       await ticket.save({ session });
+      const EventTicketType = require("../models/client/eventTicketType.schema");
+      await EventTicketType.updateOne(
+        { _id: ticket.ticketTypeId, soldQuantity: { $gt: 0 } },
+        { $inc: { soldQuantity: -1 } },
+        { session },
+      );
+      const now = new Date();
+      const EventRefund = require("../models/client/eventRefund.schema");
+      await EventRefund.updateOne(
+        { ticketId: ticket._id },
+        {
+          $setOnInsert: {
+            eventId: review.eventId,
+            bookingId: ticket.bookingId,
+            ticketId: ticket._id,
+            buyer: review.holder,
+            originalBuyer: review.holder,
+            organiser: event?.createdBy || review.holder,
+            amountMinor: review.amountMinor,
+            currency: review.currency || "NGN",
+            dueAt: now,
+            status: "CONFIRMED_BY_BUYER",
+            organiserReference: body.settlementReference.trim(),
+            markedPaidAt: now,
+            confirmedAt: now,
+          },
+        },
+        { upsert: true, session },
+      );
+      const { recordEventActivity } = require("./recordAudit.service");
+      await recordEventActivity({
+        event: review.eventId,
+        eventDoc: event,
+        action: "TICKET_VOIDED",
+        actorId: review.requestedBy || null,
+        actorRole: "ADMIN",
+        summary: `Approved void & refund for ticket ${ticket.ticketNumber} (${ticket.ticketName})`,
+        ticketNumber: ticket.ticketNumber,
+        tierName: ticket.ticketName,
+        amountMinor: review.amountMinor,
+        currency: review.currency || "NGN",
+        reason: body.notes.trim(),
+        metadata: { reviewId: review._id, settlementReference: body.settlementReference.trim() },
+        session,
+      });
       review.status = "APPROVED";
       review.settlementReference = body.settlementReference.trim();
     } else {

@@ -76,9 +76,22 @@ async function syncManualBookings(previous, candidate, actor, session, options =
     const oldDates = oldRows ? datesOf(oldRows, unit) : [];
     const dates = rows ? datesOf(rows, unit) : oldDates;
     const moved = Boolean(oldRows && rows && JSON.stringify(dates) !== JSON.stringify(oldDates));
-    if (moved && !rescheduleReview) throw fail(409, "Use Reschedule to review the new dates and price before moving a booking.");
-    if (moved && require("./venueRescheduleFinance.service").duration(oldDates, unit) !== require("./venueRescheduleFinance.service").duration(dates, unit)) throw fail(409, "Rescheduling must keep the original number of days or hours.");
-    if (oldRows && (!rows || moved) && bookingSessions({ selectedDates: oldDates, bookingUnit: unit }).some(s => new Date(s.startsAt) <= new Date())) throw fail(409, "Started bookings cannot be cancelled or rescheduled. Use attendance and handover to complete them.");
+    const oldSet = new Set(oldDates.map(d => JSON.stringify(d)));
+    const newSet = new Set(dates.map(d => JSON.stringify(d)));
+    const removedDates = oldDates.filter(d => !newSet.has(JSON.stringify(d)));
+    const addedDates = dates.filter(d => !oldSet.has(JSON.stringify(d)));
+    const cancellingRemainingFutureOnly = Boolean(
+      oldRows &&
+      rows &&
+      removedDates.length > 0 &&
+      addedDates.length === 0 &&
+      bookingSessions({ selectedDates: removedDates, bookingUnit: unit }).every(
+        s => new Date(s.startsAt) > new Date(),
+      ),
+    );
+    if (moved && !rescheduleReview && !cancellingRemainingFutureOnly) throw fail(409, "Use Reschedule to review the new dates and price before moving a booking.");
+    if (moved && !cancellingRemainingFutureOnly && require("./venueRescheduleFinance.service").duration(oldDates, unit) !== require("./venueRescheduleFinance.service").duration(dates, unit)) throw fail(409, "Rescheduling must keep the original number of days or hours.");
+    if (oldRows && (!rows || (moved && !cancellingRemainingFutureOnly)) && bookingSessions({ selectedDates: oldDates, bookingUnit: unit }).some(s => new Date(s.startsAt) <= new Date())) throw fail(409, "Started bookings cannot be cancelled or rescheduled. Use attendance and handover to complete them.");
     const opening = record?.openingPaidMinor ?? openingMoney((oldRows || rows)[0]);
     if (rows) {
       const incomingPaid = (rescheduleReview || record?.rescheduleAdjustment) ? Math.round(first.depositAmount * 100) : openingMoney(first);
@@ -108,8 +121,17 @@ async function syncManualBookings(previous, candidate, actor, session, options =
     const changed = oldRows && rows && (first.totalPrice !== oldRows[0].totalPrice || first.clientName !== oldRows[0].clientName || first.clientEmail !== oldRows[0].clientEmail || first.clientPhone !== oldRows[0].clientPhone);
     const action = !rows ? "CANCELLED" : !oldRows ? "CREATED" : moved ? "RESCHEDULED" : changed ? "UPDATED" : null;
     if (action) {
+      const { resolveActorContext } = require("./recordAudit.service");
+      const actorCtx = await resolveActorContext({
+        actorId: actor,
+        listing: previous,
+        listingType: "EventCenter",
+        listingId: previous._id,
+        session,
+      });
       const [history] = await History.create([{ eventCenter: previous._id, bookingId: id, bookingType: "MANUAL", bookingUnit: unit,
-        action, performedBy: actor, dates, previousDates: moved ? oldDates : [], guestName: first.clientName, guestDetails: bookingSnapshot.guestDetails,
+        action, performedBy: actor, actorRole: actorCtx.actorRole, actorSnapshot: actorCtx.actorSnapshot,
+        dates, previousDates: moved ? oldDates : [], guestName: first.clientName, guestDetails: bookingSnapshot.guestDetails,
         scheduleWarnings: acceptedWarnings.filter(w => w.bookingId === id), reason: options.reason, totalPrice: bookingSnapshot.totalPrice, previousPrice: oldRows ? { amount: oldRows[0].totalPrice, currency } : undefined,
         ...(rescheduleReview ? { priceDifferenceMinor: rescheduleReview.priceDifferenceMinor, balanceMinor: rescheduleReview.balanceMinor, refundMinor: rescheduleReview.refundMinor, reason: options.reason || "Organiser approved rescheduling with direct settlement" } : {}) }], { session });
       const hostRecipients = [...new Set([previous.createdBy, ...(previous.coOrganisers || [])].filter(Boolean).map(String))];
@@ -143,6 +165,153 @@ async function commitVenueUpdate(id, patch, expectedUpdatedAt, actor, options = 
     const updated = await Venue.findOneAndUpdate({ _id: id, updatedAt: previous.updatedAt }, { $set: patch }, { new: true, runValidators: true, session });
     if (!updated) throw fail(409, "The venue changed or requires moderator approval.");
     if (patch.availability) await require("./venueRescheduleConflict.service").cancelConflictingRequests(id, session);
+
+    const { recordVenueActivity } = require("./recordAudit.service");
+    const blockedKeys = (v) =>
+      fields
+        .flatMap((f) => v?.availability?.[f] || [])
+        .filter((e) => e && e.type !== "BOOKED" && e.type !== "MANUAL")
+        .map((e) => `${dayOf(e.date)}${e.startTime ? `:${e.startTime}-${e.endTime}` : ""}`)
+        .sort();
+
+    if (patch.availability) {
+      const prevBlocked = blockedKeys(previous);
+      const nextBlocked = blockedKeys(updated);
+      const prevSet = new Set(prevBlocked);
+      const nextSet = new Set(nextBlocked);
+      const newlyBlocked = nextBlocked.filter((k) => !prevSet.has(k));
+      const unblocked = prevBlocked.filter((k) => !nextSet.has(k));
+
+      if (newlyBlocked.length > 0) {
+        await recordVenueActivity({
+          eventCenter: updated._id,
+          venueDoc: updated,
+          action: "CALENDAR_DATES_BLOCKED",
+          actorId: actor,
+          summary: `Blocked ${newlyBlocked.length} calendar date/slot(s) on "${updated.venueName}"`,
+          reason: options.reason || "",
+          previousValue: { blockedCount: prevBlocked.length },
+          newValue: { blockedCount: nextBlocked.length, added: newlyBlocked.slice(0, 15) },
+          session,
+        });
+      }
+      if (unblocked.length > 0) {
+        await recordVenueActivity({
+          eventCenter: updated._id,
+          venueDoc: updated,
+          action: "CALENDAR_DATES_UNBLOCKED",
+          actorId: actor,
+          summary: `Unblocked ${unblocked.length} calendar date/slot(s) on "${updated.venueName}"`,
+          reason: options.reason || "",
+          previousValue: { blockedCount: prevBlocked.length, removed: unblocked.slice(0, 15) },
+          newValue: { blockedCount: nextBlocked.length },
+          session,
+        });
+      }
+      if (
+        patch.availability.customPrices !== undefined &&
+        JSON.stringify(previous.availability?.customPrices || []) !==
+          JSON.stringify(updated.availability?.customPrices || [])
+      ) {
+        await recordVenueActivity({
+          eventCenter: updated._id,
+          venueDoc: updated,
+          action: "CALENDAR_CUSTOM_PRICE_SET",
+          actorId: actor,
+          summary: `Updated custom date pricing on "${updated.venueName}"`,
+          previousValue: { customPrices: (previous.availability?.customPrices || []).slice(0, 20) },
+          newValue: { customPrices: (updated.availability?.customPrices || []).slice(0, 20) },
+          session,
+        });
+      }
+      if (
+        patch.availability.operationalHours !== undefined &&
+        JSON.stringify(previous.availability?.operationalHours || {}) !==
+          JSON.stringify(updated.availability?.operationalHours || {})
+      ) {
+        await recordVenueActivity({
+          eventCenter: updated._id,
+          venueDoc: updated,
+          action: "OPERATIONAL_HOURS_UPDATED",
+          actorId: actor,
+          summary: `Updated operational hours on "${updated.venueName}"`,
+          previousValue: previous.availability?.operationalHours,
+          newValue: updated.availability?.operationalHours,
+          session,
+        });
+      }
+    }
+
+    if (
+      previous.status !== "IN_PROGRESS" &&
+      (patch.basePrice || patch.weekendPrice) &&
+      (previous.basePrice?.amount !== updated.basePrice?.amount ||
+        previous.weekendPrice?.amount !== updated.weekendPrice?.amount)
+    ) {
+      await recordVenueActivity({
+        eventCenter: updated._id,
+        venueDoc: updated,
+        action: "VENUE_PRICE_UPDATED",
+        actorId: actor,
+        amountMinor:
+          updated.basePrice?.amount != null ? Math.round(Number(updated.basePrice.amount) * 100) : null,
+        currency: updated.basePrice?.currency || "NGN",
+        summary: `Updated venue pricing on "${updated.venueName}"`,
+        previousValue: { basePrice: previous.basePrice, weekendPrice: previous.weekendPrice },
+        newValue: { basePrice: updated.basePrice, weekendPrice: updated.weekendPrice },
+        session,
+      });
+    }
+
+    if (
+      patch.cancellationPolicy &&
+      JSON.stringify(previous.cancellationPolicy || {}) !==
+        JSON.stringify(updated.cancellationPolicy || {})
+    ) {
+      await recordVenueActivity({
+        eventCenter: updated._id,
+        venueDoc: updated,
+        action: "VENUE_POLICY_UPDATED",
+        actorId: actor,
+        summary: `Updated cancellation/rescheduling policy on "${updated.venueName}"`,
+        previousValue: previous.cancellationPolicy,
+        newValue: updated.cancellationPolicy,
+        session,
+      });
+    }
+
+    if (previous.status !== updated.status) {
+      await recordVenueActivity({
+        eventCenter: updated._id,
+        venueDoc: updated,
+        action:
+          updated.status === "LISTED" && previous.status === "IN_PROGRESS"
+            ? "VENUE_PUBLISHED"
+            : "VENUE_STATUS_CHANGED",
+        actorId: actor,
+        summary: `Changed "${updated.venueName}" status from ${previous.status} to ${updated.status}`,
+        previousValue: { status: previous.status },
+        newValue: { status: updated.status },
+        session,
+      });
+    } else if (updated.status !== "IN_PROGRESS") {
+      const nonCalendarKeys = Object.keys(patch).filter(
+        (k) =>
+          !["availability", "priceHistory", "basePrice", "weekendPrice", "cancellationPolicy", "status"].includes(k)
+      );
+      if (nonCalendarKeys.length > 0) {
+        await recordVenueActivity({
+          eventCenter: updated._id,
+          venueDoc: updated,
+          action: "VENUE_UPDATED",
+          actorId: actor,
+          summary: `Updated "${updated.venueName}" (${nonCalendarKeys.slice(0, 4).join(", ")})`,
+          metadata: { fields: nonCalendarKeys },
+          session,
+        });
+      }
+    }
+
     return updated;
   });
 }

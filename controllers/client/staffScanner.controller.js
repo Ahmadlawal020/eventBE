@@ -212,6 +212,18 @@ const validateTicketStaff = async (req, res) => {
         }
 
         if (existingTicket.status === "REDEEMED") {
+          const { recordEventActivity } = require("../../services/recordAudit.service");
+          recordEventActivity({
+            event: listingId,
+            action: "SCAN_REJECTED",
+            actorId: staffId,
+            actorRole: "STAFF",
+            summary: `Staff scanner rejected duplicate scan for ${lookupTicketNumber}`,
+            ticketNumber: lookupTicketNumber,
+            tierName: existingTicket.ticketName,
+            reason: "DUPLICATE_ENTRY",
+            req,
+          }).catch(() => {});
           return res.status(409).json({
             success: false,
             message: "⚠️ DUPLICATE ENTRY — This ticket has already been used.",
@@ -223,6 +235,18 @@ const validateTicketStaff = async (req, res) => {
         }
 
         if (existingTicket.status === "CANCELLED") {
+          const { recordEventActivity } = require("../../services/recordAudit.service");
+          recordEventActivity({
+            event: listingId,
+            action: "SCAN_REJECTED",
+            actorId: staffId,
+            actorRole: "STAFF",
+            summary: `Staff scanner rejected cancelled ticket ${lookupTicketNumber}`,
+            ticketNumber: lookupTicketNumber,
+            tierName: existingTicket.ticketName,
+            reason: "TICKET_CANCELLED",
+            req,
+          }).catch(() => {});
           return res.status(400).json({ success: false, message: "This ticket has been cancelled and cannot be used for entry." });
         }
 
@@ -237,7 +261,6 @@ const validateTicketStaff = async (req, res) => {
           ticketName: ticket.ticketName,
           ownerName: ticket.owner ? `${ticket.owner.firstName} ${ticket.owner.surname}` : "Guest",
           eventTitle: ticket.eventSnapshot?.title,
-          price: ticket.ticketSnapshot?.price,
           eventDate: ticket.validSchedule?.from || ticket.eventSnapshot?.schedule?.startDate,
           isCheckedIn: true,
           checkedInAt: ticket.checkIn?.checkedInAt,
@@ -275,7 +298,6 @@ const validateTicketStaff = async (req, res) => {
           venueName: ticket.eventCenter?.venueName,
           duration: ticket.duration,
           bookingUnit: ticket.bookingUnit,
-          totalPrice: ticket.totalPrice,
           selectedDates: ticket.selectedDates,
           isCheckedIn: true,
           checkedInAt: attendance.recordedAt,

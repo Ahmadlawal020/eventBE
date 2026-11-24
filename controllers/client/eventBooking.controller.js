@@ -301,6 +301,7 @@ const createBooking = async (req, res) => {
     const savedBooking = await reserveEventBooking({
       ...attempt, checkoutPricing: pricing, checkoutSubaccount: organiser?.vendorAccountCode,
       quotedTicketVersions, eventId, buyer:buyerId, guestDetails:{fullName,phoneNumber,email},
+      ticketGuideSnapshot: event.ticketGuide ? event.toObject().ticketGuide : undefined,
       items:pricedItems, ...bookingPricing, totalAmount:pricing.totalAmount,
       currency:checkoutCurrency, paymentMethod, paymentReference:reference,
       paymentStatus:pricing.totalAmount === 0 ? "COMPLETED" : "PENDING",

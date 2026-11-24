@@ -399,23 +399,73 @@ const removeStaff = async (req, res) => {
       await EventCenter.findByIdAndUpdate(listingId, { $pull: { staff: staffId } });
     }
 
-    // Find the invitation containing this listing
+    // Find the active invitation containing this listing
     const invitation = await StaffInvitation.findOne({
       staff: staffId,
       "listings.listingId": listingId,
+      status: "ACCEPTED",
     });
 
     if (invitation) {
-      // Remove only this listing from the invitation
+      const previousListings = (invitation.listings || []).map((l) => ({
+        listingId: l.listingId,
+        listingType: l.listingType,
+      }));
+      invitation.permissionHistory = invitation.permissionHistory || [];
+      invitation.permissionHistory.push({
+        action: "LISTING_REMOVED",
+        permissions: [...(invitation.permissions || [])],
+        listings: previousListings,
+        actor: organiserId,
+        reason: `Removed from ${listingType} ${listingId}`,
+        at: new Date(),
+      });
+
+      // Remove only this listing from the active invitation
       invitation.listings = invitation.listings.filter(
         (l) => l.listingId.toString() !== listingId
       );
 
       if (invitation.listings.length === 0) {
-        // No listings left — delete the invitation entirely
-        await StaffInvitation.findByIdAndDelete(invitation._id);
+        // Preserve historical delegation record as REVOKED instead of hard-deleting
+        invitation.status = "REVOKED";
+        invitation.revokedAt = new Date();
+        invitation.revokedBy = organiserId;
+      }
+      await invitation.save();
+
+      const StaffActivity = require("../../models/client/staffActivity.schema");
+      StaffActivity.create({
+        staff: staffId,
+        organiser: invitation.organiser,
+        listingId,
+        listingType,
+        actorRole: String(invitation.organiser) === String(organiserId) ? "ORGANISER" : "CO_ORGANISER",
+        action: "INVITATION_REVOKED",
+        title: "Staff Access Removed",
+        description: `Removed staff access from ${listingType}`,
+        metadata: { removedBy: organiserId, listingId, listingType },
+      }).catch(() => {});
+
+      const { recordEventActivity, recordVenueActivity } = require("../../services/recordAudit.service");
+      if (listingType === "Event") {
+        recordEventActivity({
+          event: listingId,
+          action: "TEAM_UPDATED",
+          actorId: organiserId,
+          summary: "Removed a staff member from event",
+          metadata: { staffId },
+          req,
+        }).catch(() => {});
       } else {
-        await invitation.save();
+        recordVenueActivity({
+          eventCenter: listingId,
+          action: "TEAM_UPDATED",
+          actorId: organiserId,
+          summary: "Removed a staff member from event center",
+          metadata: { staffId },
+          req,
+        }).catch(() => {});
       }
 
       // Check if the staff member has any other ACCEPTED invitations
@@ -462,22 +512,47 @@ const revokeAllAccess = async (req, res) => {
       return res.status(404).json({ success: false, message: "No active staff relationship found" });
     }
 
-    // Remove staff from all listings across all invitations
+    // Remove staff from all listings across all invitations & preserve REVOKED history
+    const now = new Date();
     for (const invitation of invitations) {
-      for (const item of (invitation.listings || [])) {
+      const previousListings = (invitation.listings || []).map((l) => ({
+        listingId: l.listingId,
+        listingType: l.listingType,
+      }));
+      for (const item of previousListings) {
         if (item.listingType === "Event") {
           await Event.findByIdAndUpdate(item.listingId, { $pull: { staff: staffId } });
         } else if (item.listingType === "EventCenter") {
           await EventCenter.findByIdAndUpdate(item.listingId, { $pull: { staff: staffId } });
         }
       }
+      invitation.permissionHistory = invitation.permissionHistory || [];
+      invitation.permissionHistory.push({
+        action: "REVOKED",
+        permissions: [...(invitation.permissions || [])],
+        listings: previousListings,
+        actor: organiserId,
+        actorRole: "ORGANISER",
+        reason: "All staff access revoked by organiser",
+        at: now,
+      });
+      invitation.status = "REVOKED";
+      invitation.revokedAt = now;
+      invitation.revokedBy = organiserId;
+      invitation.listings = [];
+      await invitation.save();
     }
 
-    // Delete all invitations for this staff-organiser pair
-    await StaffInvitation.deleteMany({
+    const StaffActivity = require("../../models/client/staffActivity.schema");
+    StaffActivity.create({
       staff: staffId,
       organiser: organiserId,
-    });
+      actorRole: "ORGANISER",
+      action: "INVITATION_REVOKED",
+      title: "All Staff Access Revoked",
+      description: "Organiser revoked all staff access across listings",
+      metadata: { revokedBy: organiserId },
+    }).catch(() => {});
 
     // Check if the staff member has any other ACCEPTED invitations from other organisers
     const otherActive = await StaffInvitation.countDocuments({
@@ -521,7 +596,7 @@ const getReceivedStaffInvitations = async (req, res) => {
       { $set: { staff: userId } }
     );
 
-    const query = { staff: userId, status: { $ne: "LEFT" } };
+    const query = { staff: userId, status: { $nin: ["LEFT", "REVOKED", "REMOVED", "CANCELLED"] } };
     const skip = (parseInt(page) - 1) * parseInt(limit);
 
     const [invitations, total] = await Promise.all([
@@ -594,11 +669,30 @@ const cancelInvitation = async (req, res) => {
     const { id } = req.params;
     const organiserId = req.user.id;
 
-    const invitation = await StaffInvitation.findOneAndDelete({
-      _id: id,
-      organiser: organiserId,
-      status: "PENDING",
-    });
+    const invitation = await StaffInvitation.findOneAndUpdate(
+      {
+        _id: id,
+        organiser: organiserId,
+        status: "PENDING",
+      },
+      {
+        $set: {
+          status: "CANCELLED",
+          revokedAt: new Date(),
+          revokedBy: organiserId,
+        },
+        $push: {
+          permissionHistory: {
+            action: "CANCELLED",
+            actor: organiserId,
+            actorRole: "ORGANISER",
+            reason: "Cancelled pending invitation",
+            at: new Date(),
+          },
+        },
+      },
+      { new: true }
+    );
 
     if (!invitation) {
       return res.status(404).json({ success: false, message: "Invitation not found or cannot be cancelled" });

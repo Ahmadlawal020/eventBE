@@ -8,4 +8,5 @@ module.exports=model("VenuePayout",new Schema({
   recipientCode:String,
   status:{type:String,enum:["CANCELLED","PREPARING","READY","SUBMITTING","PENDING","SUCCESS","FAILED","NEEDS_ATTENTION"],default:"READY",index:true},
   leaseToken:String, leaseUntil:Date, providerStatus:String, lastError:String,
+  attemptHistory:[{_id:false,reference:String,status:String,providerStatus:String,lastError:String,recordedAt:Date,actor:{type:Schema.Types.ObjectId,ref:"Staff"}}],
 },{timestamps:true}));

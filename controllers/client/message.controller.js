@@ -37,11 +37,7 @@ const checkCustomerCareAccess = async (userId, listingId, listingType) => {
     });
     if (staffInvite) return true;
 
-    // 3. Is an active Co-Organiser?
-    if (listing.coOrganisers && listing.coOrganisers.some((id) => id.toString() === userId.toString())) {
-      return true;
-    }
-
+    // 3. Is an active Co-Organiser with customer care permission?
     const coOrganiserInvite = await CoOrganiserInvitation.findOne({
       coOrganiser: userId,
       "listings.listingId": listingId,
@@ -244,10 +240,13 @@ const sendMessage = async (req, res) => {
       const senderName = `${senderUser?.firstName || ""} ${senderUser?.surname || ""}`.trim() || "Someone";
       const snippet = content.length > 80 ? `${content.substring(0, 80)}...` : content;
 
+      const targetRole = isSenderRepresentative ? "user" : "organiser";
+
       await dispatchNotification({
         recipient: receiverId,
         sender: senderId,
         type: NOTIFICATION_TYPES.MESSAGE_RECEIVED,
+        targetRole,
         title: `Message from ${senderName}`,
         message: snippet,
         referenceId: conversation._id,
@@ -256,6 +255,9 @@ const sendMessage = async (req, res) => {
           screen: "ChatScreen",
           conversationId: String(conversation._id),
           senderId: String(senderId),
+          contextType: finalContextType,
+          contextId: String(finalContextId),
+          targetRole,
         },
         priority: "high",
       });
@@ -299,16 +301,12 @@ const getConversations = async (req, res) => {
       permissions: { $in: ["CUSTOMER_CARE", "MANAGE_CUSTOMER_CARE", "ALL_ACCESS"] },
     }).select("listings.listingId");
 
-    const directCoOrganiserEventCenters = await EventCenter.find({ coOrganisers: userId }).select("_id");
-    const directCoOrganiserEvents = await Event.find({ coOrganisers: userId }).select("_id");
     const myOwnedEventCenters = await EventCenter.find({ createdBy: userId }).select("_id");
     const myOwnedEvents = await Event.find({ createdBy: userId }).select("_id");
 
     const agentListingIds = [];
     staffInvites.forEach((inv) => inv.listings.forEach((l) => agentListingIds.push(l.listingId.toString())));
     coOrganiserInvites.forEach((inv) => inv.listings.forEach((l) => agentListingIds.push(l.listingId.toString())));
-    directCoOrganiserEventCenters.forEach((center) => agentListingIds.push(center._id.toString()));
-    directCoOrganiserEvents.forEach((evt) => agentListingIds.push(evt._id.toString()));
 
     const ownedListingIds = [
       ...myOwnedEventCenters.map((c) => c._id.toString()),
@@ -386,11 +384,21 @@ const getMessages = async (req, res) => {
       return res.status(404).json({ success: false, message: "Conversation not found" });
     }
 
+    const isParticipant = (conversation.participants || []).some(
+      (p) => p.toString() === userId.toString()
+    );
     const isReaderRepresentative = await checkCustomerCareAccess(
       userId,
       conversation.contextId,
       conversation.contextType
     );
+
+    if (!isParticipant && !isReaderRepresentative) {
+      return res.status(403).json({
+        success: false,
+        message: "Not authorized to view this conversation",
+      });
+    }
 
     const [messages, total] = await Promise.all([
       Message.find({ conversationId })

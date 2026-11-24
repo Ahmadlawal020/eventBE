@@ -1,14 +1,238 @@
 const User = require("../../models/client/user.schema");
+const EventCenter = require("../../models/client/eventCenter.schema");
 const EventCenterBooking = require("../../models/client/eventCenterBooking.schema");
+const EventCenterRefund = require("../../models/client/eventCenterRefund.schema");
+const CoOrganiserInvitation = require("../../models/client/coOrganiserInvitation.schema");
+const EventBooking = require("../../models/client/eventBooking.schema");
+const EventRefund = require("../../models/client/eventRefund.schema");
+const VenuePayout = require("../../models/client/venuePayout.schema");
+const OrganiserExpense = require("../../models/client/organiserExpense.schema");
 const { getPaymentGateway } = require("../../services/payment");
+const { loadEventMoney } = require("../../services/eventMoney.service");
+const { loadVenueMoney } = require("../../services/venueMoney.service");
+const { venueFinanceSummary } = require("../../services/venueFinanceSummary.service");
+const { getManualBookings } = require("../../services/manualBookingRead.service");
+const { financialEvents } = require("../../services/eventFinanceAccess.service");
+const {
+  buildUnifiedLedgerEntries,
+  filterLedgerEntries,
+  summarizeLedgerEntries,
+  buildAnnualTaxSummary,
+  formatLedgerCsv,
+  generateTaxStatementPDF,
+} = require("../../services/financeLedger.service");
 const bcrypt = require("bcrypt");
 const mongoose = require("mongoose");
 
 const gateway = getPaymentGateway();
 
-const EventBooking = require("../../models/client/eventBooking.schema");
-const Event = require("../../models/client/event.schema");
-const { revenueBookingFilter } = require("../../services/eventRevenue.service");
+/**
+ * Shared loader for organiser financial context (owned + VIEW_FINANCES / ALL_ACCESS
+ * co-organiser events and venues, bookings, refunds, operations, payouts, expenses).
+ */
+async function loadOrganiserFinanceContext(userId, { populateCustomers = false } = {}) {
+  const userObjectId = new mongoose.Types.ObjectId(userId);
+  const [user, userEvents, candidateVenues] = await Promise.all([
+    User.findById(userId).select("firstName surname fullName email bankDetails vendorAccountCode").lean(),
+    financialEvents(userObjectId),
+    EventCenter.find({
+      $or: [{ createdBy: userObjectId }, { coOrganisers: userObjectId }],
+    })
+      .select("_id venueName status createdBy availability basePrice images location createdAt updatedAt")
+      .lean(),
+  ]);
+
+  const venueInvites = candidateVenues.some((v) => String(v.createdBy) !== String(userId))
+    ? await CoOrganiserInvitation.find({
+        coOrganiser: userObjectId,
+        status: "ACCEPTED",
+        permissions: { $in: ["VIEW_FINANCES", "ALL_ACCESS"] },
+      })
+        .select("host listings")
+        .lean()
+    : [];
+
+  const ownedVenues = candidateVenues.filter((v) => {
+    if (String(v.createdBy) === String(userId)) return true;
+    return venueInvites.some(
+      (inv) =>
+        String(inv.host) === String(v.createdBy) &&
+        (inv.listings || []).some((l) => String(l.listingId) === String(v._id)),
+    );
+  });
+
+  const eventIds = userEvents.map((e) => e._id);
+  const eventMap = new Map(userEvents.map((e) => [String(e._id), e.title]));
+  const financeVenueIds = ownedVenues.map((v) => v._id);
+  const venueNameById = new Map(ownedVenues.map((v) => [String(v._id), v.venueName || "Event Venue"]));
+  const venueMatch =
+    financeVenueIds.length > 0
+      ? { $or: [{ organiser: userObjectId }, { eventCenter: { $in: financeVenueIds } }] }
+      : { organiser: userObjectId };
+
+  const expenseOr = [{ organiser: userObjectId }];
+  if (eventIds.length > 0) expenseOr.push({ listingType: "Event", listingId: { $in: eventIds } });
+  if (financeVenueIds.length > 0) expenseOr.push({ listingType: "EventCenter", listingId: { $in: financeVenueIds } });
+
+  const [directBookings, eventMoneyData, venueBookingsForPayout, expenses] = await Promise.all([
+    getManualBookings(ownedVenues),
+    loadEventMoney(eventIds),
+    financeVenueIds.length > 0
+      ? EventCenterBooking.find(venueMatch).select("_id").lean()
+      : [],
+    OrganiserExpense.find({ isDeleted: false, $or: expenseOr })
+      .sort({ incurredAt: -1 })
+      .lean(),
+  ]);
+
+  const venueBookingIds = venueBookingsForPayout.map((b) => b._id);
+  const payoutQuery =
+    venueBookingIds.length > 0
+      ? { $or: [{ organiser: userObjectId }, { booking: { $in: venueBookingIds } }] }
+      : { organiser: userObjectId };
+
+  const [venueMoneyData, payoutRecords] = await Promise.all([
+    loadVenueMoney(financeVenueIds, directBookings),
+    VenuePayout.find(payoutQuery)
+      .populate({
+        path: "booking",
+        select: "eventCenter ticketNumber",
+        populate: { path: "eventCenter", select: "venueName" },
+      })
+      .sort({ createdAt: -1 })
+      .lean(),
+  ]);
+
+  let populatedVenueBookings = venueMoneyData.bookings || [];
+  let populatedEventBookings = eventMoneyData.bookings || [];
+  let populatedVenueRefunds = venueMoneyData.refunds || [];
+  let populatedEventRefunds = eventMoneyData.refunds || [];
+
+  if (populateCustomers) {
+    const [vb, eb, vr, er] = await Promise.all([
+      financeVenueIds.length > 0
+        ? EventCenterBooking.find(venueMatch)
+            .populate("eventCenter", "venueName")
+            .populate("buyer", "firstName surname fullName email")
+            .sort({ createdAt: -1 })
+            .lean()
+        : [],
+      eventIds.length > 0
+        ? EventBooking.find({ eventId: { $in: eventIds } })
+            .populate("buyer", "firstName surname fullName email")
+            .sort({ createdAt: -1 })
+            .lean()
+        : [],
+      financeVenueIds.length > 0
+        ? EventCenterRefund.find({
+            $or: [{ organiser: userObjectId }, { eventCenterId: { $in: financeVenueIds } }],
+            $and: [
+              {
+                $or: [
+                  { markedPaidAt: { $type: "date" } },
+                  { "installments.0": { $exists: true } },
+                  { status: "CONFIRMED_BY_BUYER" },
+                ],
+              },
+            ],
+          })
+            .select("eventCenterId buyer amountMinor sentMinor confirmedMinor installments currency markedPaidAt confirmedAt status organiserReference createdAt")
+            .populate("eventCenterId", "venueName")
+            .populate("buyer", "firstName surname fullName email")
+            .sort({ updatedAt: -1 })
+            .lean()
+        : [],
+      eventIds.length > 0
+        ? EventRefund.find({
+            eventId: { $in: eventIds },
+            markedPaidAt: { $type: "date" },
+          })
+            .select("eventId buyer amountMinor currency markedPaidAt confirmedAt status organiserReference")
+            .populate("eventId", "title")
+            .populate("buyer", "firstName surname fullName email")
+            .sort({ markedPaidAt: -1 })
+            .lean()
+        : [],
+    ]);
+    populatedVenueBookings = vb;
+    populatedEventBookings = eb;
+    populatedVenueRefunds = vr;
+    populatedEventRefunds = er;
+  }
+
+  return {
+    user,
+    userObjectId,
+    userEvents,
+    ownedVenues,
+    eventIds,
+    financeVenueIds,
+    eventMap,
+    venueNameById,
+    venueMatch,
+    directBookings,
+    eventMoneyData,
+    venueMoneyData,
+    payoutRecords,
+    expenses,
+    populatedVenueBookings,
+    populatedEventBookings,
+    populatedVenueRefunds,
+    populatedEventRefunds,
+  };
+}
+
+function combineCurrencyTotals(eventBreakdown = [], venueBreakdown = [], expenses = []) {
+  const map = new Map();
+  const get = (currency) => {
+    const code = currency || "NGN";
+    if (!map.has(code)) {
+      map.set(code, {
+        currency: code,
+        ticketNetEarnings: 0,
+        venueNetEarnings: 0,
+        totalNetEarnings: 0,
+        totalRefundsSent: 0,
+        totalRefundsOwed: 0,
+        totalExpenses: 0,
+        netProfit: 0,
+      });
+    }
+    return map.get(code);
+  };
+
+  for (const row of eventBreakdown) {
+    const r = get(row.currency);
+    r.ticketNetEarnings += Number(row.netEventEarnings || 0);
+    r.totalRefundsSent += Number(row.refundsSent || 0);
+    r.totalRefundsOwed += Number(row.refundsOwed || 0);
+  }
+  for (const row of venueBreakdown) {
+    const r = get(row.currency);
+    r.venueNetEarnings += Number(row.netOrganiserEarnings || 0);
+    r.totalRefundsSent += Number(row.totalRefundsSent || 0);
+    r.totalRefundsOwed += Number(row.totalRefundsOwed || 0);
+  }
+  for (const exp of expenses) {
+    if (exp.isDeleted) continue;
+    const r = get(exp.currency);
+    r.totalExpenses += (exp.amountMinor || 0) / 100;
+  }
+
+  return [...map.values()].map((r) => {
+    const totalNet = r.ticketNetEarnings + r.venueNetEarnings;
+    return {
+      currency: r.currency,
+      ticketNetEarnings: Number(r.ticketNetEarnings.toFixed(2)),
+      venueNetEarnings: Number(r.venueNetEarnings.toFixed(2)),
+      totalNetEarnings: Number(totalNet.toFixed(2)),
+      totalRefundsSent: Number(r.totalRefundsSent.toFixed(2)),
+      totalRefundsOwed: Number(r.totalRefundsOwed.toFixed(2)),
+      totalExpenses: Number(r.totalExpenses.toFixed(2)),
+      netProfit: Number((totalNet - r.totalExpenses).toFixed(2)),
+    };
+  });
+}
 
 /**
  * @desc    Get finance stats, balance, weekly trends, and recent transactions
@@ -17,301 +241,107 @@ const { revenueBookingFilter } = require("../../services/eventRevenue.service");
  */
 const getFinanceStats = async (req, res) => {
   const userId = req.user.id;
-  const userObjectId = new mongoose.Types.ObjectId(userId);
 
   try {
-    const user = await User.findById(userId).select("bankDetails vendorAccountCode");
-
-    // Apply current finance permissions before every aggregate and transaction read.
-    const userEvents = await require("../../services/eventFinanceAccess.service").financialEvents(userObjectId);
-    const eventIds = userEvents.map((e) => e._id);
-    const eventMap = new Map(userEvents.map((e) => [e._id.toString(), e.title]));
-
-    // Resolve owned + co-organiser venues with current VIEW_FINANCES / ALL_ACCESS permission
-    const EventCenter = require("../../models/client/eventCenter.schema");
-    const CoOrganiserInvitation = require("../../models/client/coOrganiserInvitation.schema");
-    const candidateVenues = await EventCenter.find({
-      $or: [{ createdBy: userObjectId }, { coOrganisers: userObjectId }],
-    }).lean();
-    const venueInvites = candidateVenues.some((v) => String(v.createdBy) !== String(userId))
-      ? await CoOrganiserInvitation.find({
-          coOrganiser: userObjectId,
-          status: "ACCEPTED",
-          permissions: { $in: ["VIEW_FINANCES", "ALL_ACCESS"] },
-        }).lean()
-      : [];
-    const ownedVenues = candidateVenues.filter((v) => {
-      if (String(v.createdBy) === String(userId)) return true;
-      return venueInvites.some(
-        (inv) =>
-          String(inv.host) === String(v.createdBy) &&
-          (inv.listings || []).some((l) => String(l.listingId) === String(v._id)),
-      );
-    });
-    const financeVenueIds = ownedVenues.map((v) => v._id);
-    const venueMatch =
-      financeVenueIds.length > 0
-        ? { $or: [{ organiser: userObjectId }, { eventCenter: { $in: financeVenueIds } }] }
-        : { organiser: userObjectId };
+    const ctx = await loadOrganiserFinanceContext(userId, { populateCustomers: true });
+    const {
+      user,
+      userEvents,
+      ownedVenues,
+      eventMap,
+      venueNameById,
+      directBookings,
+      eventMoneyData,
+      venueMoneyData,
+      payoutRecords,
+      expenses,
+      populatedVenueBookings,
+      populatedEventBookings,
+      populatedVenueRefunds,
+      populatedEventRefunds,
+    } = ctx;
 
     // Date boundaries for analytics
     const now = new Date();
     const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    
-    // Start of current week (Monday)
-    const dayOfWeek = now.getDay(); // 0 is Sunday, 1 is Monday...
+    const dayOfWeek = now.getDay();
     const distanceToMonday = (dayOfWeek + 6) % 7;
     const startOfWeek = new Date(now.getFullYear(), now.getMonth(), now.getDate() - distanceToMonday);
     startOfWeek.setHours(0, 0, 0, 0);
-
-    // Start of current month
     const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
 
-    // 2. Aggregate EventCenterBookings (Venue Hires)
-    const venueStats = await EventCenterBooking.aggregate([
-      { $match: venueMatch },
-      {
-        $group: {
-          _id: null,
-          totalRevenue: {
-            $sum: {
-              $cond: [
-                { $eq: ["$paymentStatus", "COMPLETED"] },
-                { $ifNull: ["$organiserPayoutAmount", { $ifNull: ["$subtotalPrice.amount", "$totalPrice.amount"] }] },
-                0,
-              ],
-            },
-          },
-          pendingRevenue: {
-            $sum: {
-              $cond: [
-                { $eq: ["$paymentStatus", "PENDING"] },
-                { $ifNull: ["$organiserPayoutAmount", { $ifNull: ["$subtotalPrice.amount", "$totalPrice.amount"] }] },
-                0,
-              ],
-            },
-          },
-          completedBookingsCount: {
-            $sum: {
-              $cond: [{ $eq: ["$paymentStatus", "COMPLETED"] }, 1, 0],
-            },
-          },
-          thisMonthRevenue: {
-            $sum: {
-              $cond: [
-                {
-                  $and: [
-                    { $eq: ["$paymentStatus", "COMPLETED"] },
-                    { $gte: ["$createdAt", startOfMonth] },
-                  ],
-                },
-                { $ifNull: ["$organiserPayoutAmount", { $ifNull: ["$subtotalPrice.amount", "$totalPrice.amount"] }] },
-                0,
-              ],
-            },
-          },
-          thisWeekRevenue: {
-            $sum: {
-              $cond: [
-                {
-                  $and: [
-                    { $eq: ["$paymentStatus", "COMPLETED"] },
-                    { $gte: ["$createdAt", startOfWeek] },
-                  ],
-                },
-                { $ifNull: ["$organiserPayoutAmount", { $ifNull: ["$subtotalPrice.amount", "$totalPrice.amount"] }] },
-                0,
-              ],
-            },
-          },
-          todayRevenue: {
-            $sum: {
-              $cond: [
-                {
-                  $and: [
-                    { $eq: ["$paymentStatus", "COMPLETED"] },
-                    { $gte: ["$createdAt", startOfToday] },
-                  ],
-                },
-                { $ifNull: ["$organiserPayoutAmount", { $ifNull: ["$subtotalPrice.amount", "$totalPrice.amount"] }] },
-                0,
-              ],
-            },
-          },
-        },
-      },
-    ]);
+    const venueFinance = venueFinanceSummary(payoutRecords, directBookings);
+    const totalsByCurrency = combineCurrencyTotals(
+      eventMoneyData.breakdown,
+      venueMoneyData.breakdown,
+      expenses,
+    );
 
-    // 3. Aggregate EventBookings (Ticket Sales - note: totalAmount is in kobo so divide by 100)
-    let ticketStats = [{
-      totalRevenue: 0,
-      pendingRevenue: 0,
-      completedTicketsCount: 0,
-      thisMonthRevenue: 0,
-      thisWeekRevenue: 0,
-      todayRevenue: 0,
-    }];
+    const primaryCurrency =
+      totalsByCurrency.find((r) => r.currency === "NGN")?.currency ||
+      totalsByCurrency[0]?.currency ||
+      "NGN";
 
-    if (eventIds.length > 0) {
-      ticketStats = await EventBooking.aggregate([
-        { $match: revenueBookingFilter(eventIds, { paymentStatus: { $in: ["COMPLETED", "PENDING"] } }) },
-        {
-          $group: {
-            _id: null,
-            totalRevenue: {
-              $sum: {
-                $cond: [
-                  { $eq: ["$paymentStatus", "COMPLETED"] },
-                  { $divide: [{ $ifNull: ["$organiserPayoutAmount", { $ifNull: ["$subtotalAmount", "$totalAmount"] }] }, 100] },
-                  0,
-                ],
-              },
-            },
-            pendingRevenue: {
-              $sum: {
-                $cond: [
-                  { $eq: ["$paymentStatus", "PENDING"] },
-                  { $divide: [{ $ifNull: ["$organiserPayoutAmount", { $ifNull: ["$subtotalAmount", "$totalAmount"] }] }, 100] },
-                  0,
-                ],
-              },
-            },
-            completedTicketsCount: {
-              $sum: {
-                $cond: [{ $eq: ["$paymentStatus", "COMPLETED"] }, 1, 0],
-              },
-            },
-            thisMonthRevenue: {
-              $sum: {
-                $cond: [
-                  {
-                    $and: [
-                      { $eq: ["$paymentStatus", "COMPLETED"] },
-                      { $gte: ["$createdAt", startOfMonth] },
-                    ],
-                  },
-                  { $divide: [{ $ifNull: ["$organiserPayoutAmount", { $ifNull: ["$subtotalAmount", "$totalAmount"] }] }, 100] },
-                  0,
-                ],
-              },
-            },
-            thisWeekRevenue: {
-              $sum: {
-                $cond: [
-                  {
-                    $and: [
-                      { $eq: ["$paymentStatus", "COMPLETED"] },
-                      { $gte: ["$createdAt", startOfWeek] },
-                    ],
-                  },
-                  { $divide: [{ $ifNull: ["$organiserPayoutAmount", { $ifNull: ["$subtotalAmount", "$totalAmount"] }] }, 100] },
-                  0,
-                ],
-              },
-            },
-            todayRevenue: {
-              $sum: {
-                $cond: [
-                  {
-                    $and: [
-                      { $eq: ["$paymentStatus", "COMPLETED"] },
-                      { $gte: ["$createdAt", startOfToday] },
-                    ],
-                  },
-                  { $divide: [{ $ifNull: ["$organiserPayoutAmount", { $ifNull: ["$subtotalAmount", "$totalAmount"] }] }, 100] },
-                  0,
-                ],
-              },
-            },
-          },
-        },
-      ]);
-    }
+    const moneyForCurrency = (rows = [], field = "netReceipts") =>
+      rows.find((r) => r.currency === primaryCurrency)?.[field] || 0;
 
-    const venueData = venueStats[0] || {
-      totalRevenue: 0,
-      pendingRevenue: 0,
-      completedBookingsCount: 0,
-      thisMonthRevenue: 0,
-      thisWeekRevenue: 0,
-      todayRevenue: 0,
+    const primaryVenueBreakdown = venueMoneyData.breakdown.find((r) => r.currency === primaryCurrency);
+    const primaryEventBreakdown = eventMoneyData.breakdown.find((r) => r.currency === primaryCurrency);
+    const primaryCombined = totalsByCurrency.find((r) => r.currency === primaryCurrency) || {
+      ticketNetEarnings: 0,
+      venueNetEarnings: 0,
+      totalNetEarnings: 0,
+      totalExpenses: 0,
+      netProfit: 0,
+      totalRefundsOwed: 0,
+      totalRefundsSent: 0,
     };
 
-    const ticketData = ticketStats[0] || {
-      totalRevenue: 0,
-      pendingRevenue: 0,
-      completedTicketsCount: 0,
-      thisMonthRevenue: 0,
-      thisWeekRevenue: 0,
-      todayRevenue: 0,
-    };
+    const venueTotalRevenue =
+      primaryVenueBreakdown?.netOrganiserEarnings ?? moneyForCurrency(venueMoneyData.currencies);
+    const ticketTotalRevenue = primaryEventBreakdown?.netEventEarnings ?? 0;
+    const totalEarnings = Number((venueTotalRevenue + ticketTotalRevenue).toFixed(2));
+    const totalExpenses = primaryCombined.totalExpenses;
+    const netProfit = Number((totalEarnings - totalExpenses).toFixed(2));
 
-    let totalEarnings = (venueData.totalRevenue || 0) + (ticketData.totalRevenue || 0);
-    const payoutRecords = await require("../../models/client/venuePayout.schema")
-      .find({ organiser: userId })
-      .populate({
-        path: "booking",
-        select: "eventCenter ticketNumber",
-        populate: { path: "eventCenter", select: "venueName" },
-      })
-      .sort({ createdAt: -1 })
-      .lean();
-    const directBookings = await require("../../services/manualBookingRead.service").getManualBookings(ownedVenues);
-    const venueFinance = require("../../services/venueFinanceSummary.service").venueFinanceSummary(payoutRecords, directBookings);
-    const venueMoneyData = await require("../../services/venueMoney.service").loadVenueMoney(ownedVenues.map(v => v._id), directBookings);
-    const ngnMoney = rows => rows.find(r => r.currency === "NGN")?.netReceipts || 0;
-    venueData.totalRevenue = ngnMoney(venueMoneyData.currencies);
-    venueData.thisMonthRevenue = ngnMoney(venueMoneyData.period(startOfMonth));
-    venueData.thisWeekRevenue = ngnMoney(venueMoneyData.period(startOfWeek));
-    venueData.todayRevenue = ngnMoney(venueMoneyData.period(startOfToday));
-    totalEarnings = venueData.totalRevenue + (ticketData.totalRevenue || 0);
-    const naira = venueFinance.find(row => row.currency === "NGN");
-    const pendingPayouts = naira?.pendingPayouts || 0;
-    const thisMonthEarnings = (venueData.thisMonthRevenue || 0) + (ticketData.thisMonthRevenue || 0);
-    const thisWeekEarnings = (venueData.thisWeekRevenue || 0) + (ticketData.thisWeekRevenue || 0);
-    const todayEarnings = (venueData.todayRevenue || 0) + (ticketData.todayRevenue || 0);
+    const venueMonthRev = moneyForCurrency(venueMoneyData.period(startOfMonth, now));
+    const venueWeekRev = moneyForCurrency(venueMoneyData.period(startOfWeek, now));
+    const venueTodayRev = moneyForCurrency(venueMoneyData.period(startOfToday, now));
 
-    // 4. Calculate Weekly Trends (Mon - Sun for current week)
+    const ticketMonthRev = moneyForCurrency(eventMoneyData.period(startOfMonth, now));
+    const ticketWeekRev = moneyForCurrency(eventMoneyData.period(startOfWeek, now));
+    const ticketTodayRev = moneyForCurrency(eventMoneyData.period(startOfToday, now));
+
+    const thisMonthEarnings = Number((venueMonthRev + ticketMonthRev).toFixed(2));
+    const thisWeekEarnings = Number((venueWeekRev + ticketWeekRev).toFixed(2));
+    const todayEarnings = Number((venueTodayRev + ticketTodayRev).toFixed(2));
+
+    const primaryPayoutSummary = venueFinance.find((row) => row.currency === primaryCurrency);
+    const pendingPayouts = primaryPayoutSummary?.pendingPayouts || 0;
+
+    // Weekly Trends (Mon - Sun for current week, cash-basis across events + venues)
     const dayNames = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
     const weeklyTrends = [];
-
-    // Query this week's venue bookings
-    const thisWeekVenueBookings = await EventCenterBooking.find({
-      ...venueMatch,
-      paymentStatus: "COMPLETED",
-      createdAt: { $gte: startOfWeek },
-    }).select("totalPrice subtotalPrice organiserPayoutAmount createdAt").lean();
-
-    // Query this week's ticket bookings
-    const thisWeekTicketBookings = eventIds.length > 0
-      ? await EventBooking.find({
-          ...revenueBookingFilter(eventIds),
-          createdAt: { $gte: startOfWeek },
-        }).select("totalAmount subtotalAmount organiserPayoutAmount createdAt").lean()
-      : [];
 
     for (let i = 0; i < 7; i++) {
       const dayDate = new Date(startOfWeek);
       dayDate.setDate(startOfWeek.getDate() + i);
-      const nextDayDate = new Date(dayDate);
-      nextDayDate.setDate(dayDate.getDate() + 1);
+      const dayEnd = new Date(dayDate);
+      dayEnd.setDate(dayDate.getDate() + 1);
+      const endMs = new Date(dayEnd.getTime() - 1);
 
-      const dayVenueSum = ngnMoney(venueMoneyData.period(dayDate, new Date(+nextDayDate - 1)));
+      const dayVenueSum = moneyForCurrency(venueMoneyData.period(dayDate, endMs));
+      const dayTicketSum = moneyForCurrency(eventMoneyData.period(dayDate, endMs));
+      const dayTotal = Number((dayVenueSum + dayTicketSum).toFixed(2));
 
-      const dayTicketSum = thisWeekTicketBookings
-        .filter((b) => b.createdAt >= dayDate && b.createdAt < nextDayDate)
-        .reduce((acc, b) => acc + ((b.organiserPayoutAmount ?? b.subtotalAmount ?? b.totalAmount ?? 0) / 100), 0);
-
-      const dayTotal = dayVenueSum + dayTicketSum;
-
-      // Format human-friendly value like ₦12k or ₦500
-      let formattedVal = "₦0";
-      if (dayTotal >= 1000000) {
-        formattedVal = `₦${(dayTotal / 1000000).toFixed(1)}M`;
-      } else if (dayTotal >= 1000) {
-        formattedVal = `₦${Math.round(dayTotal / 1000)}k`;
-      } else if (dayTotal > 0) {
-        formattedVal = `₦${dayTotal}`;
+      const symbol = primaryCurrency === "NGN" ? "₦" : `${primaryCurrency} `;
+      let formattedVal = `${symbol}0`;
+      if (Math.abs(dayTotal) >= 1000000) {
+        formattedVal = `${dayTotal < 0 ? "-" : ""}${symbol}${(Math.abs(dayTotal) / 1000000).toFixed(1)}M`;
+      } else if (Math.abs(dayTotal) >= 1000) {
+        formattedVal = `${dayTotal < 0 ? "-" : ""}${symbol}${Math.round(Math.abs(dayTotal) / 1000)}k`;
+      } else if (dayTotal !== 0) {
+        formattedVal = `${dayTotal < 0 ? "-" : ""}${symbol}${Math.abs(dayTotal)}`;
       }
 
       weeklyTrends.push({
@@ -322,149 +352,22 @@ const getFinanceStats = async (req, res) => {
       });
     }
 
-    // 5. Fetch Recent Unified Transactions (Venue Bookings + Ticket Sales)
-    const [recentVenueBookings, recentTicketBookings] = await Promise.all([
-      EventCenterBooking.find(venueMatch)
-        .populate("eventCenter", "venueName")
-        .populate("buyer", "fullName email")
-        .sort({ createdAt: -1 })
-        .limit(15)
-        .lean(),
-      eventIds.length > 0
-        ? EventBooking.find({ eventId: { $in: eventIds } })
-            .populate("buyer", "fullName email")
-            .sort({ createdAt: -1 })
-            .limit(15)
-            .lean()
-        : [],
-    ]);
-
-    const formattedVenueTransactions = recentVenueBookings.map((b) => {
-      const netAmount =
-        b.organiserPayoutAmount ??
-        b.subtotalPrice?.amount ??
-        Math.max(0, (b.totalPrice?.amount ?? 0) - (b.platformFeeAmount ?? 0));
-      const modeLabel = b.bookingMode === "REVIEW" ? "Review Booking" : "Instant Booking";
-      return {
-        id: b._id.toString(),
-        title: `${modeLabel} - ${b.eventCenter?.venueName || "Event Venue"}`,
-        category: "VENUE_BOOKING",
-        subCategory: b.bookingMode === "REVIEW" ? "REVIEW_BOOKING" : "INSTANT_BOOKING",
-        date: b.createdAt,
-        amount: netAmount,
-        type: "in",
-        status: b.paymentStatus || "COMPLETED",
-        reference: b.paymentReference || b.paystackReference || `VEN_${b._id.toString().slice(-6)}`,
-        customerName: b.guestDetails?.fullName || b.buyer?.fullName || "Guest Customer",
-        customerEmail: b.guestDetails?.email || b.buyer?.email || "",
-        bookingUnit: b.bookingUnit || "day",
-        duration: b.duration || 1,
-      };
+    // Build full unified ledger (preview top 30 here, full paginated history at GET /ledger)
+    const fullLedger = buildUnifiedLedgerEntries({
+      eventBookings: populatedEventBookings,
+      eventRefunds: populatedEventRefunds,
+      venueBookings: populatedVenueBookings,
+      venueRefunds: populatedVenueRefunds,
+      manualBookings: directBookings,
+      operations: venueMoneyData.allOperations || [],
+      payouts: payoutRecords,
+      expenses,
+      eventMap,
+      venueNameById,
+      includePayouts: false,
+      includeExpenses: false,
     });
 
-    const formattedTicketTransactions = recentTicketBookings.map((t) => {
-      const eventTitle = eventMap.get(t.eventId?.toString()) || "Event";
-      const totalTicketsCount = (t.items || []).reduce((sum, item) => sum + (item.quantity || 1), 0);
-      return {
-        id: t._id.toString(),
-        title: `Ticket - ${eventTitle}`,
-        category: "TICKET_SALE",
-        date: t.createdAt,
-        amount: (t.organiserPayoutAmount ?? t.subtotalAmount ?? t.totalAmount ?? 0) / 100,
-        type: "in",
-        status: t.paymentResolutionRequired ? "UNDER_REVIEW" : t.status === "CANCELLED" && t.paymentStatus === "COMPLETED" ? "CANCELLED" : t.paymentStatus || "COMPLETED",
-        reference: t.paymentReference || t.paystackReference || `TCK_${t._id.toString().slice(-6)}`,
-        customerName: t.guestDetails?.fullName || t.buyer?.fullName || "Ticket Buyer",
-        customerEmail: t.guestDetails?.email || t.buyer?.email || "",
-        ticketCount: totalTicketsCount,
-        items: t.items || [],
-      };
-    });
-
-    // Merge and sort newest first
-    const refundMatch =
-      financeVenueIds.length > 0
-        ? { $or: [{ organiser: userObjectId }, { eventCenterId: { $in: financeVenueIds } }], markedPaidAt: { $type: "date" } }
-        : { organiser: userObjectId, markedPaidAt: { $type: "date" } };
-    const recordedRefunds = await require("../../models/client/eventCenterRefund.schema").find(refundMatch)
-      .select("eventCenterId amountMinor currency markedPaidAt status organiserReference")
-      .populate("eventCenterId", "venueName").sort({ markedPaidAt: -1 }).limit(15).lean();
-    const refundTransactions = recordedRefunds.map(r => ({
-      id: String(r._id), title: "Cancellation Refund - " + (r.eventCenterId?.venueName || "Venue booking"), category: "VENUE_REFUND",
-      subCategory: "CANCELLATION_REFUND",
-      date: r.markedPaidAt, amount: r.amountMinor / 100, currency: r.currency, type: "out", status: r.status,
-      reference: r.organiserReference || "DIRECT-" + r._id,
-    }));
-
-    // Build ledger rows for manual booking deposits, reschedule payments (fee-exempt), and reschedule/manual refunds
-    const venueNameById = new Map(ownedVenues.map((v) => [String(v._id), v.venueName || "Event Venue"]));
-    const manualOpeningTransactions = directBookings
-      .filter((b) => {
-        const op = (venueMoneyData.allOperations || []).find((o) => String(o.bookingId) === String(b._id));
-        const openingMinor = op?.openingPaidMinor ?? Math.round((b.paymentStatus === "COMPLETED" ? b.totalPrice?.amount || 0 : b.depositAmount || 0) * 100);
-        return openingMinor > 0;
-      })
-      .map((b) => {
-        const op = (venueMoneyData.allOperations || []).find((o) => String(o.bookingId) === String(b._id));
-        const openingMinor = op?.openingPaidMinor ?? Math.round((b.paymentStatus === "COMPLETED" ? b.totalPrice?.amount || 0 : b.depositAmount || 0) * 100);
-        const vName = b.eventCenter?.venueName || venueNameById.get(String(b.eventCenter?._id || b.eventCenter)) || "Event Venue";
-        return {
-          id: `manual-open-${b._id}`,
-          title: `Manual Booking - ${vName}`,
-          category: "VENUE_BOOKING",
-          subCategory: "MANUAL_BOOKING",
-          date: b.createdAt || op?.createdAt || new Date(),
-          amount: openingMinor / 100,
-          currency: b.totalPrice?.currency || "NGN",
-          type: "in",
-          status: "COMPLETED",
-          reference: String(b._id),
-          customerName: b.guestName || b.guestDetails?.fullName || "Walk-in Client",
-          customerEmail: b.guestDetails?.email || "",
-        };
-      });
-
-    const operationsTransactions = (venueMoneyData.allOperations || []).flatMap((op) => {
-      const vName = venueNameById.get(String(op.eventCenter)) || "Event Venue";
-      const isManualBooking = String(op.bookingId || "").startsWith("manual-");
-      const guestName = op.bookingSnapshot?.guestName || op.bookingSnapshot?.guestDetails?.fullName || "Client";
-      const currency = op.agreedPrice?.currency || op.bookingSnapshot?.totalPrice?.currency || "NGN";
-      return (op.payments || [])
-        .filter((p) => ["PAYMENT", "REFUND"].includes(p.kind))
-        .map((p) => {
-          const isRefund = p.kind === "REFUND";
-          const netMinor = isRefund
-            ? p.amountMinor || 0
-            : Math.max(0, (p.amountMinor || 0) - (p.platformFeeMinor || 0));
-          const isPaystackReschedule = !isRefund && String(p.method || "").toUpperCase() === "PAYSTACK";
-          const title = isRefund
-            ? `${op.rescheduleAdjustment ? "Reschedule Refund" : "Manual Refund"} - ${vName}`
-            : op.rescheduleAdjustment
-              ? `${isPaystackReschedule ? "Instant Reschedule Top-up" : "Direct Reschedule Payment"} - ${vName}`
-              : `Manual Booking Payment - ${vName}`;
-          return {
-            id: `op-${op._id}-${p.id}`,
-            title,
-            category: isRefund ? "VENUE_REFUND" : "VENUE_BOOKING",
-            subCategory: isRefund
-              ? "RESCHEDULE_REFUND"
-              : op.rescheduleAdjustment
-                ? isPaystackReschedule
-                  ? "RESCHEDULE_PLATFORM"
-                  : "RESCHEDULE_DIRECT"
-                : isManualBooking
-                  ? "MANUAL_BOOKING"
-                  : "DIRECT_PAYMENT",
-            date: p.at || op.updatedAt || new Date(),
-            amount: netMinor / 100,
-            currency,
-            type: isRefund ? "out" : "in",
-            status: "COMPLETED",
-            reference: p.reference || p.id,
-            customerName: guestName,
-          };
-        });
-    });
     const payoutHistory = payoutRecords
       .filter((p) => p.status !== "CANCELLED")
       .map((p) => {
@@ -488,54 +391,366 @@ const getFinanceStats = async (req, res) => {
           reference: p.reference || `PAY_${String(p._id).slice(-6)}`,
         };
       });
-    const allTransactions = [
-      ...formattedVenueTransactions,
-      ...formattedTicketTransactions,
-      ...refundTransactions,
-      ...manualOpeningTransactions,
-      ...operationsTransactions,
-    ]
-      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
-      .slice(0, 30);
 
-    // No withdrawable wallet ledger exists; earnings are not a bank balance.
-    const availableBalance = null;
+    const refundOutflows = [
+      ...populatedVenueRefunds.map((r) => ({
+        id: String(r._id),
+        title: "Cancellation Refund - " + (r.eventCenterId?.venueName || "Venue booking"),
+        category: "VENUE_REFUND",
+        subCategory: "CANCELLATION_REFUND",
+        date: r.markedPaidAt,
+        amount: (r.sentMinor ?? r.amountMinor ?? 0) / 100,
+        currency: r.currency || "NGN",
+        type: "out",
+        status: r.status,
+        reference: r.organiserReference || "DIRECT-" + r._id,
+      })),
+      ...populatedEventRefunds.map((r) => ({
+        id: `ev-ref-${r._id}`,
+        title: "Event Refund - " + (r.eventId?.title || "Event"),
+        category: "EVENT_REFUND",
+        subCategory: "EVENT_CANCELLATION_REFUND",
+        date: r.markedPaidAt,
+        amount: (r.amountMinor || 0) / 100,
+        currency: r.currency || "NGN",
+        type: "out",
+        status: r.status,
+        reference: r.organiserReference || "EVREF-" + r._id,
+      })),
+    ];
+
+    const completedTicketOrders = eventMoneyData.breakdown.reduce(
+      (sum, row) => sum + (row.completedOrdersCount || 0),
+      0,
+    );
+    const completedVenueBookings =
+      (venueMoneyData.bookings || []).filter((b) => b.paymentStatus === "COMPLETED").length +
+      directBookings.filter((b) => b.status !== "CANCELLED" && (b.manualFinance?.grossCollectedMinor || 0) > 0).length;
+
+    const activeUserEvents = userEvents.filter((e) => e.status !== "IN_PROGRESS");
+    const activeOwnedVenues = ownedVenues.filter((v) => v.status !== "IN_PROGRESS");
+    const hasDraftEvent = userEvents.some((e) => e.status === "IN_PROGRESS");
+    const hasDraftEventCenter = ownedVenues.some((v) => v.status === "IN_PROGRESS");
+    const hasEvents =
+      activeUserEvents.length > 0 ||
+      completedTicketOrders > 0 ||
+      ticketTotalRevenue !== 0 ||
+      populatedEventBookings.length > 0 ||
+      populatedEventRefunds.length > 0;
+    const hasEventCenters =
+      activeOwnedVenues.length > 0 ||
+      completedVenueBookings > 0 ||
+      venueTotalRevenue !== 0 ||
+      populatedVenueBookings.length > 0 ||
+      directBookings.length > 0 ||
+      payoutRecords.length > 0 ||
+      populatedVenueRefunds.length > 0;
 
     res.status(200).json({
       success: true,
       data: {
+        capabilities: {
+          hasEvents,
+          hasEventCenters,
+          eventCount: activeUserEvents.length,
+          eventCenterCount: activeOwnedVenues.length,
+          hasDraftEvent,
+          hasDraftEventCenter,
+        },
+        primaryCurrency,
+        totalsByCurrency,
         balance: {
-          available: availableBalance,
+          available: null,
           totalEarnings,
+          totalExpenses,
+          netProfit,
           pendingPayouts,
-          successfulPayouts: naira?.confirmedPayouts || 0,
-          directCollections: naira?.directCollections || 0,
-          outstandingDirect: naira?.outstandingDirect || 0,
+          successfulPayouts: primaryPayoutSummary?.confirmedPayouts || 0,
+          directCollections: primaryPayoutSummary?.directCollections || 0,
+          outstandingDirect: primaryPayoutSummary?.outstandingDirect || 0,
           thisMonthEarnings,
           thisWeekEarnings,
           todayEarnings,
         },
-        venueFinance,
-        venueMoneyByCurrency: venueMoneyData.currencies,
-        venueMoneyBreakdown: venueMoneyData.breakdown,
-        reportingBasis: "All amounts shown are your net organiser earnings (Munasaba platform fees excluded), adjusted for recorded refunds.",
+        eventMoneyBreakdown: hasEvents ? eventMoneyData.breakdown : [],
+        venueFinance: hasEventCenters ? venueFinance : [],
+        venueMoneyByCurrency: hasEventCenters ? venueMoneyData.currencies : [],
+        venueMoneyBreakdown: hasEventCenters ? venueMoneyData.breakdown : [],
+        expensesSummary: {
+          count: expenses.length,
+          totalPrimaryCurrency: totalExpenses,
+          currency: primaryCurrency,
+        },
+        reportingBasis:
+          hasEvents && !hasEventCenters
+            ? "Cash-basis net ticket earnings (platform fees excluded, recorded refunds deducted)."
+            : !hasEvents && hasEventCenters
+              ? "Cash-basis net venue earnings (platform fees excluded, recorded refunds deducted)."
+              : "Cash-basis net organiser earnings (platform fees excluded, recorded refunds deducted).",
         breakdown: {
-          ticketRevenue: ticketData.totalRevenue || 0,
-          ticketSalesCount: ticketData.completedTicketsCount || 0,
-          venueRevenue: venueData.totalRevenue || 0,
-          venueBookingsCount: venueData.completedBookingsCount || 0,
+          ticketRevenue: ticketTotalRevenue,
+          ticketSalesCount: completedTicketOrders,
+          venueRevenue: venueTotalRevenue,
+          venueBookingsCount: completedVenueBookings,
         },
         weeklyTrends,
-        transactions: allTransactions,
-        payouts: [...payoutHistory, ...refundTransactions].sort(
-          (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime(),
+        totalLedgerCount: fullLedger.length,
+        transactions: fullLedger.slice(0, 30),
+        payouts: [...payoutHistory, ...refundOutflows].sort(
+          (a, b) => new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime(),
         ),
-        payoutMethod: user.bankDetails && user.vendorAccountCode ? user.bankDetails : null,
+        payoutMethod: user?.bankDetails && user?.vendorAccountCode ? user.bankDetails : null,
       },
     });
   } catch (error) {
     console.error("[GET FINANCE STATS ERROR]", error);
     res.status(500).json({ success: false, message: "Server error fetching finance stats" });
+  }
+};
+
+/**
+ * @desc    Full paginated, searchable, date-filterable financial ledger
+ * @route   GET /api/finance-dashboard/ledger
+ * @access  Private
+ */
+const getFinanceLedger = async (req, res) => {
+  try {
+    const ctx = await loadOrganiserFinanceContext(req.user.id, { populateCustomers: true });
+    const includePayouts = req.query.includePayouts === "true" || String(req.query.category || "").toUpperCase() === "PAYOUTS";
+    const includeExpenses = req.query.includeExpenses !== "false";
+
+    const allEntries = buildUnifiedLedgerEntries({
+      eventBookings: ctx.populatedEventBookings,
+      eventRefunds: ctx.populatedEventRefunds,
+      venueBookings: ctx.populatedVenueBookings,
+      venueRefunds: ctx.populatedVenueRefunds,
+      manualBookings: ctx.directBookings,
+      operations: ctx.venueMoneyData.allOperations || [],
+      payouts: ctx.payoutRecords,
+      expenses: ctx.expenses,
+      eventMap: ctx.eventMap,
+      venueNameById: ctx.venueNameById,
+      includePayouts,
+      includeExpenses,
+    });
+
+    const filtered = filterLedgerEntries(allEntries, req.query);
+    const summary = summarizeLedgerEntries(filtered);
+
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 25));
+    const skip = (page - 1) * limit;
+    const paginated = filtered.slice(skip, skip + limit);
+
+    res.status(200).json({
+      success: true,
+      data: paginated,
+      summary,
+      pagination: {
+        total: filtered.length,
+        page,
+        limit,
+        totalPages: Math.ceil(filtered.length / limit),
+      },
+    });
+  } catch (error) {
+    console.error("[GET FINANCE LEDGER ERROR]", error);
+    res.status(500).json({ success: false, message: "Server error fetching financial ledger" });
+  }
+};
+
+/**
+ * @desc    Export filtered full financial ledger as RFC 4180 CSV
+ * @route   GET /api/finance-dashboard/export.csv
+ * @access  Private
+ */
+const exportFinanceLedgerCSV = async (req, res) => {
+  try {
+    const ctx = await loadOrganiserFinanceContext(req.user.id, { populateCustomers: true });
+    const allEntries = buildUnifiedLedgerEntries({
+      eventBookings: ctx.populatedEventBookings,
+      eventRefunds: ctx.populatedEventRefunds,
+      venueBookings: ctx.populatedVenueBookings,
+      venueRefunds: ctx.populatedVenueRefunds,
+      manualBookings: ctx.directBookings,
+      operations: ctx.venueMoneyData.allOperations || [],
+      payouts: ctx.payoutRecords,
+      expenses: ctx.expenses,
+      eventMap: ctx.eventMap,
+      venueNameById: ctx.venueNameById,
+      includePayouts: req.query.includePayouts === "true",
+      includeExpenses: req.query.includeExpenses !== "false",
+    });
+
+    const filtered = filterLedgerEntries(allEntries, req.query);
+    const csv = formatLedgerCsv(filtered);
+    const dateStamp = new Date().toISOString().slice(0, 10);
+
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="munasaba_financial_ledger_${dateStamp}.csv"`);
+    res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+    res.send(csv);
+  } catch (error) {
+    console.error("[EXPORT FINANCE LEDGER CSV ERROR]", error);
+    res.status(500).json({ success: false, message: "Server error exporting financial ledger" });
+  }
+};
+
+/**
+ * @desc    Get real per-year earnings & tax summary records
+ * @route   GET /api/finance-dashboard/tax-summary
+ * @access  Private
+ */
+const getTaxSummary = async (req, res) => {
+  try {
+    const ctx = await loadOrganiserFinanceContext(req.user.id, { populateCustomers: true });
+    const entries = buildUnifiedLedgerEntries({
+      eventBookings: ctx.populatedEventBookings,
+      eventRefunds: ctx.populatedEventRefunds,
+      venueBookings: ctx.populatedVenueBookings,
+      venueRefunds: ctx.populatedVenueRefunds,
+      manualBookings: ctx.directBookings,
+      operations: ctx.venueMoneyData.allOperations || [],
+      payouts: ctx.payoutRecords,
+      expenses: ctx.expenses,
+      eventMap: ctx.eventMap,
+      venueNameById: ctx.venueNameById,
+      includePayouts: false,
+      includeExpenses: true,
+    });
+
+    const statements = buildAnnualTaxSummary({ entries, payouts: ctx.payoutRecords });
+    const requestedYear = req.query.year ? parseInt(req.query.year, 10) : null;
+    const data = requestedYear
+      ? statements.filter((s) => s.year === requestedYear)
+      : statements;
+
+    res.status(200).json({
+      success: true,
+      data: {
+        generatedAt: new Date().toISOString(),
+        statements: data,
+      },
+    });
+  } catch (error) {
+    console.error("[GET TAX SUMMARY ERROR]", error);
+    res.status(500).json({ success: false, message: "Server error fetching tax summary" });
+  }
+};
+
+/**
+ * @desc    Export annual tax statement CSV (all line items for that fiscal year)
+ * @route   GET /api/finance-dashboard/tax-summary/:year/export.csv
+ * @access  Private
+ */
+const exportTaxSummaryCSV = async (req, res) => {
+  try {
+    const year = parseInt(req.params.year, 10);
+    if (!Number.isInteger(year) || year < 2000 || year > 2100) {
+      return res.status(400).json({ success: false, message: "Invalid fiscal year." });
+    }
+    const ctx = await loadOrganiserFinanceContext(req.user.id, { populateCustomers: true });
+    const entries = buildUnifiedLedgerEntries({
+      eventBookings: ctx.populatedEventBookings,
+      eventRefunds: ctx.populatedEventRefunds,
+      venueBookings: ctx.populatedVenueBookings,
+      venueRefunds: ctx.populatedVenueRefunds,
+      manualBookings: ctx.directBookings,
+      operations: ctx.venueMoneyData.allOperations || [],
+      payouts: ctx.payoutRecords,
+      expenses: ctx.expenses,
+      eventMap: ctx.eventMap,
+      venueNameById: ctx.venueNameById,
+      includePayouts: true,
+      includeExpenses: true,
+    });
+
+    const yearEntries = filterLedgerEntries(entries, {
+      from: `${year}-01-01`,
+      to: `${year}-12-31`,
+    });
+    const csv = formatLedgerCsv(yearEntries);
+
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="munasaba_tax_records_${year}.csv"`);
+    res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+    res.send(csv);
+  } catch (error) {
+    console.error("[EXPORT TAX CSV ERROR]", error);
+    res.status(500).json({ success: false, message: "Server error exporting tax records" });
+  }
+};
+
+/**
+ * @desc    Export annual tax statement as formatted PDF
+ * @route   GET /api/finance-dashboard/tax-summary/:year/export.pdf
+ * @access  Private
+ */
+const exportTaxSummaryPDF = async (req, res) => {
+  try {
+    const year = parseInt(req.params.year, 10);
+    if (!Number.isInteger(year) || year < 2000 || year > 2100) {
+      return res.status(400).json({ success: false, message: "Invalid fiscal year." });
+    }
+    const ctx = await loadOrganiserFinanceContext(req.user.id, { populateCustomers: true });
+    const entries = buildUnifiedLedgerEntries({
+      eventBookings: ctx.populatedEventBookings,
+      eventRefunds: ctx.populatedEventRefunds,
+      venueBookings: ctx.populatedVenueBookings,
+      venueRefunds: ctx.populatedVenueRefunds,
+      manualBookings: ctx.directBookings,
+      operations: ctx.venueMoneyData.allOperations || [],
+      payouts: ctx.payoutRecords,
+      expenses: ctx.expenses,
+      eventMap: ctx.eventMap,
+      venueNameById: ctx.venueNameById,
+      includePayouts: false,
+      includeExpenses: true,
+    });
+
+    const statements = buildAnnualTaxSummary({ entries, payouts: ctx.payoutRecords });
+    const statement =
+      statements.find((s) => s.year === year) || {
+        year,
+        label: String(year),
+        primaryCurrency: "NGN",
+        currencies: [
+          {
+            currency: "NGN",
+            grossRevenue: 0,
+            platformFeesDeducted: 0,
+            ticketNetRevenue: 0,
+            venueNetRevenue: 0,
+            directCollections: 0,
+            refundsSent: 0,
+            totalExpenses: 0,
+            netEarningsBeforeExpenses: 0,
+            netTaxableIncome: 0,
+            payoutsSettled: 0,
+            transactionCount: 0,
+          },
+        ],
+      };
+
+    const organiserName =
+      ctx.user?.fullName ||
+      `${ctx.user?.firstName || ""} ${ctx.user?.surname || ""}`.trim() ||
+      "Munasaba Host";
+
+    const pdfBuffer = await generateTaxStatementPDF({
+      statement,
+      organiserName,
+      organiserEmail: ctx.user?.email || "",
+      entries,
+    });
+
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `attachment; filename="munasaba_tax_statement_${year}.pdf"`);
+    res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+    res.send(pdfBuffer);
+  } catch (error) {
+    console.error("[EXPORT TAX PDF ERROR]", error);
+    res.status(500).json({ success: false, message: "Server error generating tax statement PDF" });
   }
 };
 
@@ -589,7 +804,6 @@ const verifyPassword = async (req, res) => {
       return res.status(404).json({ success: false, message: "User not found" });
     }
 
-    // Google-only users authenticate via their session/OAuth token
     if (user.authProvider === "google" && !user.password) {
       return res.status(200).json({
         success: true,
@@ -627,7 +841,6 @@ const setupSubaccount = async (req, res) => {
     const user = await User.findById(userId);
     if (!user) return res.status(404).json({ success: false, message: "User not found" });
 
-    // Block if user already has a vendor account — must remove first
     if (user.vendorAccountCode) {
       return res.status(400).json({
         success: false,
@@ -635,12 +848,10 @@ const setupSubaccount = async (req, res) => {
       });
     }
 
-    // Determine platform fee percent from platform settings
     const PlatformFees = require("../../models/management/platformFees.schema");
     const fees = await PlatformFees.findOne({ key: "platform_fees" }).lean();
     const platformFeePercent = Number(fees?.eventCenterCommission ?? fees?.eventCommission ?? 10);
 
-    // Create vendor account via payment gateway
     const vendorData = await gateway.createVendorAccount({
       businessName: user.fullName || accountName,
       bankCode: bankCode,
@@ -648,7 +859,6 @@ const setupSubaccount = async (req, res) => {
       platformFeePercent,
     });
 
-    // Save details to user profile
     user.vendorAccountCode = vendorData.vendorCode;
     user.bankDetails = {
       accountName,
@@ -695,19 +905,16 @@ const removeSubaccount = async (req, res) => {
       return res.status(400).json({ success: false, message: "No payout method linked to remove" });
     }
 
-    // 1. Deactivate the vendor account on payment gateway if exists
     if (user.vendorAccountCode) {
       try {
         await gateway.deactivateVendorAccount(user.vendorAccountCode);
       } catch (gatewayError) {
-        // Log error, but allow DB cleanup so user doesn't get stuck
         console.error("[GATEWAY DEACTIVATE VENDOR ACCOUNT ERROR]", gatewayError.message || gatewayError);
       }
     }
 
-    // 2. Clear vendor account and bank details cleanly using $unset
     await User.findByIdAndUpdate(userId, {
-      $unset: { vendorAccountCode: 1, bankDetails: 1 }
+      $unset: { vendorAccountCode: 1, bankDetails: 1 },
     });
     try {
       const { syncUserEvents } = require("./event.controller");
@@ -732,6 +939,11 @@ const removeSubaccount = async (req, res) => {
 
 module.exports = {
   getFinanceStats,
+  getFinanceLedger,
+  exportFinanceLedgerCSV,
+  getTaxSummary,
+  exportTaxSummaryCSV,
+  exportTaxSummaryPDF,
   getBanksList,
   verifyAccount,
   verifyPassword,

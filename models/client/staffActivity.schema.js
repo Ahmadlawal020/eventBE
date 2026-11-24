@@ -1,4 +1,5 @@
 const mongoose = require("mongoose");
+const immutableRecordPlugin = require("../plugins/immutableRecord");
 
 const staffActivitySchema = new mongoose.Schema(
   {
@@ -14,10 +15,42 @@ const staffActivitySchema = new mongoose.Schema(
       required: true,
       index: true,
     },
+    listingId: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+      index: true,
+    },
+    listingType: {
+      type: String,
+      enum: ["Event", "EventCenter", null],
+      default: null,
+    },
+    actorRole: {
+      type: String,
+      enum: ["STAFF", "ORGANISER", "CO_ORGANISER", "SYSTEM"],
+      default: "STAFF",
+    },
+    actorSnapshot: {
+      name: { type: String, trim: true, default: "" },
+      email: { type: String, trim: true, default: "" },
+      role: { type: String, trim: true, default: "" },
+    },
     action: {
       type: String,
       required: true,
-      enum: ["SCAN", "CHECK_IN", "SALE", "LOGIN", "PERMISSION_CHANGE", "TASK_COMPLETE"],
+      enum: [
+        "SCAN",
+        "SCAN_REJECTED",
+        "CHECK_IN",
+        "UNCHECK_IN",
+        "SALE",
+        "LOGIN",
+        "PERMISSION_CHANGE",
+        "INVITATION_SENT",
+        "INVITATION_REVOKED",
+        "TASK_COMPLETE",
+        "DATA_EXPORTED",
+      ],
     },
     title: {
       type: String,
@@ -32,8 +65,10 @@ const staffActivitySchema = new mongoose.Schema(
     ipAddress: String,
     userAgent: String,
   },
-  { timestamps: true }
+  { timestamps: { createdAt: true, updatedAt: false } }
 );
+
+staffActivitySchema.plugin(immutableRecordPlugin, { label: "Staff activity" });
 
 // Indexes for fast dashboard lookups
 staffActivitySchema.index({ staff: 1, createdAt: -1 });

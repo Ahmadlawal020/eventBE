@@ -115,7 +115,21 @@ exports.resolve = handle(async (req,res) => {
     }
     b.rescheduleRequest.status = action; b.rescheduleRequest.resolvedAt = new Date(); b.rescheduleRequest.resolvedBy = req.user.id;
     await b.save({ session });
-    if (action === "DECLINED") await require("../../services/venueRescheduleConflict.service").recordResolution(b, session, req.user.id);
+    if (action === "DECLINED") {
+      await require("../../services/venueRescheduleConflict.service").recordResolution(b, session, req.user.id);
+      const { recordVenueActivity } = require("../../services/recordAudit.service");
+      await recordVenueActivity({
+        eventCenter: b.eventCenter,
+        action: "RESCHEDULE_DECLINED",
+        actorId: req.user.id,
+        bookingId: String(b._id),
+        guestName: b.guestDetails?.fullName || "",
+        summary: `Declined reschedule request for booking ${b.ticketNumber || b._id}`,
+        reason: b.rescheduleRequest.resolutionReason || "",
+        req,
+        session,
+      });
+    }
     if (action === "WITHDRAWN") {
       const venueDoc = await Venue.findById(b.eventCenter).select("coOrganisers").session(session).lean();
       const hostRecipients = [...new Set([b.organiser, ...(venueDoc?.coOrganisers || [])].filter(Boolean).map(String))]

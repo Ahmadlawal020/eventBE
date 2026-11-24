@@ -35,8 +35,12 @@ const identityVerificationSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ["pending", "approved", "rejected"],
+      enum: ["pending", "approved", "rejected", "cancelled", "superseded"],
       default: "pending",
+    },
+    supersededAt: {
+      type: Date,
+      default: null,
     },
     selfieChallenge: {
       type: new mongoose.Schema({
@@ -55,7 +59,7 @@ const identityVerificationSchema = new mongoose.Schema(
     },
     reviewedBy: {
       type: mongoose.Schema.Types.ObjectId,
-      ref: "User",
+      ref: "Staff",
       default: null,
     },
   },

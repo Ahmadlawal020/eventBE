@@ -413,6 +413,16 @@ const eventCenterSchema = new mongoose.Schema(
       },
     },
 
+    priceHistory: [
+      {
+        effectiveUntil: { type: Date, required: true },
+        basePrice: { type: Number, min: 0 },
+        weekendPrice: { type: Number, min: 0 },
+        currency: { type: String },
+        updatedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+      },
+    ],
+
     /* ===== RULES ===== */
 
     venueRules: [
@@ -527,5 +537,6 @@ eventCenterSchema.add({ managementLocation: { type: mongoose.Schema.Types.Object
 eventCenterSchema.index({ managementLocation: 1, createdAt: -1 });
 eventCenterSchema.plugin(require("./geographicAssignment"));
 eventCenterSchema.plugin(require("./listingModeration"));
+eventCenterSchema.plugin(require("../plugins/legalHoldGuard"), { label: "Event Center" });
 
 module.exports = mongoose.model("EventCenter", eventCenterSchema);

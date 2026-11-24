@@ -19,6 +19,27 @@ const eventCenterTicketSchema = new mongoose.Schema(
       phoneNumber: { type: String },
       email: { type: String }
     },
+    originalBuyer: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+    originalGuestDetails: {
+      fullName: { type: String },
+      phoneNumber: { type: String },
+      email: { type: String },
+    },
+    venueSnapshot: {
+      venueName: { type: String },
+      coverImage: { type: String },
+      location: {
+        addressString: { type: String },
+        city: { type: String },
+        state: { type: String },
+        country: { type: String },
+      },
+      venueRules: [{ type: String }],
+    },
     organiser: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
@@ -145,6 +166,11 @@ const eventCenterTicketSchema = new mongoose.Schema(
       unique: true,
       sparse: true, // Allow null for legacy tickets before this feature
     },
+    invoiceNumber: {
+      type: String,
+      unique: true,
+      sparse: true,
+    },
     qrPayload: { type: String }, // HMAC-signed JSON for tamper-proof scanning
 
     // CHECK-IN TRACKING
@@ -196,4 +222,5 @@ eventCenterTicketSchema.pre("save", function () {
   if (!this.referralQualifiedAt && this.paymentStatus === "COMPLETED" && accepted &&
       (this.isNew || this.isModified("paymentStatus") || this.isModified("status"))) this.referralQualifiedAt = this.bookingMode === "REVIEW" ? new Date(Math.max(new Date(this.referralPaymentAt || Date.now()), new Date(this.reviewedAt || Date.now()))) : this.referralPaymentAt || new Date();
 });
+eventCenterTicketSchema.plugin(require("../plugins/legalHoldGuard"), { label: "Venue booking" });
 module.exports = mongoose.model("EventCenterBooking", eventCenterTicketSchema, "eventcentertickets");

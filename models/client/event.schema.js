@@ -462,6 +462,7 @@ eventSchema.add({
 eventSchema.index({ managementLocation: 1, createdAt: -1 });
 eventSchema.plugin(require("./geographicAssignment"));
 eventSchema.plugin(require("./listingModeration"));
+eventSchema.plugin(require("../plugins/legalHoldGuard"), { label: "Event" });
 
 module.exports = mongoose.model("Event", eventSchema);
 module.exports.eventLabels = eventLabels;

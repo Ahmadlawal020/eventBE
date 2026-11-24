@@ -4,5 +4,6 @@ const organiserListingsController = require("../../controllers/client/organiserL
 const verifyJWT = require("../../middleware/verifyJWT");
 
 router.get("/", verifyJWT, organiserListingsController.getOrganiserListings);
+router.get("/activities", verifyJWT, organiserListingsController.getOrganiserActivities);
 
 module.exports = router;

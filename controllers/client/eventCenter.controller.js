@@ -291,6 +291,19 @@ const updateEventCenter = async (req, res) => {
           message: "Staff with calendar access can only update availability",
         });
       }
+      const { hasVenuePermission } = require("../../services/venueAccess.service");
+      const canEditCustomPrices = await hasVenuePermission(req.user.id, prevCenter, ["VIEW_FINANCES", "MANAGE_LISTING"]);
+      if (
+        !canEditCustomPrices &&
+        updatePayload.availability?.customPrices !== undefined &&
+        JSON.stringify(updatePayload.availability.customPrices) !==
+          JSON.stringify(prevCenter.availability?.customPrices || [])
+      ) {
+        return res.status(403).json({
+          success: false,
+          message: "Finance or listing management permission is required to modify custom date pricing.",
+        });
+      }
     } else {
       updatePayload = editablePayload;
     }
@@ -299,6 +312,7 @@ const updateEventCenter = async (req, res) => {
     delete updatePayload.expectedUpdatedAt;
     delete updatePayload.updatedAt;
     delete updatePayload.__v;
+    delete updatePayload.priceHistory;
     if (Object.prototype.hasOwnProperty.call(updatePayload, "cancellationPolicy")) {
       updatePayload.cancellationPolicy = require("../../services/venuePolicyUpdate.service").mergePolicyUpdate(prevCenter, updatePayload.cancellationPolicy, expectedUpdatedAt);
     }
@@ -332,6 +346,52 @@ const updateEventCenter = async (req, res) => {
       const targetUnit = prevCenter.basePrice?.unit;
       if (targetUnit) {
         updatePayload.weekendPrice.unit = targetUnit;
+      }
+    }
+
+    // ===== Record historical rates before base/weekend price changes =====
+    if (
+      prevCenter.status !== "IN_PROGRESS" &&
+      (updatePayload.basePrice || updatePayload.weekendPrice)
+    ) {
+      const prevBaseAmount = prevCenter.basePrice?.amount;
+      const prevWeekendAmount = prevCenter.weekendPrice?.amount;
+      const prevCurrency =
+        prevCenter.basePrice?.currency || prevCenter.weekendPrice?.currency;
+      const nextBaseAmount = updatePayload.basePrice?.amount ?? prevBaseAmount;
+      const nextWeekendAmount =
+        updatePayload.weekendPrice?.amount ?? prevWeekendAmount;
+      const nextCurrency =
+        updatePayload.basePrice?.currency ??
+        updatePayload.weekendPrice?.currency ??
+        prevCurrency;
+
+      const priceChanged =
+        (prevBaseAmount != null && nextBaseAmount !== prevBaseAmount) ||
+        (prevWeekendAmount != null && nextWeekendAmount !== prevWeekendAmount) ||
+        (prevBaseAmount != null &&
+          prevWeekendAmount == null &&
+          nextWeekendAmount != null) ||
+        (Boolean(prevCurrency) &&
+          Boolean(nextCurrency) &&
+          nextCurrency !== prevCurrency);
+
+      if (priceChanged) {
+        const existingHistory = Array.isArray(prevCenter.priceHistory)
+          ? prevCenter.priceHistory.map((entry) =>
+              typeof entry.toObject === "function" ? entry.toObject() : entry,
+            )
+          : [];
+        updatePayload.priceHistory = [
+          ...existingHistory,
+          {
+            effectiveUntil: new Date(),
+            basePrice: prevBaseAmount,
+            weekendPrice: prevWeekendAmount,
+            currency: prevCurrency,
+            updatedBy: req.user.id,
+          },
+        ];
       }
     }
 

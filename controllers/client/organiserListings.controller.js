@@ -128,6 +128,34 @@ const getOrganiserListings = async (req, res) => {
   }
 };
 
+const getOrganiserActivities = async (req, res) => {
+  try {
+    const { getUnifiedOrganiserActivities } = require("../../services/recordAudit.service");
+    const result = await getUnifiedOrganiserActivities({
+      userId: req.user.id,
+      category: req.query.category || "ALL",
+      listingType: req.query.listingType || "ALL",
+      listingId: req.query.listingId || null,
+      actorId: req.query.actorId || null,
+      actorRole: req.query.actorRole || null,
+      search: req.query.search || "",
+      from: req.query.from || null,
+      to: req.query.to || null,
+      page: req.query.page || 1,
+      limit: req.query.limit || 30,
+    });
+    res.status(200).json({
+      success: true,
+      data: result.items,
+      pagination: result.pagination,
+    });
+  } catch (err) {
+    console.error("[GET ORGANISER ACTIVITIES] ERROR:", err);
+    res.status(500).json({ success: false, message: "Server error fetching activities" });
+  }
+};
+
 module.exports = {
   getOrganiserListings,
+  getOrganiserActivities,
 };

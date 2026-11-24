@@ -25,6 +25,20 @@ const userEventTicketSchema = new Schema(
       required: true,
       index: true,
     },
+    guestDetails: {
+      fullName: { type: String },
+      email: { type: String },
+      phoneNumber: { type: String },
+    },
+    saleChannel: {
+      type: String,
+      enum: ["ONLINE", "MANUAL", "COMP"],
+      default: "ONLINE",
+    },
+    walkInBuyer: {
+      type: Boolean,
+      default: false,
+    },
     ticketName: { type: String, required: true }, // e.g. "Early Bird"
     ticketNumber: {
       type: String,
@@ -55,6 +69,25 @@ const userEventTicketSchema = new Schema(
         enum: ["QR", "MANUAL"],
       },
     },
+    // APPEND-ONLY CHECK-IN / UNCHECK-IN AUDIT TRAIL (ISO 15489 Integrity)
+    checkInHistory: [
+      {
+        _id: false,
+        action: {
+          type: String,
+          enum: ["CHECKED_IN", "UNCHECKED_IN", "SCAN_REJECTED"],
+          required: true,
+        },
+        actor: { type: Schema.Types.ObjectId, ref: "User", default: null },
+        actorRole: { type: String, default: "" },
+        actorSnapshot: { name: String, email: String, role: String },
+        method: { type: String, enum: ["QR", "MANUAL", ""], default: "" },
+        reason: { type: String, maxlength: 500, default: "" },
+        previousCheckedInAt: { type: Date, default: null },
+        previousCheckedInBy: { type: Schema.Types.ObjectId, ref: "User", default: null },
+        at: { type: Date, default: Date.now },
+      },
+    ],
     // EVENT SNAPSHOT (prevents future data inconsistency)
     eventSnapshot: {
       title: { type: String, required: true },

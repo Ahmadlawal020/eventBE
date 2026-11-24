@@ -64,8 +64,30 @@ const eventBookingSchema = new Schema(
     },
     paymentMethod: {
       type: String,
-      enum: ["CARD", "TRANSFER", "FREE", "PAYSTACK"], // PAYSTACK kept for migration
+      enum: ["CARD", "TRANSFER", "FREE", "PAYSTACK", "CASH", "POS"], // PAYSTACK kept for migration
       required: true,
+    },
+    saleChannel: {
+      type: String,
+      enum: ["ONLINE", "MANUAL", "COMP"],
+      default: "ONLINE",
+    },
+    walkInBuyer: {
+      type: Boolean,
+      default: false,
+    },
+    issuedBy: {
+      type: Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+    notes: {
+      type: String,
+      maxlength: 500,
+    },
+    ticketGuideSnapshot: {
+      type: Schema.Types.Mixed,
+      default: undefined,
     },
     checkoutKey: String,
     checkoutFingerprint: String,
@@ -94,6 +116,11 @@ const eventBookingSchema = new Schema(
       unique: true,
       sparse: true,
     },
+    invoiceNumber: {
+      type: String,
+      unique: true,
+      sparse: true,
+    },
     // Legacy alias — kept during migration period
     paystackReference: {
       type: String,
@@ -113,4 +140,5 @@ eventBookingSchema.pre("save", function () {
   if (!this.referralQualifiedAt && this.paymentStatus === "COMPLETED" &&
       (this.isNew || this.isModified("paymentStatus"))) this.referralQualifiedAt = this.referralPaymentAt || new Date();
 });
+eventBookingSchema.plugin(require("../plugins/legalHoldGuard"), { label: "Event booking" });
 module.exports = model("EventBooking", eventBookingSchema);
