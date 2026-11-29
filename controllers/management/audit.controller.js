@@ -7,23 +7,25 @@ const getAuditLogs = async (req, res) => {
 
     if (action) query.action = action;
     if (targetType) query.targetType = targetType;
-    if (search && search.trim()) {
-      const s = search.trim();
+    if (typeof search === "string" && search.trim()) {
+      const escaped = search.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       query.$or = [
-        { action: { $regex: s, $options: "i" } },
-        { targetType: { $regex: s, $options: "i" } },
-        { ipAddress: { $regex: s, $options: "i" } },
+        { action: { $regex: escaped, $options: "i" } },
+        { targetType: { $regex: escaped, $options: "i" } },
+        { ipAddress: { $regex: escaped, $options: "i" } },
       ];
     }
 
-    const skip = (Number(page) - 1) * Number(limit);
+    const pageNum = Math.max(1, Number.parseInt(page, 10) || 1);
+    const limitNum = Math.min(100, Math.max(1, Number.parseInt(limit, 10) || 30));
+    const skip = (pageNum - 1) * limitNum;
 
     const [logs, total] = await Promise.all([
       AdminAuditLog.find(query)
         .populate("admin", "firstName surname email")
         .sort({ createdAt: -1 })
         .skip(skip)
-        .limit(Number(limit))
+        .limit(limitNum)
         .lean(),
       AdminAuditLog.countDocuments(query),
     ]);
@@ -34,8 +36,8 @@ const getAuditLogs = async (req, res) => {
         logs,
         pagination: {
           total,
-          page: Number(page),
-          pages: Math.ceil(total / Number(limit)),
+          page: pageNum,
+          pages: Math.ceil(total / limitNum),
         },
       },
     });

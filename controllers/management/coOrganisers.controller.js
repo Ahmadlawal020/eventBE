@@ -5,6 +5,35 @@ const StaffActivity = require("../../models/client/staffActivity.schema");
 const User = require("../../models/client/user.schema");
 const Event = require("../../models/client/event.schema");
 const EventCenter = require("../../models/client/eventCenter.schema");
+const geo = require("../../services/management/geography.service");
+
+const maskPersonPii = (person) => {
+  if (!person || typeof person !== "object") return person;
+  return {
+    ...person,
+    email: person.email ? "[Restricted]" : person.email,
+    phoneNumber: person.phoneNumber ? "[Restricted]" : person.phoneNumber,
+  };
+};
+
+const applyTeamPiiRestrictions = (invitations, staff) => {
+  const restrictions = staff?.dataRestrictions || [];
+  if (
+    !restrictions.includes("attendee_pii") &&
+    !restrictions.includes("identity_documents")
+  ) {
+    return invitations;
+  }
+  return invitations.map((inv) => ({
+    ...inv,
+    coOrganiserEmail: inv.coOrganiserEmail ? "[Restricted]" : inv.coOrganiserEmail,
+    staffEmail: inv.staffEmail ? "[Restricted]" : inv.staffEmail,
+    host: maskPersonPii(inv.host),
+    coOrganiser: maskPersonPii(inv.coOrganiser),
+    organiser: maskPersonPii(inv.organiser),
+    staff: maskPersonPii(inv.staff),
+  }));
+};
 
 const PERSON_FIELDS =
   "firstName surname email phoneNumber profilePicture createdAt";
@@ -89,8 +118,8 @@ const buildSearchQuery = async ({ view, status, listingType, search }) => {
   const query = {};
   const validStatuses =
     view === "staff"
-      ? ["PENDING", "ACCEPTED", "DECLINED", "LEFT"]
-      : ["PENDING", "ACCEPTED", "DECLINED"];
+      ? ["PENDING", "ACCEPTED", "DECLINED", "LEFT", "REVOKED", "CANCELLED", "REMOVED", "EXPIRED"]
+      : ["PENDING", "ACCEPTED", "DECLINED", "REVOKED", "CANCELLED", "REMOVED", "EXPIRED"];
 
   if (validStatuses.includes(status)) query.status = status;
   if (["Event", "EventCenter"].includes(listingType)) {
@@ -158,6 +187,21 @@ const getCoOrganisers = async (req, res) => {
       listingType: req.query.listingType,
       search: req.query.search,
     });
+    const workingLocation = req.query.location || req.headers["x-working-location"];
+    let geoFilter = {};
+    try {
+      geoFilter = await geo.recordFilter(req.managementStaff, workingLocation, "records.read");
+    } catch (err) {
+      return res.status(err.status || 403).json({ success: false, message: err.message });
+    }
+    if (Object.keys(geoFilter).length) {
+      const [scopedEvents, scopedVenues] = await Promise.all([
+        Event.find(geoFilter).select("_id").lean(),
+        EventCenter.find(geoFilter).select("_id").lean(),
+      ]);
+      const scopedIds = [...scopedEvents, ...scopedVenues].map((l) => l._id);
+      query["listings.listingId"] = { $in: scopedIds };
+    }
     const sort =
       req.query.sort === "oldest" ? { createdAt: 1 } : { createdAt: -1 };
     const Model = view === "staff" ? StaffInvitation : CoOrganiserInvitation;
@@ -186,6 +230,7 @@ const getCoOrganisers = async (req, res) => {
         getSummary(StaffInvitation, true, req.query.listingType),
       ]);
 
+    const safeInvitations = applyTeamPiiRestrictions(invitations, req.managementStaff);
     const pages = Math.ceil(total / limit);
 
     res.status(200).json({
@@ -205,9 +250,9 @@ const getCoOrganisers = async (req, res) => {
           coOrganisers: coOrganiserSummary,
           staff: staffSummary,
         },
-        invitations,
-        coOrganiserInvitations: view === "co-organisers" ? invitations : [],
-        staffInvitations: view === "staff" ? invitations : [],
+        invitations: safeInvitations,
+        coOrganiserInvitations: view === "co-organisers" ? safeInvitations : [],
+        staffInvitations: view === "staff" ? safeInvitations : [],
         pagination: { total, page, limit, pages },
       },
     });
@@ -287,10 +332,11 @@ const getCoOrganiserDetail = async (req, res) => {
       ]);
     }
 
+    const [safeInvitation] = applyTeamPiiRestrictions([invitation], req.managementStaff);
     res.status(200).json({
       success: true,
       data: {
-        invitation,
+        invitation: safeInvitation,
         recordType,
         recentActivity,
         activityCount,
@@ -305,7 +351,125 @@ const getCoOrganiserDetail = async (req, res) => {
   }
 };
 
+const revokeTeamInvitation = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { reason, type } = req.body || {};
+    if (!mongoose.isValidObjectId(id)) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid team record ID" });
+    }
+    const trimmedReason = typeof reason === "string" ? reason.trim() : "";
+    if (trimmedReason.length < 5 || trimmedReason.length > 500) {
+      return res.status(400).json({
+        success: false,
+        message: "Provide a revocation reason between 5 and 500 characters",
+      });
+    }
+
+    let recordType = type === "staff" ? "staff" : "co-organiser";
+    let Model = recordType === "staff" ? StaffInvitation : CoOrganiserInvitation;
+    let doc = await Model.findById(id);
+
+    if (!doc && !type) {
+      recordType = "staff";
+      Model = StaffInvitation;
+      doc = await Model.findById(id);
+    }
+
+    if (!doc) {
+      return res
+        .status(404)
+        .json({ success: false, message: "Team invitation record not found" });
+    }
+
+    if (!["PENDING", "ACCEPTED"].includes(doc.status)) {
+      return res.status(409).json({
+        success: false,
+        message: `Cannot revoke a team record already in ${doc.status} status`,
+      });
+    }
+
+    const previousStatus = doc.status;
+    const staffActor = req.managementStaff;
+    const actorName = staffActor
+      ? `${staffActor.firstName || ""} ${staffActor.surname || ""}`.trim()
+      : "Platform Administrator";
+    const actorEmail = staffActor?.email || req.user?.email || "";
+    const now = new Date();
+
+    doc.status = previousStatus === "PENDING" ? "CANCELLED" : "REVOKED";
+    doc.revokedAt = now;
+    doc.revocationReason = trimmedReason;
+    doc.permissionHistory = doc.permissionHistory || [];
+    doc.permissionHistory.push({
+      action: previousStatus === "PENDING" ? "CANCELLED" : "REVOKED",
+      permissions: doc.permissions || [],
+      listings: (doc.listings || []).map((l) => ({
+        listingId: l.listingId,
+        listingType: l.listingType,
+      })),
+      actor: null,
+      actorRole: "PLATFORM_ADMIN",
+      actorSnapshot: { name: actorName, email: actorEmail },
+      reason: trimmedReason,
+      at: now,
+    });
+    await doc.save();
+
+    const memberUserId = recordType === "staff" ? doc.staff : doc.coOrganiser;
+    if (memberUserId && Array.isArray(doc.listings) && doc.listings.length > 0) {
+      const eventIds = doc.listings
+        .filter((l) => l.listingType === "Event")
+        .map((l) => l.listingId);
+      const venueIds = doc.listings
+        .filter((l) => l.listingType === "EventCenter")
+        .map((l) => l.listingId);
+      const arrayField = recordType === "staff" ? "staff" : "coOrganisers";
+
+      await Promise.all([
+        eventIds.length
+          ? Event.updateMany(
+              { _id: { $in: eventIds } },
+              { $pull: { [arrayField]: memberUserId } },
+            )
+          : Promise.resolve(),
+        venueIds.length
+          ? EventCenter.updateMany(
+              { _id: { $in: venueIds } },
+              { $pull: { [arrayField]: memberUserId } },
+            )
+          : Promise.resolve(),
+      ]);
+    }
+
+    const { recordAdminAction } = require("../../services/management/adminAudit.service");
+    await recordAdminAction({
+      req,
+      action: "ADMIN_TEAM_ACCESS_REVOKED",
+      targetType: recordType === "staff" ? "StaffInvitation" : "CoOrganiserInvitation",
+      targetId: doc._id,
+      previousValue: { status: previousStatus },
+      newValue: { status: doc.status },
+      metadata: { reason: trimmedReason, recordType },
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Team access revoked",
+      data: { id: doc._id, status: doc.status },
+    });
+  } catch (error) {
+    console.error("[ADMIN REVOKE TEAM INVITATION ERROR]", error);
+    return res
+      .status(500)
+      .json({ success: false, message: "Server error revoking team access" });
+  }
+};
+
 module.exports = {
   getCoOrganisers,
   getCoOrganiserDetail,
+  revokeTeamInvitation,
 };

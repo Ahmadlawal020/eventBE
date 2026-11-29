@@ -33,17 +33,22 @@ const getKycSubmissions = asyncHandler(async (req, res) => {
 
   if (search) {
     const safeSearch = escapeRegex(search);
-    // Find matching users first
+    const searchRegex = new RegExp(safeSearch, "i");
+    // Find matching users first, and also match immutable submittedIdentity snapshots
     const users = await User.find({
       $or: [
-        { firstName: new RegExp(safeSearch, "i") },
-        { surname: new RegExp(safeSearch, "i") },
-        { email: new RegExp(safeSearch, "i") },
+        { firstName: searchRegex },
+        { surname: searchRegex },
+        { email: searchRegex },
       ],
     }).select("_id");
 
     const userIds = users.map((u) => u._id);
-    query.userId = { $in: userIds };
+    query.$or = [
+      { userId: { $in: userIds } },
+      { "submittedIdentity.firstName": searchRegex },
+      { "submittedIdentity.surname": searchRegex },
+    ];
   }
 
   const [verifications, total, pendingCount, approvedCount, rejectedCount] =
@@ -51,7 +56,7 @@ const getKycSubmissions = asyncHandler(async (req, res) => {
       IdentityVerification.find(query)
         .populate(
           "userId",
-          "firstName surname email roles phone phoneNumber createdAt",
+          "firstName surname dob email roles phone phoneNumber isIdentityVerified createdAt",
         )
         .sort({ createdAt: -1 })
         .skip(skip)
@@ -71,6 +76,7 @@ const getKycSubmissions = asyncHandler(async (req, res) => {
       submissions: verifications.map((v) => ({
         _id: v._id,
         user: v.userId,
+        submittedIdentity: v.submittedIdentity ?? null,
         idType: v.idType,
         status: v.status === "approved" ? "VERIFIED" : v.status.toUpperCase(), // Normalize for admin frontend
         rejectionReason: v.rejectionReason,
@@ -107,7 +113,7 @@ const getKycDetails = asyncHandler(async (req, res) => {
   const verification = await IdentityVerification.findById(id)
     .populate(
       "userId",
-      "firstName surname email roles phone phoneNumber createdAt",
+      "firstName surname dob email roles phone phoneNumber isIdentityVerified createdAt",
     )
     .lean();
 
@@ -123,6 +129,7 @@ const getKycDetails = asyncHandler(async (req, res) => {
     data: {
       _id: verification._id,
       user: verification.userId,
+      submittedIdentity: verification.submittedIdentity ?? null,
       idType: verification.idType,
       idFrontImage: verification.idFrontImage,
       idBackImage: verification.idBackImage,
@@ -175,8 +182,28 @@ const reviewKyc = asyncHandler(async (req, res) => {
     });
   }
 
+  if (["cancelled", "superseded"].includes(verification.status)) {
+    return res.status(409).json({
+      success: false,
+      message: "This verification request is no longer active.",
+    });
+  }
+
   const isApproved = status === "VERIFIED";
   const prevStatus = verification.status;
+
+  if (!verification.submittedIdentity?.firstName) {
+    const targetUser = await User.findById(verification.userId)
+      .select("firstName surname dob")
+      .lean();
+    if (targetUser) {
+      verification.submittedIdentity = {
+        firstName: targetUser.firstName || null,
+        surname: targetUser.surname || null,
+        dob: targetUser.dob || null,
+      };
+    }
+  }
 
   verification.status = isApproved ? "approved" : "rejected";
   verification.rejectionReason = isApproved ? null : rejectionReason.trim();
@@ -190,15 +217,9 @@ const reviewKyc = asyncHandler(async (req, res) => {
     isIdentityVerified: isApproved,
   });
 
-  // Publish outstanding listings as soon as KYC approval meets their requirements.
-  if (isApproved) {
-    const { syncUserEvents } = require("../client/event.controller");
-    const { syncUserEventCenters } = require("../client/eventCenter.controller");
-    await Promise.all([
-      syncUserEvents(verification.userId, { throwOnError: true }),
-      syncUserEventCenters(verification.userId, { throwOnError: true }),
-    ]);
-  }
+  // Sync listings immediately for both KYC approvals and rejections/revocations.
+  const { syncUserListingsCompliance } = require("../../services/listingComplianceSync.service");
+  await syncUserListingsCompliance(verification.userId, { throwOnError: isApproved });
 
   // Record audit log
   await recordAdminAction({
@@ -208,8 +229,24 @@ const reviewKyc = asyncHandler(async (req, res) => {
     targetId: verification.userId,
     previousValue: { kycStatus: prevStatus.toUpperCase() },
     newValue: { kycStatus: status },
-    metadata: { reason: rejectionReason, verificationId: verification._id },
+    metadata: {
+      reason: rejectionReason,
+      verificationId: verification._id,
+      submittedIdentity: verification.submittedIdentity ?? null,
+    },
   });
+
+  try {
+    const { notifyKycReviewed } = require("../../services/notification/notification.service");
+    await notifyKycReviewed({
+      userId: verification.userId,
+      verificationId: verification._id,
+      isApproved,
+      rejectionReason: isApproved ? null : rejectionReason?.trim(),
+    });
+  } catch (notifErr) {
+    console.error("[KYC REVIEW NOTIFICATION ERROR]", notifErr);
+  }
 
   res.json({
     success: true,

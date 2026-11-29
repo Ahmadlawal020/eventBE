@@ -8,6 +8,7 @@ const {
   NOTIFICATION_TYPES,
   TYPE_CONFIG,
   CATEGORY_TO_PREFERENCE_KEY,
+  resolveNotificationRole,
 } = require("../../constants/notificationTypes");
 
 /**
@@ -45,6 +46,7 @@ const dispatchNotification = async ({
   referenceType = null,
   data = {},
   priority,
+  targetRole = null,
   channels,
   email,
   deduplicate = false,
@@ -77,6 +79,7 @@ const dispatchNotification = async ({
     const category = typeConfig.category;
     const finalPriority = priority || typeConfig.priority || "normal";
     const configuredChannels = channels || typeConfig.defaultChannels || ["in_app", "push"];
+    const finalTargetRole = resolveNotificationRole({ type, title, data, targetRole });
 
     // 1. Fetch recipient profile & preferences
     const recipientUser = await User.findById(recipient)
@@ -100,6 +103,7 @@ const dispatchNotification = async ({
           sender,
           type,
           category,
+          targetRole: finalTargetRole,
           title,
           message,
           referenceId,
@@ -107,6 +111,7 @@ const dispatchNotification = async ({
           data: {
             ...data,
             type,
+            ...(finalTargetRole ? { targetRole: finalTargetRole } : {}),
             referenceId: referenceId ? String(referenceId) : undefined,
           },
           priority: finalPriority,
@@ -133,6 +138,7 @@ const dispatchNotification = async ({
             data: {
               ...data,
               type,
+              ...(finalTargetRole ? { targetRole: finalTargetRole } : {}),
               referenceId: referenceId ? String(referenceId) : undefined,
               notificationId: inAppDoc ? String(inAppDoc._id) : undefined,
             },
@@ -190,13 +196,17 @@ const dispatchNotification = async ({
             });
           }
 
-          await sendEmail({
+          const emailResult = await sendEmail({
             to: recipientUser.email,
             subject: emailSubject,
             html: emailHtml,
           });
 
-          deliveryRecords.push({ channel: "email", status: "SENT", sentAt: new Date() });
+          if (emailResult?.id) {
+            deliveryRecords.push({ channel: "email", status: "SENT", sentAt: new Date() });
+          } else {
+            deliveryRecords.push({ channel: "email", status: "SKIPPED", sentAt: new Date(), error: "Email provider not configured or did not confirm delivery" });
+          }
         } catch (emailErr) {
           console.error("[NOTIFICATION ENGINE] Email delivery error:", emailErr.message);
           deliveryRecords.push({ channel: "email", status: "FAILED", sentAt: new Date(), error: emailErr.message });
@@ -209,7 +219,7 @@ const dispatchNotification = async ({
     // 5. Update delivery tracking status
     if (inAppDoc && deliveryRecords.length > 0) {
       inAppDoc.channelsDelivered = deliveryRecords;
-      await inAppDoc.save().catch(() => {});
+      await inAppDoc.save().catch(() => { });
     }
 
     return inAppDoc;
@@ -230,6 +240,7 @@ const dispatchBulkNotifications = async ({
   message,
   data = {},
   priority = "normal",
+  targetRole = null,
   channels,
 }) => {
   if (!recipients || recipients.length === 0) {
@@ -244,6 +255,7 @@ const dispatchBulkNotifications = async ({
 
   const category = typeConfig.category;
   const configuredChannels = channels || typeConfig.defaultChannels || ["in_app", "push"];
+  const finalTargetRole = resolveNotificationRole({ type, title, data, targetRole });
 
   const users = await User.find({ _id: { $in: recipients } })
     .select("_id firstName email pushTokens notificationPreferences")
@@ -262,9 +274,10 @@ const dispatchBulkNotifications = async ({
         sender,
         type,
         category,
+        targetRole: finalTargetRole,
         title,
         message,
-        data: { ...data, type },
+        data: { ...data, type, ...(finalTargetRole ? { targetRole: finalTargetRole } : {}) },
         priority,
       });
     }
@@ -274,7 +287,7 @@ const dispatchBulkNotifications = async ({
       pushTokensToSend.push(...userTokens);
     }
     if (configuredChannels.includes("email") && user.email &&
-        (type === NOTIFICATION_TYPES.EVENT_CANCELLED || isChannelEnabled(prefs, category, "email"))) {
+      (type === NOTIFICATION_TYPES.EVENT_CANCELLED || isChannelEnabled(prefs, category, "email"))) {
       emailRecipients.push(user);
     }
   }
@@ -301,6 +314,12 @@ const dispatchBulkNotifications = async ({
         priority: priority === "urgent" ? "high" : "default",
       });
       pushCount = pushResult.successCount;
+      if (pushResult.invalidTokens?.length > 0) {
+        await User.updateMany(
+          { pushTokens: { $in: pushResult.invalidTokens } },
+          { $pull: { pushTokens: { $in: pushResult.invalidTokens } } },
+        ).catch(() => {});
+      }
     } catch (pushErr) {
       console.error("[NOTIFICATION ENGINE] Bulk push error:", pushErr.message);
     }
@@ -377,7 +396,9 @@ const notifyTicketPurchased = async ({ booking, event, buyer, reference }) => {
         eventDate: event?.schedule?.from ? new Date(event.schedule.from).toLocaleDateString() : null,
         venueName: event?.venueName || event?.location?.name,
         ticketCount: totalTickets,
-        totalAmount: booking.totalAmount || 0,
+        // EventBooking stores minor units (kobo/cents); the template formats major units.
+        totalAmount: (Number(booking.totalAmount) || 0) / 100,
+        currency: booking.currency || "NGN",
         bookingReference: reference || booking.paymentReference,
       }),
     },
@@ -436,6 +457,7 @@ const notifyVenueBookingRequest = async ({ booking, eventCenter, guestName, buye
         venueName,
         bookingDates: bookingDatesStr,
         totalAmount: booking.totalPrice,
+        currency: booking.currency || "NGN",
         status: "PENDING_REVIEW",
       }),
     },
@@ -606,6 +628,89 @@ const notifyStaffInvited = async ({ invitation, organiserUser, staffUser, listin
   });
 };
 
+/**
+ * 🪪 Dispatches KYC Review outcome notification (Approved or Rejected)
+ */
+const notifyKycReviewed = async ({
+  userId,
+  verificationId,
+  isApproved,
+  rejectionReason,
+}) => {
+  if (!userId) return;
+
+  const title = isApproved
+    ? "Identity Verified"
+    : "Identity Verification Needs Attention";
+  const message = isApproved
+    ? "Your official ID has been verified. Your legal name is now protected and eligible listings have been updated."
+    : `Your identity verification could not be approved: ${rejectionReason || "Please submit clear, matching documents."} Tap to try again.`;
+
+  await dispatchNotification({
+    recipient: userId,
+    type: isApproved
+      ? NOTIFICATION_TYPES.KYC_APPROVED
+      : NOTIFICATION_TYPES.KYC_REJECTED,
+    title,
+    message,
+    referenceId: verificationId || null,
+    referenceType: verificationId ? "IdentityVerification" : null,
+    data: {
+      screen: "IdentityVerification",
+      kycStatus: isApproved ? "approved" : "rejected",
+    },
+    email: {
+      subject: `${title} - Munasaba`,
+    },
+  });
+};
+
+/**
+ * 🪪 Dispatches Legal Identity Update notification after an audited support/admin change
+ */
+const notifyLegalIdentityUpdated = async ({
+  userId,
+  fullName,
+  requireReverification,
+  payoutUnlinked = false,
+}) => {
+  if (!userId) return;
+
+  const parts = [
+    `Your legal name on Munasaba was updated to ${fullName || "your new details"} by support.`,
+  ];
+  if (requireReverification) {
+    parts.push(
+      "Please complete a new identity verification with an ID matching your updated legal name.",
+    );
+  }
+  if (payoutUnlinked) {
+    parts.push(
+      "Your previous payout bank account was unlinked because the account holder name no longer matched; please link an account in your updated legal name.",
+    );
+  }
+
+  const title = "Legal Identity Updated";
+  const message = parts.join(" ");
+
+  await dispatchNotification({
+    recipient: userId,
+    type: NOTIFICATION_TYPES.LEGAL_IDENTITY_UPDATED,
+    title,
+    message,
+    referenceId: userId,
+    referenceType: "User",
+    data: {
+      screen: requireReverification ? "IdentityVerification" : "PersonalInfo",
+      requireReverification: Boolean(requireReverification),
+      payoutUnlinked: Boolean(payoutUnlinked),
+    },
+    email: {
+      subject: "Your Legal Identity Details Were Updated - Munasaba",
+    },
+  });
+};
+
 module.exports = {
   dispatchNotification,
   dispatchBulkNotifications,
@@ -616,6 +721,8 @@ module.exports = {
   notifyTransferRequested,
   notifyCoOrganiserInvited,
   notifyStaffInvited,
+  notifyKycReviewed,
+  notifyLegalIdentityUpdated,
   NOTIFICATION_CATEGORIES,
   NOTIFICATION_TYPES,
   emailTemplates,

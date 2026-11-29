@@ -1,5 +1,7 @@
 const Event = require("../../models/client/event.schema");
 const EventCenter = require("../../models/client/eventCenter.schema");
+const Conversation = require("../../models/client/conversation.schema");
+const { occurrenceEnded } = require("../../services/eventOccurrence.service");
 const mongoose = require("mongoose");
 
 /**
@@ -18,10 +20,11 @@ const getOrganiserListingStats = async (req, res) => {
         { coOrganisers: organiserId },
       ],
       staff: { $ne: organiserId },
-    }).select("performance status").lean();
+    }).select("performance status schedule occurrence").lean();
 
     // 2. Fetch Organiser's Event Centers (Created or Co-organised, NOT where user is staff)
     const eventCenters = await EventCenter.find({
+      archivedAt: null,
       $or: [
         { createdBy: organiserId },
         { coOrganisers: organiserId },
@@ -44,6 +47,12 @@ const getOrganiserListingStats = async (req, res) => {
             totalEngagement: 0,
             totalMessages: 0,
             totalShares: 0,
+            eventCount: 0,
+            eventCenterCount: 0,
+            publishedEventCount: 0,
+            publishedEventCenterCount: 0,
+            hasDraftEvent: false,
+            hasDraftEventCenter: false,
           },
         },
       });
@@ -58,8 +67,14 @@ const getOrganiserListingStats = async (req, res) => {
     let totalShares = 0;
     let activeListings = 0;
 
+    events.forEach((e) => {
+      if (e.status === "LISTED" && !occurrenceEnded(e)) activeListings++;
+    });
+    eventCenters.forEach((v) => {
+      if (v.status === "LISTED") activeListings++;
+    });
+
     allListings.forEach((l) => {
-      if (l.status === "LISTED") activeListings++;
       const p = l.performance || {};
       totalViews += p.views || 0;
       totalWishlists += p.wishlists || 0;
@@ -68,6 +83,9 @@ const getOrganiserListingStats = async (req, res) => {
       totalMessages += p.messages || 0;
       totalShares += p.shares || 0;
     });
+
+    const publishedEventCount = events.filter((e) => e.status !== "IN_PROGRESS").length;
+    const publishedEventCenterCount = eventCenters.filter((v) => v.status !== "IN_PROGRESS").length;
 
     res.status(200).json({
       success: true,
@@ -81,6 +99,12 @@ const getOrganiserListingStats = async (req, res) => {
           totalEngagement,
           totalMessages,
           totalShares,
+          eventCount: events.length,
+          eventCenterCount: eventCenters.length,
+          publishedEventCount,
+          publishedEventCenterCount,
+          hasDraftEvent: events.some((e) => e.status === "IN_PROGRESS"),
+          hasDraftEventCenter: eventCenters.some((v) => v.status === "IN_PROGRESS"),
         },
       },
     });
@@ -100,49 +124,57 @@ const getSingleListingStats = async (req, res) => {
   const { type } = req.query; // 'event' or 'event-center'
   const organiserId = req.user.id;
 
-  try {
-    let listing;
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    return res.status(400).json({ success: false, message: "Invalid listing ID" });
+  }
 
-    if (type === "event") {
-      listing = await Event.findOne({
+  try {
+    const isEvent = type === "event";
+    const listing = isEvent
+      ? await Event.findOne({
         _id: id,
         $or: [
           { createdBy: organiserId },
           { coOrganisers: organiserId },
           { staff: organiserId },
         ],
-      }).select("title images status performance performers eventType schedule location").lean();
-    } else {
-      listing = await EventCenter.findOne({
+      })
+        .select("title images status performance eventType schedule occurrence location")
+        .lean()
+      : await EventCenter.findOne({
         _id: id,
+        archivedAt: null,
         $or: [
           { createdBy: organiserId },
           { coOrganisers: organiserId },
           { staff: organiserId },
         ],
-      }).select("venueName images status performance venueType location").lean();
-    }
+      })
+        .select("venueName images status performance venueType location basePrice")
+        .lean();
 
     if (!listing) {
       return res.status(404).json({ success: false, message: "Listing not found or access denied" });
     }
 
-    // Return the current stored metrics; historical trends are not available.
+    const contextType = isEvent ? "Event" : "EventCenter";
+    const [conversationCount, pendingConversationCount] = await Promise.all([
+      Conversation.countDocuments({ contextId: listing._id, contextType }),
+      Conversation.countDocuments({ contextId: listing._id, contextType, isReplied: false }),
+    ]);
 
-    const performance = listing.performance || {
-      views: 0,
-      clicks: 0,
-      wishlists: 0,
-      reach: 0,
-      engagement: 0,
-      messages: 0,
-      shares: 0,
-    };
-
-    // Calculate a simple performance score
-    const views = performance.views || 1;
-    const engagementScore = ((performance.engagement || 0) / views) * 100;
-    const performanceScore = Math.min(100, Math.round(engagementScore * 2 + 30));
+    const performance = listing.performance || {};
+    const views = performance.views || 0;
+    const clicks = performance.clicks || 0;
+    const wishlists = performance.wishlists || 0;
+    const shares = performance.shares || 0;
+    const messages = Math.max(conversationCount, performance.messages || 0);
+    const pendingInquiries =
+      conversationCount > 0 ? pendingConversationCount : (performance.pendingInquiries || 0);
+    const responseRate =
+      messages > 0
+        ? Math.round(((messages - Math.min(messages, pendingInquiries)) / messages) * 100)
+        : null;
 
     res.status(200).json({
       success: true,
@@ -150,17 +182,29 @@ const getSingleListingStats = async (req, res) => {
         listing: {
           id: listing._id,
           title: listing.title || listing.venueName,
-          type: type,
-          status: listing.status,
+          type: isEvent ? "event" : "event-center",
+          status:
+            isEvent && listing.status === "LISTED" && occurrenceEnded(listing)
+              ? "COMPLETED"
+              : listing.status || "IN_PROGRESS",
           image: listing.images?.[0]?.url || "",
-          subtitle: type === 'event' ? listing.eventType : listing.venueType,
-          location: listing.location?.city,
-          performers: listing.performers || [],
+          eventType: listing.eventType || null,
+          venueType: listing.venueType || null,
+          subtitle: isEvent
+            ? Event.eventLabels?.[listing.eventType] || listing.eventType
+            : listing.venueType,
+          location: listing.location?.city || "",
+          schedule: listing.schedule || null,
+          basePrice: listing.basePrice || null,
         },
         stats: {
-          ...performance,
-          performanceScore,
-          conversionRate: ((performance.clicks || 0) / (performance.views || 1) * 100).toFixed(1),
+          views,
+          clicks,
+          wishlists,
+          shares,
+          messages,
+          pendingInquiries,
+          responseRate,
         },
       },
     });

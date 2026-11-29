@@ -3,73 +3,114 @@ const Event = require("../../models/client/event.schema");
 const EventCenter = require("../../models/client/eventCenter.schema");
 const EventBooking = require("../../models/client/eventBooking.schema");
 const EventCenterBooking = require("../../models/client/eventCenterBooking.schema");
+const VenuePayout = require("../../models/client/venuePayout.schema");
+const geo = require("../../services/management/geography.service");
 
 const globalSearch = async (req, res) => {
   try {
     const { q } = req.query;
 
-    if (!q || q.trim().length < 2) {
+    if (!q || typeof q !== "string" || q.trim().length < 2 || q.trim().length > 100) {
       return res.status(200).json({
         success: true,
-        data: { users: [], events: [], venues: [], bookings: [] },
+        data: { users: [], events: [], venues: [], bookings: [], payouts: [] },
       });
     }
 
-    const searchRegex = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+    const staff = req.managementStaff;
+    const roles = (staff?.roles || req.user?.roles || []).map((r) => r.toLowerCase());
+    const isSuper = roles.some((r) => ["admin", "super_admin", "superadmin"].includes(r));
+    const canSeeUsers = isSuper || roles.includes("moderator");
+    const canSeeFinance = isSuper || roles.includes("finance_admin") || roles.includes("finance");
+    const restrictions = staff?.dataRestrictions || [];
+    const hidePii = restrictions.includes("attendee_pii") || restrictions.includes("identity_documents");
+    const hideFinance = restrictions.includes("financial_data");
+    const isScoped = !geo.isGlobal(staff) || restrictions.length > 0;
+
+    const workingLocation = req.query.location || req.headers["x-working-location"];
+    let geoFilter = {};
+    try {
+      geoFilter = await geo.recordFilter(staff, workingLocation || undefined, "records.read");
+    } catch {
+      geoFilter = { _id: null };
+    }
+
+    const searchRegex = new RegExp(q.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
     const limit = 5;
 
-    const [users, events, venues, eventBookings, venueBookings] = await Promise.all([
-      User.find({
-        $or: [
-          { firstName: searchRegex },
-          { surname: searchRegex },
-          { email: searchRegex },
-        ],
-      })
-        .select("firstName surname email roles profilePicture")
-        .limit(limit)
-        .lean(),
+    const [users, events, venues, eventBookings, venueBookings, payouts] = await Promise.all([
+      !isScoped && canSeeUsers && !hidePii
+        ? User.find({
+            $or: [
+              { firstName: searchRegex },
+              { surname: searchRegex },
+              { email: searchRegex },
+            ],
+          })
+            .select("firstName surname email roles profilePicture")
+            .limit(limit)
+            .lean()
+        : Promise.resolve([]),
 
       Event.find({
-        $or: [
-          { title: searchRegex },
-          { shortDescription: searchRegex },
-        ],
+        ...geoFilter,
+        $or: [{ title: searchRegex }, { shortDescription: searchRegex }],
       })
         .select("title status images createdBy")
-        .populate("createdBy", "firstName surname")
+        .populate("createdBy", hidePii ? "firstName" : "firstName surname")
         .limit(limit)
         .lean(),
 
       EventCenter.find({
-        $or: [
-          { venueName: searchRegex },
-          { shortDescription: searchRegex },
-        ],
+        ...geoFilter,
+        $or: [{ venueName: searchRegex }, { shortDescription: searchRegex }],
       })
         .select("venueName status images createdBy")
-        .populate("createdBy", "firstName surname")
+        .populate("createdBy", hidePii ? "firstName" : "firstName surname")
         .limit(limit)
         .lean(),
 
-      EventBooking.find({ paymentReference: searchRegex })
-        .populate("buyer", "firstName surname email")
-        .populate("eventId", "title")
-        .select("buyer eventId paymentReference paymentStatus totalAmount currency createdAt")
-        .limit(limit)
-        .lean(),
+      !isScoped
+        ? EventBooking.find({
+            $or: [{ paymentReference: searchRegex }, { bookingReference: searchRegex }],
+          })
+            .populate("buyer", hidePii ? "firstName" : "firstName surname email")
+            .populate("eventId", "title")
+            .select(
+              hideFinance
+                ? "buyer eventId paymentReference paymentStatus createdAt"
+                : "buyer eventId paymentReference paymentStatus totalAmount currency createdAt",
+            )
+            .limit(limit)
+            .lean()
+        : Promise.resolve([]),
 
-      EventCenterBooking.find({ paymentReference: searchRegex })
-        .populate("buyer", "firstName surname email")
-        .populate("eventCenter", "venueName")
-        .select("buyer eventCenter paymentReference paymentStatus totalPrice createdAt")
-        .limit(limit)
-        .lean(),
+      !isScoped
+        ? EventCenterBooking.find({
+            $or: [{ paymentReference: searchRegex }, { ticketNumber: searchRegex }],
+          })
+            .populate("buyer", hidePii ? "firstName" : "firstName surname email")
+            .populate("eventCenter", "venueName")
+            .select(
+              hideFinance
+                ? "buyer eventCenter ticketNumber paymentReference paymentStatus createdAt"
+                : "buyer eventCenter ticketNumber paymentReference paymentStatus totalPrice createdAt",
+            )
+            .limit(limit)
+            .lean()
+        : Promise.resolve([]),
+
+      !isScoped && canSeeFinance && !hideFinance
+        ? VenuePayout.find({ reference: searchRegex })
+            .select("reference status amountMinor currency createdAt")
+            .limit(limit)
+            .lean()
+        : Promise.resolve([]),
     ]);
 
     const bookings = [
-      ...eventBookings.map((b) => ({ ...b, bookingType: "event" })),
-      ...venueBookings.map((b) => ({ ...b, bookingType: "venue" })),
+      ...eventBookings.map((b) => ({ ...b, bookingType: "event", resultType: "booking" })),
+      ...venueBookings.map((b) => ({ ...b, bookingType: "venue", resultType: "booking" })),
     ];
 
     res.status(200).json({
@@ -78,7 +119,8 @@ const globalSearch = async (req, res) => {
         users: users.map((u) => ({ ...u, resultType: "user" })),
         events: events.map((e) => ({ ...e, resultType: "event" })),
         venues: venues.map((v) => ({ ...v, resultType: "venue" })),
-        bookings: bookings.map((b) => ({ ...b, resultType: "booking" })),
+        bookings,
+        payouts: payouts.map((p) => ({ ...p, resultType: "payout" })),
       },
     });
   } catch (error) {

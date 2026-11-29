@@ -4,8 +4,12 @@ const { submitKyc, getKycStatus, cancelKyc } = require("../../controllers/client
 const verifyJWT = require("../../middleware/verifyJWT");
 
 const { createSelfieChallenge } = require("../../controllers/client/selfieChallenge.controller");
+const { createScopedMediaController } = require("../../controllers/client/userMedia.controller");
+const kycMedia = createScopedMediaController("kyc-documents");
 const { rateLimit } = require("express-rate-limit");
 const challengeLimit = rateLimit({ windowMs: 15 * 60 * 1000, limit: 20, standardHeaders: "draft-7", legacyHeaders: false });
+router.post("/media/prepare", verifyJWT, challengeLimit, kycMedia.prepare);
+router.post("/media/complete", verifyJWT, challengeLimit, kycMedia.complete);
 router.post("/selfie-challenge", verifyJWT, challengeLimit, createSelfieChallenge);
 // @route   POST /api/kyc/submit
 // @desc    Submit identity verification documents

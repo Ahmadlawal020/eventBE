@@ -134,7 +134,7 @@ exports.getCoOrganiserDetailedProfile = async (req, res) => {
         status: { $in: ["ACCEPTED", "REMOVED", "LEFT", "REVOKED"] },
       })
         .populate("listings.listingId", "title name venueName images bannerImage type")
-        .populate("permissionHistory.changedBy", "firstName surname email")
+        .populate("permissionHistory.actor", "firstName surname email")
         .sort({ updatedAt: -1 }),
       getUnifiedOrganiserActivities({
         userId: organiserId,
@@ -155,13 +155,15 @@ exports.getCoOrganiserDetailedProfile = async (req, res) => {
           action: entry.action,
           listingTitle: listingLabel || "",
           previousPermissions: entry.previousPermissions || [],
-          newPermissions: entry.newPermissions || [],
-          changedAt: entry.changedAt || inv.updatedAt,
+          newPermissions: entry.permissions?.length
+            ? entry.permissions
+            : entry.newPermissions || inv.permissions || [],
+          changedAt: entry.at || entry.changedAt || inv.updatedAt,
           reason: entry.reason || "",
           changedByName:
-            entry.changedBy && typeof entry.changedBy === "object"
-              ? `${entry.changedBy.firstName || ""} ${entry.changedBy.surname || ""}`.trim() || entry.changedBy.email
-              : "Organiser",
+            entry.actor && typeof entry.actor === "object"
+              ? `${entry.actor.firstName || ""} ${entry.actor.surname || ""}`.trim() || entry.actor.email
+              : entry.actorSnapshot?.name || "Organiser",
         }));
       })
       .sort((a, b) => new Date(b.changedAt || 0).getTime() - new Date(a.changedAt || 0).getTime());

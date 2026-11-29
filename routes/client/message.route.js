@@ -16,6 +16,9 @@ const messageSendLimiter = generateLimiter({
 router.use(verifyJWT);
 
 router.post("/send", messageSendLimiter, validateRequest(sendMessageSchema), messageController.sendMessage);
+router.get("/support", messageController.getSupportTickets);
+router.post("/support", messageSendLimiter, messageController.createSupportTicket);
+router.post("/support/:conversationId/reply", messageSendLimiter, messageController.replySupportTicket);
 router.get("/conversations", messageController.getConversations);
 router.get("/conversations/:conversationId/messages", messageController.getMessages);
 

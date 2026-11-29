@@ -9,6 +9,16 @@ const {
   verifyChangeEmailOTP,
 } = require("../../controllers/client/userProfile.controller");
 const verifyJWT = require("../../middleware/verifyJWT");
+const { createScopedMediaController } = require("../../controllers/client/userMedia.controller");
+const profileMedia = createScopedMediaController("user-profiles");
+const mediaLimit = require("../../middleware/generateLimiter")({
+  windowMs: 15 * 60000,
+  max: 30,
+  message: "Too many profile photo uploads. Please retry later.",
+});
+
+router.post("/media/prepare", verifyJWT, mediaLimit, profileMedia.prepare);
+router.post("/media/complete", verifyJWT, mediaLimit, profileMedia.complete);
 
 // @route   POST /api/user-info/change-email/request
 // @desc    Request OTP to change email address

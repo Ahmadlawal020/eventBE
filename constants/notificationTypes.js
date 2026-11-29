@@ -24,9 +24,11 @@ const NOTIFICATION_TYPES = {
   BOOKING_EXPIRED: "BOOKING_EXPIRED",
   BOOKING_CANCELLED: "BOOKING_CANCELLED",
   BOOKING_UPDATE: "BOOKING_UPDATE", // Legacy backward compatibility
+  BOOKING_LISTING_UPDATED: "BOOKING_LISTING_UPDATED",
 
   // Event Tickets & Transfers
   TICKET_PURCHASED: "TICKET_PURCHASED",
+  EVENT_DETAILS_UPDATED: "EVENT_DETAILS_UPDATED",
   TICKET_TRANSFER_REQUEST: "TICKET_TRANSFER_REQUEST",
   TICKET_TRANSFER_ACCEPTED: "TICKET_TRANSFER_ACCEPTED",
   TICKET_TRANSFER_DECLINED: "TICKET_TRANSFER_DECLINED",
@@ -61,6 +63,9 @@ const NOTIFICATION_TYPES = {
   PROMOTION: "PROMOTION",
   ANNOUNCEMENT: "ANNOUNCEMENT",
   REFERRAL_REWARD: "REFERRAL_REWARD",
+  KYC_APPROVED: "KYC_APPROVED",
+  KYC_REJECTED: "KYC_REJECTED",
+  LEGAL_IDENTITY_UPDATED: "LEGAL_IDENTITY_UPDATED",
 };
 
 /**
@@ -106,9 +111,19 @@ const TYPE_CONFIG = {
     defaultChannels: ["in_app", "push"],
     priority: "normal",
   },
+  [NOTIFICATION_TYPES.BOOKING_LISTING_UPDATED]: {
+    category: NOTIFICATION_CATEGORIES.BOOKINGS,
+    defaultChannels: ["in_app", "push", "email"],
+    priority: "high",
+  },
 
   // Tickets
   [NOTIFICATION_TYPES.TICKET_PURCHASED]: {
+    category: NOTIFICATION_CATEGORIES.TICKETS,
+    defaultChannels: ["in_app", "push", "email"],
+    priority: "high",
+  },
+  [NOTIFICATION_TYPES.EVENT_DETAILS_UPDATED]: {
     category: NOTIFICATION_CATEGORIES.TICKETS,
     defaultChannels: ["in_app", "push", "email"],
     priority: "high",
@@ -251,6 +266,21 @@ const TYPE_CONFIG = {
     defaultChannels: ["in_app", "push", "email"],
     priority: "high",
   },
+  [NOTIFICATION_TYPES.KYC_APPROVED]: {
+    category: NOTIFICATION_CATEGORIES.SYSTEM,
+    defaultChannels: ["in_app", "push", "email"],
+    priority: "high",
+  },
+  [NOTIFICATION_TYPES.KYC_REJECTED]: {
+    category: NOTIFICATION_CATEGORIES.SYSTEM,
+    defaultChannels: ["in_app", "push", "email"],
+    priority: "high",
+  },
+  [NOTIFICATION_TYPES.LEGAL_IDENTITY_UPDATED]: {
+    category: NOTIFICATION_CATEGORIES.SYSTEM,
+    defaultChannels: ["in_app", "push", "email"],
+    priority: "high",
+  },
 };
 
 /**
@@ -266,9 +296,133 @@ const CATEGORY_TO_PREFERENCE_KEY = {
   [NOTIFICATION_CATEGORIES.SYSTEM]: "newsAndUpdates",
 };
 
+const NOTIFICATION_ROLES = {
+  USER: "user",
+  ORGANISER: "organiser",
+};
+
+const ORGANISER_SCREENS = [
+  "VenueBookingOperations",
+  "BookingReview",
+  "OrganiserVenueRefund",
+  "OrganiserRefunds",
+  "EventDetails",
+  "EventAnalytics",
+  "CoOrganiserList",
+  "StaffList",
+];
+
+const USER_SCREENS = [
+  "TicketDetails",
+  "Tickets",
+  "ManualVenueBooking",
+  "VenueRefundDetails",
+  "RefundDetails",
+  "EventRefunds",
+  "TransferReview",
+  "TransferDetails",
+  "CoOrganiserInvite",
+  "StaffInvite",
+  "Referral",
+  "IdentityVerification",
+  "PersonalInfo",
+  "SupportTicket",
+];
+
+const ORGANISER_ONLY_TYPES = [
+  NOTIFICATION_TYPES.BOOKING_REQUEST,
+  NOTIFICATION_TYPES.BOOKING_REVIEW_REMINDER,
+  NOTIFICATION_TYPES.TICKET_SALES_STARTED,
+  NOTIFICATION_TYPES.TICKET_SALES_ENDED,
+  NOTIFICATION_TYPES.EVENT_COMPLETED,
+  NOTIFICATION_TYPES.ORGANISER_REFUND_DUE,
+  NOTIFICATION_TYPES.CO_ORGANISER_ACCEPTED,
+  NOTIFICATION_TYPES.CO_ORGANISER_DECLINED,
+  NOTIFICATION_TYPES.STAFF_ACCEPTED,
+  NOTIFICATION_TYPES.STAFF_DECLINED,
+  NOTIFICATION_TYPES.STAFF_LEFT,
+  NOTIFICATION_TYPES.VENUE_PAYMENT_DUE,
+  NOTIFICATION_TYPES.VENUE_ATTENDANCE_FOLLOWUP,
+];
+
+const USER_ONLY_TYPES = [
+  NOTIFICATION_TYPES.TICKET_PURCHASED,
+  NOTIFICATION_TYPES.EVENT_DETAILS_UPDATED,
+  NOTIFICATION_TYPES.BOOKING_CONFIRMED,
+  NOTIFICATION_TYPES.BOOKING_LISTING_UPDATED,
+  NOTIFICATION_TYPES.BOOKING_DECLINED,
+  NOTIFICATION_TYPES.BOOKING_EXPIRED,
+  NOTIFICATION_TYPES.TICKET_TRANSFER_REQUEST,
+  NOTIFICATION_TYPES.TICKET_TRANSFER_ACCEPTED,
+  NOTIFICATION_TYPES.TICKET_TRANSFER_DECLINED,
+  NOTIFICATION_TYPES.TICKET_TRANSFER_CANCELLED,
+  NOTIFICATION_TYPES.CO_ORGANISER_INVITATION,
+  NOTIFICATION_TYPES.CO_ORGANISER_REMOVED,
+  NOTIFICATION_TYPES.STAFF_INVITATION,
+  NOTIFICATION_TYPES.EVENT_REMINDER_24H,
+  NOTIFICATION_TYPES.EVENT_REMINDER_2H,
+  NOTIFICATION_TYPES.EVENT_CANCELLED,
+  NOTIFICATION_TYPES.ORGANISER_REFUND_MARKED_PAID,
+  NOTIFICATION_TYPES.PROMOTION,
+  NOTIFICATION_TYPES.REFERRAL_REWARD,
+  NOTIFICATION_TYPES.KYC_APPROVED,
+  NOTIFICATION_TYPES.KYC_REJECTED,
+  NOTIFICATION_TYPES.LEGAL_IDENTITY_UPDATED,
+];
+
+/**
+ * Resolves the target role ("user" or "organiser") for a notification payload.
+ * Returns null for ambiguous MESSAGE_RECEIVED notifications without an explicit targetRole.
+ */
+function resolveNotificationRole({ type, title = "", data = {}, targetRole = null } = {}) {
+  const explicit = targetRole || data?.targetRole || data?.recipientRole;
+  if (explicit === NOTIFICATION_ROLES.ORGANISER || explicit === NOTIFICATION_ROLES.USER) {
+    return explicit;
+  }
+
+  if (data?.screen && ORGANISER_SCREENS.includes(data.screen)) {
+    return NOTIFICATION_ROLES.ORGANISER;
+  }
+
+  if (data?.screen && USER_SCREENS.includes(data.screen)) {
+    return NOTIFICATION_ROLES.USER;
+  }
+
+  if (type && ORGANISER_ONLY_TYPES.includes(type)) {
+    return NOTIFICATION_ROLES.ORGANISER;
+  }
+
+  if (type && USER_ONLY_TYPES.includes(type)) {
+    return NOTIFICATION_ROLES.USER;
+  }
+
+  if (type === NOTIFICATION_TYPES.BOOKING_CREATED) {
+    if (data?.eventCenterId || /^New (Ticket Sale|Venue Booking)/i.test(String(title || ""))) {
+      return NOTIFICATION_ROLES.ORGANISER;
+    }
+    return NOTIFICATION_ROLES.USER;
+  }
+
+  if (type === NOTIFICATION_TYPES.ANNOUNCEMENT && data?.targetGroup === "organisers") {
+    return NOTIFICATION_ROLES.ORGANISER;
+  }
+
+  if (type === NOTIFICATION_TYPES.MESSAGE_RECEIVED) {
+    return null;
+  }
+
+  return NOTIFICATION_ROLES.USER;
+}
+
 module.exports = {
   NOTIFICATION_CATEGORIES,
   NOTIFICATION_TYPES,
+  NOTIFICATION_ROLES,
   TYPE_CONFIG,
   CATEGORY_TO_PREFERENCE_KEY,
+  ORGANISER_SCREENS,
+  USER_SCREENS,
+  ORGANISER_ONLY_TYPES,
+  USER_ONLY_TYPES,
+  resolveNotificationRole,
 };

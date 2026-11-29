@@ -12,11 +12,12 @@ const EventCenter = require("../../models/client/eventCenter.schema");
 const checkUserByEmail = async (req, res) => {
   try {
     const { email } = req.query;
-    if (!email) {
+    const normalizedEmail = typeof email === "string" ? email.trim().toLowerCase() : "";
+    if (!normalizedEmail) {
       return res.status(400).json({ success: false, message: "Email is required" });
     }
 
-    const user = await User.findOne({ email: email.toLowerCase() }).select("firstName surname email profilePicture");
+    const user = await User.findOne({ email: normalizedEmail }).select("firstName surname email profilePicture");
     if (!user) {
       return res.status(404).json({ success: false, message: "User not found" });
     }
@@ -40,7 +41,8 @@ const inviteStaff = async (req, res) => {
     const { staffEmail, listings, permissions } = req.body;
     const organiserId = req.user.id;
 
-    if (!staffEmail || !Array.isArray(listings) || listings.length === 0 || !Array.isArray(permissions) || permissions.length === 0) {
+    const normalizedStaffEmail = typeof staffEmail === "string" ? staffEmail.trim().toLowerCase() : "";
+    if (!normalizedStaffEmail || !Array.isArray(listings) || listings.length === 0 || !Array.isArray(permissions) || permissions.length === 0) {
       return res.status(400).json({
         success: false,
         message: "Staff email, listings (non-empty array), and permissions (non-empty array) are required",
@@ -49,7 +51,7 @@ const inviteStaff = async (req, res) => {
 
     // 1. Prevent host/organiser from inviting themselves
     const organiserEmail = req.user?.email;
-    if (organiserEmail && organiserEmail.toLowerCase() === staffEmail.toLowerCase()) {
+    if (organiserEmail && organiserEmail.trim().toLowerCase() === normalizedStaffEmail) {
       return res.status(400).json({
         success: false,
         message: "You cannot invite yourself as a staff member",
@@ -57,7 +59,7 @@ const inviteStaff = async (req, res) => {
     }
 
     const organiserUser = await User.findById(organiserId).select("firstName surname email").lean();
-    if (organiserUser && organiserUser.email && organiserUser.email.toLowerCase() === staffEmail.toLowerCase()) {
+    if (organiserUser && organiserUser.email && organiserUser.email.trim().toLowerCase() === normalizedStaffEmail) {
       return res.status(400).json({
         success: false,
         message: "You cannot invite yourself as a staff member",
@@ -65,7 +67,7 @@ const inviteStaff = async (req, res) => {
     }
 
     // 2. Resolve staff user if they already exist
-    const staffUser = await User.findOne({ email: staffEmail.toLowerCase() });
+    const staffUser = await User.findOne({ email: normalizedStaffEmail });
 
     // 3. Prevent co-organisers from being invited as staff for the same listing
     for (const item of listings) {
@@ -74,13 +76,19 @@ const inviteStaff = async (req, res) => {
       if (item.listingType === "Event") {
         listingObj = await Event.findById(item.listingId).select("createdBy coOrganisers staff");
       } else {
-        listingObj = await EventCenter.findById(item.listingId).select("createdBy coOrganisers staff");
+        listingObj = await EventCenter.findById(item.listingId).select("createdBy coOrganisers staff archivedAt");
       }
 
       if (!listingObj) {
         return res.status(404).json({
           success: false,
           message: `Listing not found: ${item.listingId}`,
+        });
+      }
+      if (item.listingType === "EventCenter" && listingObj.archivedAt) {
+        return res.status(409).json({
+          success: false,
+          message: "Removed event centers cannot accept new staff.",
         });
       }
 
@@ -105,7 +113,7 @@ const inviteStaff = async (req, res) => {
 
       // B. Check for any PENDING or ACCEPTED Co-Organiser invitations to prevent inviting co-organisers as staff
       const existingCoOrganiserInvite = await CoOrganiserInvitation.findOne({
-        coOrganiserEmail: staffEmail.toLowerCase(),
+        coOrganiserEmail: normalizedStaffEmail,
         "listings.listingId": item.listingId,
         status: { $in: ["PENDING", "ACCEPTED"] },
       });
@@ -119,7 +127,7 @@ const inviteStaff = async (req, res) => {
 
       // C. Check for existing PENDING or ACCEPTED Staff invitations for this listing
       const existingStaffInvite = await StaffInvitation.findOne({
-        staffEmail: staffEmail.toLowerCase(),
+        staffEmail: normalizedStaffEmail,
         "listings.listingId": item.listingId,
         status: { $in: ["PENDING", "ACCEPTED"] },
       });
@@ -151,7 +159,7 @@ const inviteStaff = async (req, res) => {
     // Create the invitation
     const invitation = await StaffInvitation.create({
       organiser: organiserId,
-      staffEmail: staffEmail.toLowerCase(),
+      staffEmail: normalizedStaffEmail,
       staff: staffUser ? staffUser._id : null,
       listings,
       permissions,
@@ -483,6 +491,22 @@ const removeStaff = async (req, res) => {
       }
     }
 
+    try {
+      const listingTitle = listing.title || listing.venueName || "a listing";
+      await dispatchNotification({
+        recipient: staffId,
+        sender: organiserId,
+        type: NOTIFICATION_TYPES.SYSTEM,
+        title: "Staff access removed",
+        message: `Your staff access for "${listingTitle}" has been removed.`,
+        referenceId: listingId,
+        referenceType: listingType,
+        data: { listingId: String(listingId), listingType },
+      });
+    } catch (notifErr) {
+      console.error("[REMOVE STAFF NOTIFY ERROR]", notifErr?.message || notifErr);
+    }
+
     res.json({
       success: true,
       message: "Staff member removed successfully",
@@ -568,6 +592,19 @@ const revokeAllAccess = async (req, res) => {
       }
     }
 
+    try {
+      await dispatchNotification({
+        recipient: staffId,
+        sender: organiserId,
+        type: NOTIFICATION_TYPES.SYSTEM,
+        title: "Staff access revoked",
+        message: "Your staff permissions for this organiser's listings have been revoked.",
+        data: {},
+      });
+    } catch (notifErr) {
+      console.error("[REVOKE STAFF NOTIFY ERROR]", notifErr?.message || notifErr);
+    }
+
     res.json({
       success: true,
       message: "All staff access revoked successfully",
@@ -649,6 +686,18 @@ const getStaffInvitationById = async (req, res) => {
 
     if (!invitation) {
       return res.status(404).json({ success: false, message: "Invitation not found" });
+    }
+
+    const organiserId = String(invitation.organiser?._id || invitation.organiser || "");
+    const recipientId = String(invitation.staff?._id || invitation.staff || "");
+    const recipientEmail = (invitation.staffEmail || "").toLowerCase();
+    const callerEmail = (user?.email || "").toLowerCase();
+    if (
+      organiserId !== String(userId) &&
+      recipientId !== String(userId) &&
+      (!callerEmail || recipientEmail !== callerEmail)
+    ) {
+      return res.status(403).json({ success: false, message: "Not authorized to view this invitation" });
     }
 
     res.json({

@@ -9,13 +9,21 @@ const messageSchema = new mongoose.Schema(
     },
     sender: {
       type: mongoose.Schema.Types.ObjectId,
-      ref: "User",
+      refPath: "senderModel",
       required: true,
+    },
+    senderModel: {
+      type: String,
+      enum: ["User", "Staff"],
+      default: "User",
     },
     receiver: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
-      required: true,
+      required: function () {
+        return this.contextType !== "Support";
+      },
+      default: null,
     },
     content: {
       type: String,
@@ -29,13 +37,16 @@ const messageSchema = new mongoose.Schema(
     // Redundant but helpful context as requested
     contextType: {
       type: String,
-      enum: ["Event", "EventCenter"],
+      enum: ["Event", "EventCenter", "Support"],
       required: true,
     },
     contextId: {
       type: mongoose.Schema.Types.ObjectId,
       refPath: "contextType",
-      required: true,
+      required: function () {
+        return this.contextType !== "Support";
+      },
+      default: null,
     },
   },
   { timestamps: true }

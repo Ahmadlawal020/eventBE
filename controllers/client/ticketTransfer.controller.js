@@ -6,6 +6,44 @@ const User = require("../../models/client/user.schema");
 const { dispatchNotification, NOTIFICATION_TYPES, emailTemplates } = require("../../services/notification");
 const Notification = require("../../models/client/notification.schema");
 const { generateTicketNumber, generateQRPayload } = require("../../utils/qr");
+const { bookingSessions } = require("../../services/bookingAttendance.service");
+
+/**
+ * Resolves immutable snapshot-first presentation and Lagos session timing for venue transfers.
+ */
+function resolveVenueTransferPresentation(ticket = {}, now = new Date()) {
+  const snap = ticket?.venueSnapshot && typeof ticket.venueSnapshot === "object" ? ticket.venueSnapshot : {};
+  const live = ticket?.eventCenter && typeof ticket.eventCenter === "object" ? ticket.eventCenter : {};
+  const venueName = snap.venueName || live.venueName || "Venue";
+  const location =
+    snap.location?.city || snap.location?.addressString || snap.location?.street
+      ? snap.location
+      : live.location;
+  const coverImage =
+    snap.coverImage || snap.images?.[0]?.url || live.images?.[0]?.url || "";
+
+  const sessions = bookingSessions(ticket);
+  const nowMs = now.getTime();
+  const hasStarted =
+    sessions.length > 0
+      ? sessions.some((s) => new Date(s.startsAt).getTime() <= nowMs)
+      : false;
+  const dates = Array.isArray(ticket?.selectedDates) ? ticket.selectedDates : [];
+  const schedule = dates.length
+    ? {
+        startDate: dates[0].date,
+        ...(dates.length > 1 ? { endDate: dates[dates.length - 1].date } : {}),
+      }
+    : null;
+
+  return {
+    venueName,
+    location,
+    coverImage,
+    hasStarted,
+    schedule,
+  };
+}
 
 // ============================================================================
 // HELPER: Get ticket model and owner field by category
@@ -46,13 +84,20 @@ async function validateTicketForTransfer(ticketId, ticketCategory, senderId) {
       _id: ticketId,
       buyer: senderId,
       status: { $in: ["ACTIVE", "CONFIRMED"] },
+      paymentStatus: "COMPLETED",
     }).populate("eventCenter", "venueName").lean();
 
     if (!ticket) {
-      const exists = await Model.findById(ticketId).select("buyer status").lean();
+      const exists = await Model.findById(ticketId).select("buyer status paymentStatus").lean();
       if (!exists) return { error: { status: 404, message: "Booking not found." } };
       if (String(exists.buyer) !== senderId) return { error: { status: 403, message: "You do not own this booking." } };
+      if (exists.paymentStatus !== "COMPLETED") {
+        return { error: { status: 409, message: "Only fully paid bookings can be transferred." } };
+      }
       return { error: { status: 400, message: `Cannot transfer a booking with status "${exists.status}".` } };
+    }
+    if (!ticket.ticketNumber) {
+      return { error: { status: 409, message: "Booking pass has not been issued yet and cannot be transferred." } };
     }
     if (ticket.checkIn?.isCheckedIn) {
       return { error: { status: 409, message: "Checked-in bookings cannot be transferred." } };
@@ -72,7 +117,8 @@ async function validateTicketForTransfer(ticketId, ticketCategory, senderId) {
       return { error: { status: 409, message: "Bookings that have already started cannot be transferred." } };
     }
 
-    const eventTitle = ticket.eventCenter?.venueName || "a venue";
+    const eventTitle =
+      ticket.venueSnapshot?.venueName || ticket.eventCenter?.venueName || "a venue";
     return { ticket, eventTitle };
   }
 }
@@ -152,6 +198,20 @@ const initiateTransfer = async (req, res) => {
         require("../../services/eventOccurrence.service").assertTicketOccurrence(ticket, event);
         const current = await UserEventTicket.exists({ _id: ticketId, owner: senderId, status: "UNREDEEMED", refundHold: { $ne: true }, ticketNumber: ticket.ticketNumber }).session(session);
         if (!current) throw Object.assign(new Error("Ticket changed. Refresh before requesting a transfer."), { statusCode: 409 });
+      } else {
+        const current = await EventCenterBooking.exists({
+          _id: ticketId,
+          buyer: senderId,
+          status: { $in: ["ACTIVE", "CONFIRMED"] },
+          paymentStatus: "COMPLETED",
+          ticketNumber: ticket.ticketNumber,
+          "checkIn.isCheckedIn": { $ne: true },
+          rescheduleCheckoutId: null,
+          "rescheduleRequest.status": { $ne: "PENDING" },
+          paymentResolutionRequired: { $ne: true },
+          "refund.state": { $exists: false },
+        }).session(session);
+        if (!current) throw Object.assign(new Error("Booking changed. Refresh before requesting a transfer."), { statusCode: 409 });
       }
       const [request] = await TicketTransferRequest.create([{ sender: senderId, recipient: recipient._id, ticketId, ticketCategory }], { session });
       await require("../../services/refundNotifications.service").queueNotices([{
@@ -194,7 +254,16 @@ const acceptTransfer = async (req, res) => {
       const { Model, ownerField, prefix, qrType } = getModelInfo(request.ticketCategory);
       const statusFilter = request.ticketCategory === "USER_EVENT"
         ? { status: "UNREDEEMED", refundHold: { $ne: true } }
-        : { status: { $in: ["ACTIVE", "CONFIRMED"] }, "checkIn.isCheckedIn": { $ne: true }, rescheduleCheckoutId: null, "rescheduleRequest.status": { $ne: "PENDING" } };
+        : {
+            status: { $in: ["ACTIVE", "CONFIRMED"] },
+            paymentStatus: "COMPLETED",
+            ticketNumber: { $type: "string", $ne: "" },
+            "checkIn.isCheckedIn": { $ne: true },
+            rescheduleCheckoutId: null,
+            "rescheduleRequest.status": { $ne: "PENDING" },
+            paymentResolutionRequired: { $ne: true },
+            "refund.state": { $exists: false },
+          };
       const ticket = await Model.findOne({ _id: request.ticketId, [ownerField]: request.sender, ...statusFilter }).session(session).lean();
       if (!ticket) throw Object.assign(new Error("Ticket was used, cancelled, has a pending date change, or was transferred. Refresh your transfers."), { statusCode: 409 });
       const entityId = request.ticketCategory === "USER_EVENT" ? ticket.eventId : ticket.eventCenter;
@@ -355,6 +424,23 @@ const cancelTransfer = async (req, res) => {
       return res.status(400).json({ success: false, message: `Request is no longer pending (status: ${exists.status}).` });
     }
 
+    try {
+      const senderUser = await User.findById(senderId).select("firstName surname").lean();
+      const senderName = `${senderUser?.firstName || ""} ${senderUser?.surname || ""}`.trim() || "The sender";
+      await dispatchNotification({
+        recipient: request.recipient,
+        sender: senderId,
+        type: NOTIFICATION_TYPES.TICKET_TRANSFER_CANCELLED,
+        title: "Ticket transfer cancelled",
+        message: `${senderName} cancelled the pending ticket transfer request.`,
+        referenceId: request._id,
+        referenceType: "TicketTransferRequest",
+        data: { screen: "TransferDetails", requestId: String(request._id) },
+      });
+    } catch (notifyErr) {
+      console.error("[CANCEL TRANSFER NOTIFY ERROR]", notifyErr?.message || notifyErr);
+    }
+
     res.status(200).json({
       success: true,
       message: "Transfer request cancelled.",
@@ -413,20 +499,17 @@ const getPendingTransfers = async (req, res) => {
         };
       } else {
         ticket = await EventCenterBooking.findById(request.ticketId)
-          .select("eventCenter selectedDates status")
+          .select("venueSnapshot eventCenter selectedDates bookingUnit status checkIn")
           .populate("eventCenter", "venueName")
           .lean();
-        eventTitle = ticket?.eventCenter?.venueName || "Venue";
+        const venuePres = resolveVenueTransferPresentation(ticket);
+        eventTitle = venuePres.venueName;
         ticketName = "Venue Booking";
-        schedule = ticket?.selectedDates?.[0]
-          ? { startDate: ticket.selectedDates[0].date }
-          : null;
-      }
-
-      // Check if event has started — treat as expired
-      if (request.ticketCategory !== "USER_EVENT" && schedule?.startDate && new Date(schedule.startDate) < new Date()) {
-        expiredIds.push(request._id);
-        continue;
+        schedule = venuePres.schedule;
+        if (venuePres.hasStarted || ticket?.checkIn?.isCheckedIn) {
+          expiredIds.push(request._id);
+          continue;
+        }
       }
 
       // Check if ticket still valid
@@ -491,10 +574,13 @@ const getSentTransferRequests = async (req, res) => {
         ticketName = ticket?.ticketSnapshot?.name || ticket?.ticketName || "Ticket";
       } else {
         const ticket = await EventCenterBooking.findById(request.ticketId)
-          .select("eventCenter")
+          .select("venueSnapshot eventCenter")
           .populate("eventCenter", "venueName")
           .lean();
-        eventTitle = ticket?.eventCenter?.venueName || "Venue";
+        eventTitle =
+          ticket?.venueSnapshot?.venueName ||
+          ticket?.eventCenter?.venueName ||
+          "Venue";
         ticketName = "Venue Booking";
       }
 
@@ -606,17 +692,18 @@ const getTransferRequestDetails = async (req, res) => {
       };
     } else {
       ticket = await EventCenterBooking.findById(request.ticketId)
-        .select("eventCenter selectedDates ticketNumber status totalPrice buyer")
+        .select(
+          "venueSnapshot eventCenter selectedDates bookingUnit ticketNumber status totalPrice buyer",
+        )
         .populate("eventCenter", "venueName images location")
         .lean();
-      eventTitle = ticket?.eventCenter?.venueName || "Venue";
+      const venuePres = resolveVenueTransferPresentation(ticket);
+      eventTitle = venuePres.venueName;
       ticketName = "Venue Booking";
       ticketDetails = {
-        schedule: ticket?.selectedDates?.[0]
-          ? { startDate: ticket.selectedDates[0].date }
-          : null,
-        location: ticket?.eventCenter?.location,
-        coverImage: ticket?.eventCenter?.images?.[0]?.url,
+        schedule: venuePres.schedule,
+        location: venuePres.location,
+        coverImage: venuePres.coverImage,
         price: ticket?.totalPrice,
         ...(String(ticket?.buyer) === String(userId) ? { ticketNumber: ticket.ticketNumber } : {}),
         status: ticket?.status,
@@ -639,6 +726,7 @@ const getTransferRequestDetails = async (req, res) => {
 };
 
 module.exports = {
+  resolveVenueTransferPresentation,
   initiateTransfer,
   acceptTransfer,
   declineTransfer,

@@ -3,9 +3,11 @@ const Attempts = require("../models/client/refundUploadAttempt.schema");
 const Refund = require("../models/client/eventRefund.schema");
 const cloudinary = require("../utils/cloudinary");
 async function cleanupRefundUploads({ limit = 100 } = {}) {
+  const now = new Date();
   const candidates = await Attempts.find({
     state: { $ne: "DELETED" },
-    cleanupAfter: { $lte: new Date() },
+    expiresAt: { $lte: now },
+    cleanupAfter: { $lte: now },
   })
     .sort({ cleanupAfter: 1 })
     .limit(limit)

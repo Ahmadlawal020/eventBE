@@ -23,7 +23,7 @@ const getOrganiserBookingStats = async (req, res) => {
       ],
       staff: { $ne: organiserId },
     })
-      .select("_id venueName status location images venueType performance createdBy availability basePrice createdAt updatedAt")
+      .select("_id venueName status archivedAt location images venueType performance createdBy availability basePrice createdAt updatedAt")
       .sort({ createdAt: -1 })
       .lean();
 
@@ -228,28 +228,30 @@ const getOrganiserBookingStats = async (req, res) => {
 
     const avgBookingValue = financeVenueIds.length > 0 && agg.totalBookings > 0 ? (Number(agg.totalRevenue || 0) / agg.totalBookings).toFixed(2) : null;
 
+    const activeVenues = venues.filter(v => !v.archivedAt);
+
     const venueAnalytics = {
-      listed: venues.filter(v => v.status === "LISTED").length,
-      inProgress: venues.filter(v => v.status === "IN_PROGRESS").length,
-      actionRequired: venues.filter(v => v.status === "ACTION_REQUIRED").length,
-      unlisted: venues.filter(v => v.status === "UNLISTED").length,
-      byType: venues.reduce((acc, v) => {
+      listed: activeVenues.filter(v => v.status === "LISTED").length,
+      inProgress: activeVenues.filter(v => v.status === "IN_PROGRESS").length,
+      actionRequired: activeVenues.filter(v => v.status === "ACTION_REQUIRED").length,
+      unlisted: activeVenues.filter(v => v.status === "UNLISTED").length,
+      byType: activeVenues.reduce((acc, v) => {
         if (v.venueType) acc[v.venueType] = (acc[v.venueType] || 0) + 1;
         return acc;
       }, {}),
-      byCity: venues.reduce((acc, v) => {
+      byCity: activeVenues.reduce((acc, v) => {
         if (v.location?.city) acc[v.location.city] = (acc[v.location.city] || 0) + 1;
         return acc;
       }, {})
     };
 
     const platformEngagement = {
-      totalViews: venues.reduce((sum, v) => sum + (v.performance?.views || 0), 0),
-      totalClicks: venues.reduce((sum, v) => sum + (v.performance?.clicks || 0), 0),
-      totalWishlists: venues.reduce((sum, v) => sum + (v.performance?.wishlists || 0), 0),
-      totalReach: venues.reduce((sum, v) => sum + (v.performance?.reach || 0), 0),
-      totalMessages: venues.reduce((sum, v) => sum + (v.performance?.messages || 0), 0),
-      totalPendingInquiries: venues.reduce((sum, v) => sum + (v.performance?.pendingInquiries || 0), 0),
+      totalViews: activeVenues.reduce((sum, v) => sum + (v.performance?.views || 0), 0),
+      totalClicks: activeVenues.reduce((sum, v) => sum + (v.performance?.clicks || 0), 0),
+      totalWishlists: activeVenues.reduce((sum, v) => sum + (v.performance?.wishlists || 0), 0),
+      totalReach: activeVenues.reduce((sum, v) => sum + (v.performance?.reach || 0), 0),
+      totalMessages: activeVenues.reduce((sum, v) => sum + (v.performance?.messages || 0), 0),
+      totalPendingInquiries: activeVenues.reduce((sum, v) => sum + (v.performance?.pendingInquiries || 0), 0),
     };
 
     // 3. Format Venue List with specific stats
@@ -285,7 +287,7 @@ const getOrganiserBookingStats = async (req, res) => {
     for (const [id, money] of venueMoney.perVenue) {
       if (venueStatsMap[id]) venueStatsMap[id].revenue = money.length === 1 ? money[0].netReceipts : null;
     }
-    const venueList = venues.map((v) => {
+    const venueList = activeVenues.map((v) => {
       const stats = venueStatsMap[v._id.toString()] || { count: 0, revenue: 0, checkedIn: 0, pendingReview: 0 };
       return {
         id: v._id,

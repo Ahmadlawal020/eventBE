@@ -12,7 +12,7 @@ exports.handlers = authorize => ({
       const manage = await authorize(req.user.id, eventCenterId, false);
       const venue = await require("../../models/client/eventCenter.schema").findById(eventCenterId).lean();
       const [platform, manual, records] = await Promise.all([
-        require("../../models/client/eventCenterBooking.schema").find({ eventCenter: eventCenterId }).select("_id selectedDates bookingUnit status checkIn").lean(),
+        require("../../models/client/eventCenterBooking.schema").find({ eventCenter: eventCenterId }).select("_id selectedDates bookingUnit status paymentStatus paymentResolutionRequired refund rescheduleCheckoutId checkIn").lean(),
         require("../../services/manualBookingRead.service").getManualBookings([venue]),
         Attendance.find({ eventCenter: eventCenterId }).populate("audit.actor", "firstName surname").lean(),
       ]);

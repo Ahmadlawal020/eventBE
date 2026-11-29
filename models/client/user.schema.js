@@ -87,9 +87,14 @@ const userSchema = new mongoose.Schema(
       sparse: true, // Allows multiple null values but enforces uniqueness for non-null
       unique: true, // This already creates an index, no need to call schema.index() again
     },
+    appleId: {
+      type: String,
+      sparse: true,
+      unique: true,
+    },
     authProvider: {
       type: String,
-      enum: ["local", "google"],
+      enum: ["local", "google", "apple"],
       default: "local",
     },
     profilePicture: {
@@ -182,6 +187,16 @@ const userSchema = new mongoose.Schema(
     notificationPreferences: {
       type: notificationPreferencesSchema,
       default: () => ({}),
+    },
+    privacyPreferences: {
+      readReceipts: { type: Boolean, default: true },
+      searchIndexing: { type: Boolean, default: true },
+      showLocationOnReviews: { type: Boolean, default: true },
+      showEventTypeOnReviews: { type: Boolean, default: true },
+    },
+    closedAt: {
+      type: Date,
+      default: null,
     },
     // Referral Program Fields
     referralCode: {

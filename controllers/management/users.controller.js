@@ -4,12 +4,28 @@ const Event = require("../../models/client/event.schema");
 const EventCenter = require("../../models/client/eventCenter.schema");
 const EventBooking = require("../../models/client/eventBooking.schema");
 const EventCenterBooking = require("../../models/client/eventCenterBooking.schema");
+const EventRefund = require("../../models/client/eventRefund.schema");
+const EventCenterRefund = require("../../models/client/eventCenterRefund.schema");
+const OrganiserExpense = require("../../models/client/organiserExpense.schema");
 const ReferralEarning = require("../../models/client/referralEarning.schema");
+const ReferralPayout = require("../../models/client/referralPayout.schema");
 const UserEventTicket = require("../../models/client/userEventTicket.schema");
 const AdminAuditLog = require("../../models/management/adminAuditLog.schema");
 const {
   recordAdminAction,
 } = require("../../services/management/adminAudit.service");
+const {
+  loadOrganiserFinanceContext,
+  combineCurrencyTotals,
+} = require("../../services/organiserFinanceContext.service");
+const { venueFinanceSummary } = require("../../services/venueFinanceSummary.service");
+const {
+  buildUnifiedLedgerEntries,
+  filterLedgerEntries,
+  summarizeLedgerEntries,
+  buildAnnualTaxSummary,
+  formatLedgerCsv,
+} = require("../../services/financeLedger.service");
 
 const escapeRegex = (value = "") =>
   value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -204,56 +220,131 @@ const getUserDetails = async (req, res) => {
       })
       .map((c) => c._id);
 
-    // 4. Aggregate Ticket Sales Earnings & Orders
+    // 4. Unified Organiser Finance & Accounting Oversight (exact parity with Organiser Dashboard & Ledger)
+    const [
+      financeCtx,
+      referralEarningAgg,
+      referralPayoutAgg,
+      openEventRefunds,
+      openVenueRefunds,
+      allExpensesWithDeleted,
+    ] = await Promise.all([
+      loadOrganiserFinanceContext(userObjectId, { populateCustomers: true }),
+      ReferralEarning.aggregate([
+        { $match: { referrer: userObjectId } },
+        {
+          $group: {
+            _id: null,
+            completed: { $sum: { $cond: [{ $eq: ["$status", "COMPLETED"] }, "$commissionAmount", 0] } },
+            pending: { $sum: { $cond: [{ $eq: ["$status", "PENDING"] }, "$commissionAmount", 0] } },
+            refunded: { $sum: { $cond: [{ $eq: ["$status", "REFUNDED"] }, "$commissionAmount", 0] } },
+          },
+        },
+      ]),
+      ReferralPayout.aggregate([
+        { $match: { referrer: userObjectId } },
+        {
+          $group: {
+            _id: null,
+            paidOut: { $sum: { $cond: [{ $eq: ["$status", "PAID"] }, "$amount", 0] } },
+            requested: { $sum: { $cond: [{ $eq: ["$status", "REQUESTED"] }, "$amount", 0] } },
+          },
+        },
+      ]),
+      organisedEventIds.length > 0
+        ? EventRefund.find({
+            eventId: { $in: organisedEventIds },
+            status: { $nin: ["CONFIRMED_BY_BUYER", "CANCELLED"] },
+          })
+            .select("_id eventId buyer amountMinor currency status dueAt markedPaidAt organiserReference")
+            .populate("eventId", "title")
+            .populate("buyer", "firstName surname email")
+            .sort({ dueAt: 1 })
+            .limit(30)
+            .lean()
+        : [],
+      EventCenterRefund.find({
+        $or: [
+          { organiser: userObjectId },
+          ...(organisedCenterIds.length ? [{ eventCenterId: { $in: organisedCenterIds } }] : []),
+        ],
+        status: { $nin: ["CONFIRMED_BY_BUYER", "CANCELLED"] },
+      })
+        .select("_id eventCenterId buyer amountMinor sentMinor currency status dueAt markedPaidAt organiserReference")
+        .populate("eventCenterId", "venueName")
+        .populate("buyer", "firstName surname email")
+        .sort({ dueAt: 1 })
+        .limit(30)
+        .lean(),
+      OrganiserExpense.find({
+        $or: [
+          { organiser: userObjectId },
+          ...(organisedEventIds.length ? [{ listingType: "Event", listingId: { $in: organisedEventIds } }] : []),
+          ...(organisedCenterIds.length ? [{ listingType: "EventCenter", listingId: { $in: organisedCenterIds } }] : []),
+        ],
+      })
+        .populate("recordedBy", "firstName surname email")
+        .populate("deletedBy", "firstName surname email")
+        .sort({ incurredAt: -1, createdAt: -1 })
+        .limit(40)
+        .lean(),
+    ]);
+
+    const totalsByCurrency = combineCurrencyTotals(
+      financeCtx.eventMoneyData.breakdown,
+      financeCtx.venueMoneyData.breakdown,
+      financeCtx.expenses,
+    );
+    const primaryCurrency =
+      totalsByCurrency.find((r) => r.currency === "NGN")?.currency ||
+      totalsByCurrency[0]?.currency ||
+      "NGN";
+
+    const primaryEventMoney =
+      financeCtx.eventMoneyData.breakdown.find((r) => r.currency === primaryCurrency) || null;
+    const primaryVenueMoney =
+      financeCtx.venueMoneyData.breakdown.find((r) => r.currency === primaryCurrency) || null;
+    const venuePayoutSummary = venueFinanceSummary(
+      financeCtx.payoutRecords,
+      financeCtx.directBookings,
+    );
+
+    const recentTicketOrders = (financeCtx.populatedEventBookings || []).slice(0, 20);
+    const pendingTicketCount = (financeCtx.populatedEventBookings || []).filter(
+      (b) => b.paymentStatus === "PENDING",
+    ).length;
+    const totalTicketsSold = (financeCtx.populatedEventBookings || [])
+      .filter(
+        (b) =>
+          b.paymentStatus === "COMPLETED" &&
+          !b.paymentResolutionRequired &&
+          b.status !== "CANCELLED" &&
+          b.saleChannel !== "COMP",
+      )
+      .reduce(
+        (sum, b) =>
+          sum +
+          (Array.isArray(b.items)
+            ? b.items.reduce((s, it) => s + (Number(it.quantity) || 0), 0)
+            : 1),
+        0,
+      );
+
     const ticketSalesStats = {
-      grossRevenue: 0,
-      netPayout: 0,
-      platformFees: 0,
-      completedOrdersCount: 0,
-      pendingOrdersCount: 0,
-      totalTicketsSold: 0,
-      recentOrders: [],
-    };
-
-    if (organisedEventIds.length > 0) {
-      const [completedTicketBookings, pendingTicketBookings, recentOrders] = await Promise.all([
-        EventBooking.find({
-          eventId: { $in: organisedEventIds },
-          paymentStatus: "COMPLETED",
-        }).select("totalAmount subtotalAmount organiserPayoutAmount platformFeeAmount items").lean(),
-        EventBooking.find({
-          eventId: { $in: organisedEventIds },
-          paymentStatus: "PENDING",
-        }).select("totalAmount subtotalAmount organiserPayoutAmount").lean(),
-        EventBooking.find({
-          eventId: { $in: organisedEventIds },
-        })
-          .select("eventId buyer guestDetails totalAmount paymentStatus status items createdAt currency")
-          .populate("eventId", "title")
-          .populate("buyer", "firstName surname email phoneNumber")
-          .sort({ createdAt: -1 })
-          .limit(20)
-          .lean(),
-      ]);
-
-      completedTicketBookings.forEach((b) => {
-        ticketSalesStats.grossRevenue += (b.totalAmount || 0) / 100;
-        ticketSalesStats.netPayout += (b.organiserPayoutAmount ?? b.subtotalAmount ?? b.totalAmount ?? 0) / 100;
-        ticketSalesStats.platformFees += (b.platformFeeAmount || 0) / 100;
-        ticketSalesStats.completedOrdersCount += 1;
-        if (Array.isArray(b.items)) {
-          b.items.forEach((item) => {
-            ticketSalesStats.totalTicketsSold += (Number(item.quantity) || 0);
-          });
-        } else {
-          ticketSalesStats.totalTicketsSold += 1;
-        }
-      });
-
-      ticketSalesStats.pendingOrdersCount = pendingTicketBookings.length;
-      ticketSalesStats.recentOrders = recentOrders.map((o) => ({
+      grossRevenue: Number((primaryEventMoney?.totalGrossSales || 0).toFixed(2)),
+      netPayout: Number((primaryEventMoney?.netEventEarnings || 0).toFixed(2)),
+      platformFees: Number((primaryEventMoney?.totalPlatformFees || 0).toFixed(2)),
+      onlineNetReceived: Number((primaryEventMoney?.onlineNetReceived || 0).toFixed(2)),
+      manualDoorSales: Number((primaryEventMoney?.manualDoorSales || 0).toFixed(2)),
+      refundsSent: Number((primaryEventMoney?.refundsSent || 0).toFixed(2)),
+      refundsOwed: Number((primaryEventMoney?.refundsOwed || 0).toFixed(2)),
+      compTicketsCount: primaryEventMoney?.compTicketsCount || 0,
+      completedOrdersCount: primaryEventMoney?.completedOrdersCount || 0,
+      pendingOrdersCount: pendingTicketCount,
+      totalTicketsSold,
+      recentOrders: recentTicketOrders.map((o) => ({
         _id: o._id,
-        eventId: o.eventId,
+        eventId: o.eventId ? { _id: o.eventId, title: financeCtx.eventMap.get(String(o.eventId)) || "Event" } : null,
         buyer: o.buyer || o.guestDetails,
         quantity: Array.isArray(o.items)
           ? o.items.reduce((sum, item) => sum + (Number(item.quantity) || 0), 0)
@@ -261,74 +352,72 @@ const getUserDetails = async (req, res) => {
         totalAmount: (o.totalAmount || 0) / 100,
         currency: o.currency || "NGN",
         paymentStatus: o.paymentStatus,
-        status: o.status,
+        status: o.paymentResolutionRequired ? "UNDER_REVIEW" : o.status,
+        saleChannel: o.saleChannel || "ONLINE",
         createdAt: o.createdAt,
-      }));
-    }
+      })),
+    };
 
-    // 5. Aggregate Event Center Booking Earnings & Orders
+    const completedVenueCount =
+      (financeCtx.venueMoneyData.bookings || []).filter(
+        (b) =>
+          b.paymentStatus === "COMPLETED" &&
+          !b.paymentResolutionRequired &&
+          !["CANCELLED", "PENDING_REVIEW"].includes(b.status),
+      ).length +
+      (financeCtx.directBookings || []).filter(
+        (b) => b.status !== "CANCELLED" && (b.manualFinance?.grossCollectedMinor || 0) > 0,
+      ).length;
+    const pendingVenueCount = (financeCtx.populatedVenueBookings || []).filter(
+      (b) => b.paymentStatus === "PENDING" || b.status === "PENDING_REVIEW",
+    ).length;
+    const primaryVenueGrossRow = (financeCtx.venueMoneyData.currencies || []).find(
+      (r) => r.currency === primaryCurrency,
+    );
+
     const venueBookingsStats = {
-      grossRevenue: 0,
-      netPayout: 0,
-      platformFees: 0,
-      completedBookingsCount: 0,
-      pendingBookingsCount: 0,
-      recentBookings: [],
+      grossRevenue: Number((primaryVenueGrossRow?.grossCollections || 0).toFixed(2)),
+      netPayout: Number((primaryVenueMoney?.netOrganiserEarnings || 0).toFixed(2)),
+      platformFees: Number((primaryVenueGrossRow?.fees || 0).toFixed(2)),
+      platformTotalReceived: Number((primaryVenueMoney?.platformTotalReceived || 0).toFixed(2)),
+      directTotalReceived: Number((primaryVenueMoney?.directTotalReceived || 0).toFixed(2)),
+      outstandingDirectBalance: Number((primaryVenueMoney?.outstandingDirectBalance || 0).toFixed(2)),
+      pendingReviewEscrow: Number((primaryVenueMoney?.pendingReviewEscrow || 0).toFixed(2)),
+      totalRefundsSent: Number((primaryVenueMoney?.totalRefundsSent || 0).toFixed(2)),
+      totalRefundsOwed: Number((primaryVenueMoney?.totalRefundsOwed || 0).toFixed(2)),
+      completedBookingsCount: completedVenueCount,
+      pendingBookingsCount: pendingVenueCount,
+      recentBookings: (financeCtx.populatedVenueBookings || []).slice(0, 20).map((b) => ({
+        _id: b._id,
+        eventCenter: b.eventCenter,
+        buyer: b.buyer || b.guestDetails,
+        amount: b.totalPrice?.amount ?? 0,
+        currency: b.totalPrice?.currency || "NGN",
+        paymentStatus: b.paymentStatus,
+        status: b.paymentResolutionRequired ? "UNDER_REVIEW" : b.status,
+        bookingUnit: b.bookingUnit,
+        duration: b.duration,
+        selectedDates: b.selectedDates,
+        createdAt: b.createdAt,
+      })),
     };
 
-    const venueQuery = {
-      $or: [
-        { organiser: userObjectId },
-        ...(organisedCenterIds.length ? [{ eventCenter: { $in: organisedCenterIds } }] : []),
-      ],
-    };
-
-    const [completedVenueBookings, pendingVenueBookings, recentVenueBookings] = await Promise.all([
-      EventCenterBooking.find({
-        ...venueQuery,
-        paymentStatus: "COMPLETED",
-      }).select("totalPrice subtotalPrice organiserPayoutAmount platformFeeAmount").lean(),
-      EventCenterBooking.find({
-        ...venueQuery,
-        paymentStatus: "PENDING",
-      }).select("totalPrice subtotalPrice organiserPayoutAmount").lean(),
-      EventCenterBooking.find(venueQuery)
-        .select("eventCenter buyer guestDetails totalPrice paymentStatus status selectedDates bookingUnit duration createdAt")
-        .populate("eventCenter", "venueName address city state")
-        .populate("buyer", "firstName surname email phoneNumber")
-        .sort({ createdAt: -1 })
-        .limit(20)
-        .lean(),
-    ]);
-
-    completedVenueBookings.forEach((b) => {
-      venueBookingsStats.grossRevenue += (b.totalPrice?.amount ?? 0);
-      venueBookingsStats.netPayout += (b.organiserPayoutAmount ?? b.subtotalPrice?.amount ?? b.totalPrice?.amount ?? 0);
-      venueBookingsStats.platformFees += (b.platformFeeAmount ?? 0);
-      venueBookingsStats.completedBookingsCount += 1;
-    });
-
-    venueBookingsStats.pendingBookingsCount = pendingVenueBookings.length;
-    venueBookingsStats.recentBookings = recentVenueBookings.map((b) => ({
-      _id: b._id,
-      eventCenter: b.eventCenter,
-      buyer: b.buyer || b.guestDetails,
-      amount: b.totalPrice?.amount ?? 0,
-      currency: b.totalPrice?.currency || "NGN",
-      paymentStatus: b.paymentStatus,
-      status: b.status,
-      bookingUnit: b.bookingUnit,
-      duration: b.duration,
-      selectedDates: b.selectedDates,
-      createdAt: b.createdAt,
-    }));
+    const refCompleted = Number((referralEarningAgg[0]?.completed || 0).toFixed(2));
+    const refPending = Number((referralEarningAgg[0]?.pending || 0).toFixed(2));
+    const refRefunded = Number((referralEarningAgg[0]?.refunded || 0).toFixed(2));
+    const refPaidOut = Number((referralPayoutAgg[0]?.paidOut || 0).toFixed(2));
+    const refRequested = Number((referralPayoutAgg[0]?.requested || 0).toFixed(2));
+    const refUnpaid = Math.max(0, Number((refCompleted - refPaidOut).toFixed(2)));
 
     // 6. Aggregate Affiliation / Referral Program
     const affiliationStats = {
       referralCode: user.referralCode || "",
-      totalEarnings: 0,
-      pendingEarnings: 0,
-      refundedEarnings: 0,
+      totalEarnings: refCompleted,
+      pendingEarnings: refPending,
+      refundedEarnings: refRefunded,
+      paidOut: refPaidOut,
+      requestedPayouts: refRequested,
+      unpaidBalance: refUnpaid,
       referredUsersCount,
       recentReferredUsers,
       recentEarnings: referralEarnings.map((r) => ({
@@ -347,13 +436,116 @@ const getUserDetails = async (req, res) => {
       })),
     };
 
-    referralEarnings.forEach((r) => {
-      if (r.status === "COMPLETED") affiliationStats.totalEarnings += (r.commissionAmount || 0);
-      if (r.status === "PENDING") affiliationStats.pendingEarnings += (r.commissionAmount || 0);
-      if (r.status === "REFUNDED") affiliationStats.refundedEarnings += (r.commissionAmount || 0);
+    const fullUnifiedEntries = buildUnifiedLedgerEntries({
+      eventBookings: financeCtx.populatedEventBookings,
+      eventRefunds: financeCtx.populatedEventRefunds,
+      venueBookings: financeCtx.populatedVenueBookings,
+      venueRefunds: financeCtx.populatedVenueRefunds,
+      manualBookings: financeCtx.directBookings,
+      operations: financeCtx.venueMoneyData.allOperations || [],
+      payouts: financeCtx.payoutRecords,
+      expenses: financeCtx.expenses,
+      eventMap: financeCtx.eventMap,
+      venueNameById: financeCtx.venueNameById,
+      includePayouts: false,
+      includeExpenses: true,
+    });
+    const taxStatements = buildAnnualTaxSummary({
+      entries: fullUnifiedEntries,
+      payouts: financeCtx.payoutRecords,
     });
 
-    affiliationStats.totalEarnings = Math.max(affiliationStats.totalEarnings, user.referralEarnings || 0);
+    const directRefundItems = [
+      ...openEventRefunds.map((r) => ({
+        _id: String(r._id),
+        kind: "EVENT_REFUND",
+        title: r.eventId?.title || "Event Cancellation Refund",
+        buyerName: r.buyer ? `${r.buyer.firstName || ""} ${r.buyer.surname || ""}`.trim() || r.buyer.email : "Buyer",
+        amount: Number(((r.amountMinor || 0) / 100).toFixed(2)),
+        unpaidAmount: r.markedPaidAt ? 0 : Number(((r.amountMinor || 0) / 100).toFixed(2)),
+        currency: r.currency || "NGN",
+        status: r.status,
+        dueAt: r.dueAt || null,
+      })),
+      ...openVenueRefunds.map((r) => {
+        const sent = r.sentMinor ?? (r.markedPaidAt ? r.amountMinor || 0 : 0);
+        const unpaid = Math.max(0, (r.amountMinor || 0) - sent);
+        return {
+          _id: String(r._id),
+          kind: "VENUE_REFUND",
+          title: r.eventCenterId?.venueName || "Venue Cancellation Refund",
+          buyerName: r.buyer ? `${r.buyer.firstName || ""} ${r.buyer.surname || ""}`.trim() || r.buyer.email : "Guest",
+          amount: Number(((r.amountMinor || 0) / 100).toFixed(2)),
+          unpaidAmount: Number((unpaid / 100).toFixed(2)),
+          currency: r.currency || "NGN",
+          status: r.status,
+          dueAt: r.dueAt || null,
+        };
+      }),
+    ];
+
+    const organiserFinanceAudit = {
+      primaryCurrency,
+      payoutAccount: {
+        hasSubaccount: Boolean(user.vendorAccountCode),
+        vendorAccountCode: user.vendorAccountCode || null,
+        hasBankAccount: Boolean(user.bankDetails?.accountNumber),
+        bankDetails: user.bankDetails?.accountNumber
+          ? {
+              bankName: user.bankDetails.bankName || "",
+              bankCode: user.bankDetails.bankCode || "",
+              accountName: user.bankDetails.accountName || "",
+              accountNumber: user.bankDetails.accountNumber || "",
+            }
+          : null,
+      },
+      totalsByCurrency,
+      eventMoneyBreakdown: financeCtx.eventMoneyData.breakdown,
+      venueMoneyBreakdown: financeCtx.venueMoneyData.breakdown,
+      venuePayoutSummary,
+      venuePayouts: (financeCtx.payoutRecords || []).slice(0, 30).map((p) => ({
+        _id: String(p._id),
+        reference: p.settlementReference || p.reference || String(p._id),
+        venueName: p.booking?.eventCenter?.venueName || "Venue Booking",
+        amount: Number(((p.amountMinor || 0) / 100).toFixed(2)),
+        currency: p.currency || "NGN",
+        status: p.status,
+        hasReceipt: Boolean(p.receipt?.uploadedAt),
+        settledAt: p.settledAt || null,
+        createdAt: p.createdAt,
+      })),
+      directRefundObligations: {
+        openCount: directRefundItems.length,
+        overdueOrDisputedCount: directRefundItems.filter((i) =>
+          ["OVERDUE", "DISPUTED"].includes(i.status),
+        ).length,
+        totalUnpaidAmount: Number(
+          directRefundItems.reduce((s, i) => s + i.unpaidAmount, 0).toFixed(2),
+        ),
+        items: directRefundItems.slice(0, 20),
+      },
+      expenses: {
+        activeCount: financeCtx.expenses.length,
+        deletedCount: allExpensesWithDeleted.filter((e) => e.isDeleted).length,
+        recent: allExpensesWithDeleted.map((e) => ({
+          _id: String(e._id),
+          title: e.title,
+          category: e.category,
+          listingType: e.listingType,
+          listingTitle: e.listingTitle || "General",
+          vendorName: e.vendorName || "",
+          paymentMethod: e.paymentMethod || "",
+          reference: e.reference || "",
+          amount: Number(((e.amountMinor || 0) / 100).toFixed(2)),
+          currency: e.currency || "NGN",
+          incurredAt: e.incurredAt || e.createdAt,
+          isDeleted: Boolean(e.isDeleted),
+          deletedReason: e.deletedReason || "",
+        })),
+      },
+      taxStatements,
+      totalLedgerCount: fullUnifiedEntries.length,
+    };
 
     // 7. Aggregate Ticket Scans & Check-In Analytics
     const [venueScansPerformedCount, totalEventScansCount, attendeeEventScansCount, totalEventTicketsIssued, attendeeVenueScansCount] = await Promise.all([
@@ -469,6 +661,7 @@ const getUserDetails = async (req, res) => {
           ticketSales: ticketSalesStats,
           venueBookings: venueBookingsStats,
           affiliation: affiliationStats,
+          organiserFinanceAudit,
         },
         ticketScans: ticketScansStats,
         customerActivity: {
@@ -604,6 +797,18 @@ const updateUserVerification = async (req, res) => {
 
     await user.save();
 
+    if (typeof isIdentityVerified === "boolean") {
+      if (!isIdentityVerified) {
+        const IdentityVerification = require("../../models/client/identityVerification.schema");
+        await IdentityVerification.updateMany(
+          { userId: user._id, status: "approved" },
+          { $set: { status: "superseded", supersededAt: new Date() } },
+        );
+      }
+      const { syncUserListingsCompliance } = require("../../services/listingComplianceSync.service");
+      await syncUserListingsCompliance(user._id, { throwOnError: true });
+    }
+
     await recordAdminAction({
       req,
       action: "USER_VERIFICATION_UPDATED",
@@ -626,9 +831,291 @@ const updateUserVerification = async (req, res) => {
   }
 };
 
+const updateUserLegalIdentity = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { firstName, surname, dob, reason, requireReverification } = req.body || {};
+
+    if (!mongoose.isValidObjectId(id)) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid user ID" });
+    }
+
+    if (typeof firstName !== "string" || !firstName.trim()) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Legal first name is required" });
+    }
+
+    if (typeof surname !== "string" || !surname.trim()) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Legal surname is required" });
+    }
+
+    if (typeof reason !== "string" || reason.trim().length < 5) {
+      return res.status(400).json({
+        success: false,
+        message: "Provide an audit reason (at least 5 characters) for changing legal identity details",
+      });
+    }
+
+    let parsedDob;
+    if (dob !== undefined) {
+      if (dob === null || dob === "") {
+        parsedDob = null;
+      } else {
+        parsedDob = new Date(dob);
+        if (Number.isNaN(parsedDob.getTime())) {
+          return res
+            .status(400)
+            .json({ success: false, message: "Invalid date of birth" });
+        }
+      }
+    }
+
+    const user = await User.findById(id);
+    if (!user) {
+      return res
+        .status(404)
+        .json({ success: false, message: "User not found" });
+    }
+
+    const nextFirstName = firstName.trim();
+    const nextSurname = surname.trim();
+    const currDobMs = user.dob ? new Date(user.dob).getTime() : null;
+    const nextDobMs =
+      parsedDob === undefined
+        ? currDobMs
+        : parsedDob === null
+          ? null
+          : parsedDob.getTime();
+
+    const changed =
+      nextFirstName !== (user.firstName || "").trim() ||
+      nextSurname !== (user.surname || "").trim() ||
+      currDobMs !== nextDobMs;
+
+    if (!changed) {
+      return res.status(400).json({
+        success: false,
+        message: "Enter a changed legal name or date of birth",
+      });
+    }
+
+    const shouldReverify = requireReverification !== false;
+    const payoutUnlinked = false;
+
+    const previousValue = {
+      firstName: user.firstName,
+      surname: user.surname,
+      dob: user.dob || null,
+      isIdentityVerified: user.isIdentityVerified,
+    };
+
+    user.firstName = nextFirstName;
+    user.surname = nextSurname;
+    if (parsedDob !== undefined) {
+      user.dob = parsedDob;
+    }
+    if (shouldReverify) {
+      user.isIdentityVerified = false;
+    }
+
+    await user.save();
+
+    if (shouldReverify) {
+      const IdentityVerification = require("../../models/client/identityVerification.schema");
+      await IdentityVerification.updateMany(
+        { userId: user._id, status: { $in: ["pending", "approved"] } },
+        { $set: { status: "superseded", supersededAt: new Date() } },
+      );
+    }
+
+    if (shouldReverify) {
+      const { syncUserListingsCompliance } = require("../../services/listingComplianceSync.service");
+      await syncUserListingsCompliance(user._id, { throwOnError: true });
+    }
+
+    await recordAdminAction({
+      req,
+      action: "USER_LEGAL_IDENTITY_UPDATED",
+      targetType: "User",
+      targetId: user._id,
+      previousValue,
+      newValue: {
+        firstName: user.firstName,
+        surname: user.surname,
+        dob: user.dob || null,
+        isIdentityVerified: user.isIdentityVerified,
+      },
+      metadata: {
+        reason: reason.trim(),
+        requireReverification: shouldReverify,
+        payoutUnlinked,
+      },
+    });
+
+    try {
+      const {
+        notifyLegalIdentityUpdated,
+      } = require("../../services/notification/notification.service");
+      await notifyLegalIdentityUpdated({
+        userId: user._id,
+        fullName: `${user.firstName} ${user.surname}`.trim(),
+        requireReverification: shouldReverify,
+        payoutUnlinked,
+      });
+    } catch (notifErr) {
+      console.error("[LEGAL IDENTITY NOTIFICATION ERROR]", notifErr);
+    }
+
+    const messageParts = [
+      shouldReverify
+        ? "Legal identity updated and KYC verification reset."
+        : "Legal identity updated.",
+    ];
+
+    res.status(200).json({
+      success: true,
+      message: messageParts.join(" "),
+      data: {
+        user: {
+          id: user._id,
+          firstName: user.firstName,
+          surname: user.surname,
+          dob: user.dob,
+          isIdentityVerified: user.isIdentityVerified,
+        },
+        payoutUnlinked,
+      },
+    });
+  } catch (error) {
+    console.error("[ADMIN UPDATE USER LEGAL IDENTITY ERROR]", error);
+    res.status(500).json({
+      success: false,
+      message: "Server error updating legal identity",
+    });
+  }
+};
+
+const getAdminOrganiserFinanceLedger = async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(400).json({ success: false, message: "Invalid user ID" });
+    }
+    const exists = await User.exists({ _id: id });
+    if (!exists) {
+      return res.status(404).json({ success: false, message: "User not found" });
+    }
+    const ctx = await loadOrganiserFinanceContext(id, { populateCustomers: true });
+    const includePayouts =
+      req.query.includePayouts !== "false" ||
+      String(req.query.category || "").toUpperCase() === "PAYOUTS";
+    const includeExpenses = req.query.includeExpenses !== "false";
+
+    const allEntries = buildUnifiedLedgerEntries({
+      eventBookings: ctx.populatedEventBookings,
+      eventRefunds: ctx.populatedEventRefunds,
+      venueBookings: ctx.populatedVenueBookings,
+      venueRefunds: ctx.populatedVenueRefunds,
+      manualBookings: ctx.directBookings,
+      operations: ctx.venueMoneyData.allOperations || [],
+      payouts: ctx.payoutRecords,
+      expenses: ctx.expenses,
+      eventMap: ctx.eventMap,
+      venueNameById: ctx.venueNameById,
+      includePayouts,
+      includeExpenses,
+    });
+
+    const filtered = filterLedgerEntries(allEntries, req.query);
+    const summary = summarizeLedgerEntries(filtered);
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 25));
+    const skip = (page - 1) * limit;
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        entries: filtered.slice(skip, skip + limit),
+        summary,
+        pagination: {
+          total: filtered.length,
+          page,
+          limit,
+          pages: Math.ceil(filtered.length / limit),
+        },
+      },
+    });
+  } catch (error) {
+    console.error("[ADMIN ORGANISER FINANCE LEDGER ERROR]", error);
+    return res
+      .status(500)
+      .json({ success: false, message: "Could not load organiser financial ledger" });
+  }
+};
+
+const exportAdminOrganiserFinanceLedgerCsv = async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(400).json({ success: false, message: "Invalid user ID" });
+    }
+    const exists = await User.exists({ _id: id });
+    if (!exists) {
+      return res.status(404).json({ success: false, message: "User not found" });
+    }
+    const ctx = await loadOrganiserFinanceContext(id, { populateCustomers: true });
+    const allEntries = buildUnifiedLedgerEntries({
+      eventBookings: ctx.populatedEventBookings,
+      eventRefunds: ctx.populatedEventRefunds,
+      venueBookings: ctx.populatedVenueBookings,
+      venueRefunds: ctx.populatedVenueRefunds,
+      manualBookings: ctx.directBookings,
+      operations: ctx.venueMoneyData.allOperations || [],
+      payouts: ctx.payoutRecords,
+      expenses: ctx.expenses,
+      eventMap: ctx.eventMap,
+      venueNameById: ctx.venueNameById,
+      includePayouts: req.query.includePayouts !== "false",
+      includeExpenses: req.query.includeExpenses !== "false",
+    });
+    const filtered = filterLedgerEntries(allEntries, req.query);
+    const csv = formatLedgerCsv(filtered);
+
+    await recordAdminAction({
+      req,
+      action: "EXPORT_ORGANISER_FINANCE_LEDGER",
+      targetType: "User",
+      targetId: id,
+      metadata: { count: filtered.length, filters: req.query },
+    });
+
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="munasaba_organiser_ledger_${id}_${dateStamp}.csv"`,
+    );
+    res.setHeader("Cache-Control", "no-store");
+    return res.send(csv);
+  } catch (error) {
+    console.error("[ADMIN EXPORT ORGANISER LEDGER CSV ERROR]", error);
+    return res
+      .status(500)
+      .json({ success: false, message: "Could not export organiser ledger CSV" });
+  }
+};
+
 module.exports = {
   getUsers,
   getUserDetails,
+  getAdminOrganiserFinanceLedger,
+  exportAdminOrganiserFinanceLedgerCsv,
   updateUserStatus,
   updateUserVerification,
+  updateUserLegalIdentity,
 };

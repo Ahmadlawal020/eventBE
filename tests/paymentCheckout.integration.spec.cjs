@@ -544,7 +544,9 @@ test("paid void review requires a settlement hold before approval", async () => 
   await service.reviewVoid(requested.reviewId, oid(), { action: "APPROVE", notes: "Verified external test settlement", settlementReference: "REFUND-TEST-001", confirmRefundSettled: true });
   assert.equal((await UserTicket.findById(issued._id)).status, "CANCELLED");
   assert.equal(await Audit.countDocuments({ targetId: issued._id }), 2);
-  await cancel(); assert.equal(await Refund.countDocuments({ ticketId: issued._id }), 0);
+  await cancel();
+  assert.equal(await Refund.countDocuments({ ticketId: issued._id, status: { $ne: "CONFIRMED_BY_BUYER" } }), 0);
+  assert.equal(await Refund.countDocuments({ ticketId: issued._id }), 1);
 });
 test("review approval fails after ticket use or ownership change", async () => {
   const issued = await issueForLifecycle(), service = require("../services/ticketVoidReview.service");
@@ -702,12 +704,14 @@ test("settled hold can be finalized after event cancellation without duplicate o
   const issued = await issueForLifecycle(), service = require("../services/ticketVoidReview.service");
   const review = await service.requestVoid(issued._id, owner);
   await service.reviewVoid(review.reviewId, oid(), { action: "PREPARE", notes: "Ready to settle refund" });
-  await cancel(); assert.equal(await Refund.countDocuments({ ticketId: issued._id }), 0);
+  await cancel();
+  assert.equal(await Refund.countDocuments({ ticketId: issued._id }), 0);
   await service.reviewVoid(review.reviewId, oid(), { action: "APPROVE", notes: "Verified bank settlement", settlementReference: "BANK-TEST-123", confirmRefundSettled: true });
   assert.equal((await UserTicket.findById(issued._id)).status, "CANCELLED");
   const booking = await EventBooking.findById(issued.bookingId);
   await completePayment(booking.paymentReference, paid(booking.paymentReference, 20000));
-  assert.equal(await Refund.countDocuments({ ticketId: issued._id }), 0);
+  assert.equal(await Refund.countDocuments({ ticketId: issued._id, status: { $ne: "CONFIRMED_BY_BUYER" } }), 0);
+  assert.equal(await Refund.countDocuments({ ticketId: issued._id }), 1);
 });
 test("rejecting unpaid hold after cancellation transfers obligation to cancellation refunds", async () => {
   const issued = await issueForLifecycle(), service = require("../services/ticketVoidReview.service");

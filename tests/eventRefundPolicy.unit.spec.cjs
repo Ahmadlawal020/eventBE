@@ -41,6 +41,7 @@ function harness({ owner = true, permissions = [], missing = false, status = "IN
     if (name.endsWith("/coOrganiserInvitation.schema")) return { findOne: () => ({ lean: async () => ({ permissions }) }) };
     if (name.endsWith("/eventOccurrence.service")) return { occurrenceEnded: () => status === "COMPLETED", changeSchedule: async () => false, occurrenceFilter: () => ({}) };
     if (name.endsWith("/userEventTicket.schema")) return { exists: () => ({ session: async () => null }), distinct: () => ({ session: async () => [] }), updateMany: async () => ({}) };
+    if (name.endsWith("/listingBookingGuard.service")) return { findActiveEventTickets: async () => [], evaluateEventPostBookingEdit: () => ({ blockedReason: null, operationalChanges: [] }), notifyEventHoldersOfDetailsUpdate: async () => {} };
     if (name.endsWith("/refundNotifications.service")) return { queueNotices: async () => {} };
     if (name === "mongoose") return { ...mongoose, connection: { transaction: fn => fn({}) } };
     return {};

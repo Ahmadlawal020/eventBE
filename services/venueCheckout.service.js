@@ -13,7 +13,8 @@ async function reserveVenueCheckout(venueId, expectedUpdatedAt, data) {
     const boundary = new Date(data.bookingUnit === "hour" || data.bookingMode === "REVIEW" ? first.startsAt : first.endsAt);
     const expiresAt = new Date(Math.min(Date.now() + 30 * 60000, +boundary));
     if (expiresAt <= new Date()) throw fail(409, "This booking can no longer be paid for.");
-    const [booking] = await Booking.create([{ ...data, eventCenter: venueId, cancellationPolicy: { maxReschedules: 1, ...venue.cancellationPolicy?.toObject() }, rescheduleCount: 0,
+    const { buildVenueBookingSnapshot } = require("./listingBookingGuard.service");
+    const [booking] = await Booking.create([{ ...data, eventCenter: venueId, venueSnapshot: buildVenueBookingSnapshot(venue), cancellationPolicy: { maxReschedules: 1, ...venue.cancellationPolicy?.toObject() }, rescheduleCount: 0,
       reservationExpiresAt: expiresAt, inventoryReserved: true }], { session });
     const field = data.bookingUnit === "hour" ? "unavailableSlots" : "unavailableDates";
     await Venue.updateOne({ _id: venueId }, { $push: { [`availability.${field}`]: { $each: data.selectedDates.map(d => ({ ...d, type: "BOOKED", bookingId: String(booking._id), pendingCheckout: true })) } } }, { session });

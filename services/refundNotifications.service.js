@@ -4,7 +4,7 @@ const Notification = require("../models/client/notification.schema");
 const User = require("../models/client/user.schema");
 const { sendEmail } = require("./email.service");
 const { generalNotificationTemplate } = require("./notification/emailTemplates");
-const { TYPE_CONFIG, NOTIFICATION_CATEGORIES } = require("../constants/notificationTypes");
+const { TYPE_CONFIG, NOTIFICATION_CATEGORIES, resolveNotificationRole } = require("../constants/notificationTypes");
 
 async function queueNotices(notices, session) {
   if (!notices.length) return;
@@ -30,12 +30,19 @@ async function deliverNotice(notice, token) {
   const filter = { _id: notice._id, lockToken: token };
   const user = await User.findById(notice.recipient).select("firstName email").lean();
   if (!user) throw Object.assign(new Error("Notification recipient no longer exists"), { permanent: true });
+  const targetRole = resolveNotificationRole({
+    type: notice.type,
+    title: notice.title,
+    data: notice.data,
+    targetRole: notice.targetRole,
+  });
   if (!notice.inAppSentAt) {
     await Notification.updateOne({ _id: notice._id }, { $setOnInsert: {
       recipient: notice.recipient, sender: notice.sender, type: notice.type,
       category: TYPE_CONFIG[notice.type]?.category || NOTIFICATION_CATEGORIES.SYSTEM,
+      targetRole,
       title: notice.title, message: notice.message, priority: "urgent",
-      data: { ...notice.data, type: notice.type },
+      data: { ...notice.data, type: notice.type, ...(targetRole ? { targetRole } : {}) },
     } }, { upsert: true, runValidators: true });
     await Outbox.updateOne(filter, { $set: { inAppSentAt: new Date() } });
   }

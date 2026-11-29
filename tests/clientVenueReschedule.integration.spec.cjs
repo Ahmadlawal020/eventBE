@@ -62,17 +62,19 @@ test('client rescheduling quotes, collects and applies exactly one price adjustm
   await assert.rejects(service.prepare(f.id, f.target, new mongoose.Types.ObjectId()), e => e.status === 404);
   assert.equal((await service.submit(f.id, f.target, f.buyer, { reviewToken: review.reviewToken, reason: 'Test' })).completed, true);
  });
- await t.test('expired extra payment returns through provider once and leaves original dates intact', async () => {
+ await t.test('expired extra payment routes to manual settlement without calling provider refund and leaves original dates intact', async () => {
   const f = await fixture(); const { result } = await start(f);
   await Attempt.updateOne({ booking: f.id }, { $set: { reservationExpiresAt: new Date(Date.now() - 1) } });
   const outcome = await service.complete(result.payment.reference, { reference: result.payment.reference, status: 'success', amount: 5500, currency: 'NGN' }, f.buyer);
-  assert.equal(outcome.refundState, 'QUEUED'); const a = await Attempt.findOne({ booking: f.id });
-  const before = refundCalls; await require('../services/venueRefund.service').processVenueRefund(a._id, Attempt); await require('../services/venueRefund.service').processVenueRefund(a._id, Attempt);
-  assert.equal(refundCalls, before + 1); assert.equal((await Attempt.findById(a._id)).refund.state, 'PROCESSED');
+  assert.equal(outcome.completed, false); assert.equal(outcome.manualRefundRequired, true); assert.equal(outcome.refundState, 'MANUAL_REQUIRED');
+  const a = await Attempt.findOne({ booking: f.id });
+  assert.equal(a.paymentResolutionRequired, true); assert.equal(a.status, 'CANCELLED');
+  const before = refundCalls; await require('../services/venueRefund.service').processVenueRefund(a._id, Attempt);
+  assert.equal(refundCalls, before);
   const saved = await Booking.findById(f.id); assert.equal(saved.selectedDates[0].date.toISOString().slice(0,10), day(20)); assert.equal(saved.rescheduleCheckoutId, null);
  });
- await t.test('worker keeps uncertain payments reserved and refunds late success after expiry without a webhook', async () => {
-  const f = await fixture(); const { result } = await start(f);
+ await t.test('worker keeps uncertain payments reserved and flags late success after expiry for manual refund without calling provider refund', async () => {
+  const f = await fixture(); await start(f);
   await Attempt.updateOne({ booking: f.id }, { $set: { reservationExpiresAt: new Date(Date.now() - 1) } });
   const originalVerify = gateway.verifyPayment;
   try {
@@ -85,8 +87,9 @@ test('client rescheduling quotes, collects and applies exactly one price adjustm
    await Attempt.updateOne({ booking: f.id }, { $set: { nextCheckAt: new Date(0) } });
    gateway.verifyPayment = async reference => ({ reference, status: 'success', amount: 5500, currency: 'NGN' });
    const before = refundCalls; await service.reconcile();
-   assert.equal(refundCalls, before + 1);
-   assert.equal((await Attempt.findOne({ booking: f.id })).refund.state, 'PROCESSED');
+   assert.equal(refundCalls, before);
+   const reconciledAttempt = await Attempt.findOne({ booking: f.id });
+   assert.equal(reconciledAttempt.paymentResolutionRequired, true);
    assert.equal((await Booking.findById(f.id)).selectedDates[0].date.toISOString().slice(0,10), day(20));
   } finally { gateway.verifyPayment = originalVerify; }
  });

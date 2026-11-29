@@ -129,8 +129,21 @@ const baseEmailLayout = (title, contentHtml) => `
 </html>
 `;
 
+const escapeHtml = (value) =>
+  String(value ?? "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]);
+
+const formatMoney = (amount, currency = "NGN") => {
+  const value = Number(amount) || 0;
+  try {
+    return new Intl.NumberFormat("en-NG", { style: "currency", currency }).format(value);
+  } catch {
+    return `${currency} ${value.toLocaleString()}`;
+  }
+};
+
 /**
  * Ticket Purchase Confirmation Email
+ * totalAmount is in major units (e.g. naira, not kobo).
  */
 const ticketPurchaseTemplate = ({
   attendeeName,
@@ -139,9 +152,16 @@ const ticketPurchaseTemplate = ({
   venueName,
   ticketCount,
   totalAmount,
+  currency = "NGN",
   bookingReference,
   actionUrl,
 }) => {
+  attendeeName = attendeeName ? escapeHtml(attendeeName) : attendeeName;
+  eventTitle = escapeHtml(eventTitle);
+  eventDate = eventDate ? escapeHtml(eventDate) : eventDate;
+  venueName = venueName ? escapeHtml(venueName) : venueName;
+  bookingReference = bookingReference ? escapeHtml(bookingReference) : bookingReference;
+  actionUrl = actionUrl && /^https?:\/\//i.test(actionUrl) ? escapeHtml(actionUrl) : null;
   const content = `
     <h1 class="h1">Tickets Confirmed! 🎉</h1>
     <p class="text">Hello ${attendeeName || "there"}, your ticket purchase for <strong>${eventTitle}</strong> is confirmed. Your digital ticket is ready in your app.</p>
@@ -157,7 +177,7 @@ const ticketPurchaseTemplate = ({
         <span class="detail-label">Quantity</span>
         <span class="detail-value">${ticketCount} Ticket(s)</span>
       </div>
-      ${totalAmount ? `<div class="detail-row"><span class="detail-label">Total Paid</span><span class="detail-value">₦${Number(totalAmount).toLocaleString()}</span></div>` : ""}
+      ${totalAmount ? `<div class="detail-row"><span class="detail-label">Total Paid</span><span class="detail-value">${escapeHtml(formatMoney(totalAmount, currency))}</span></div>` : ""}
       ${bookingReference ? `<div class="detail-row"><span class="detail-label">Reference</span><span class="detail-value">${bookingReference}</span></div>` : ""}
     </div>
 
@@ -180,6 +200,7 @@ const venueBookingTemplate = ({
   venueName,
   bookingDates,
   totalAmount,
+  currency = "NGN",
   status,
   actionUrl,
   actionText = "View Booking Details",
@@ -195,7 +216,7 @@ const venueBookingTemplate = ({
       </div>
       ${bookingDates ? `<div class="detail-row"><span class="detail-label">Dates</span><span class="detail-value">${bookingDates}</span></div>` : ""}
       ${status ? `<div class="detail-row"><span class="detail-label">Status</span><span class="detail-value">${status}</span></div>` : ""}
-      ${totalAmount ? `<div class="detail-row"><span class="detail-label">Amount</span><span class="detail-value">₦${Number(totalAmount).toLocaleString()}</span></div>` : ""}
+      ${totalAmount ? `<div class="detail-row"><span class="detail-label">Amount</span><span class="detail-value">${escapeHtml(formatMoney(totalAmount, currency))}</span></div>` : ""}
     </div>
 
     ${actionUrl ? `

@@ -11,13 +11,16 @@ const conversationSchema = new mongoose.Schema(
     ],
     contextType: {
       type: String,
-      enum: ["Event", "EventCenter"],
+      enum: ["Event", "EventCenter", "Support"],
       required: true,
     },
     contextId: {
       type: mongoose.Schema.Types.ObjectId,
       refPath: "contextType",
-      required: true,
+      required: function () {
+        return this.contextType !== "Support";
+      },
+      default: null,
     },
     lastMessage: {
       type: mongoose.Schema.Types.ObjectId,

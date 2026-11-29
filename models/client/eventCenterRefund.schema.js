@@ -23,6 +23,7 @@ const eventCenterRefundSchema = new mongoose.Schema({
     accountName: { type: String, trim: true },
     accountNumber: { type: String, trim: true, select: false },
     bankCode: { type: String, trim: true, select: false },
+    bankName: { type: String, trim: true },
   },
   bankDetailsVersion: { type: Number, default: 0, min: 0 },
   // The bankDetails fields stay immutable while this settlement exists.

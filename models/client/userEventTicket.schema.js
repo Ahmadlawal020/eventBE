@@ -102,14 +102,26 @@ const userEventTicketSchema = new Schema(
 
       location: {
         addressString: String,
+        street: String,
+        building: String,
+        area: String,
         city: String,
         state: String,
+        postcode: String,
         country: String,
+        countryCode: String,
         coordinates: {
           latitude: Number,
           longitude: Number,
         },
       },
+      performers: [
+        {
+          _id: false,
+          name: String,
+          role: String,
+        },
+      ],
       schedule: {
         startDate: { type: Date, required: true },
         endDate: { type: Date, required: true },

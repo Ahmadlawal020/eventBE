@@ -7,6 +7,7 @@ const {
   getEventCenterById,
   getMyDraftEventCenters,
   updateEventCenter,
+  getEventCenterRemovalEligibility,
   deleteEventCenter,
   getMyEventCenters,
   getPersonalEventCenterListings,
@@ -40,6 +41,7 @@ router.patch("/:id/images/reorder", verifyJWT, reorderEventCenterImages);
 router.patch("/:id/images/delete", verifyJWT, deleteEventCenterImage);
 
 router.patch("/:id", verifyJWT, require("../../middleware/protectModerationFields"), updateEventCenter);
+router.get("/:id/removal-eligibility", verifyJWT, getEventCenterRemovalEligibility);
 router.delete("/:id", verifyJWT, deleteEventCenter);
 
 // ====================

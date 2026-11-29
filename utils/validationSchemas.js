@@ -6,12 +6,17 @@ const signupSchema = Joi.object({
   email: Joi.string().trim().lowercase().email().required(),
   password: Joi.string().min(6).when('authProvider', { is: 'local', then: Joi.required(), otherwise: Joi.optional() }),
   dob: Joi.date().required(),
-  authProvider: Joi.string().valid('local', 'google').default('local'),
+  authProvider: Joi.string().valid('local', 'google', 'apple').default('local'),
   googleId: Joi.string().when('authProvider', { is: 'google', then: Joi.required(), otherwise: Joi.forbidden() }),
+  appleId: Joi.string().when('authProvider', { is: 'apple', then: Joi.required(), otherwise: Joi.forbidden() }),
   emailVerificationToken: Joi.string().hex().length(64).when('authProvider', { is: 'local', then: Joi.required(), otherwise: Joi.forbidden() }),
   referralCode: Joi.string().trim().max(64).allow('').optional(),
+  marketingOptIn: Joi.boolean().optional(),
   googleSignupToken: Joi.string().when('authProvider', {
     is: 'google', then: Joi.required(), otherwise: Joi.forbidden(),
+  }),
+  appleSignupToken: Joi.string().when('authProvider', {
+    is: 'apple', then: Joi.required(), otherwise: Joi.forbidden(),
   }),
 });
 
@@ -34,6 +39,13 @@ const googleAuthSchema = Joi.object({
   codeVerifier: Joi.string(),
   redirectUri: Joi.string().optional().allow(null, ""),
 }).xor('idToken', 'code').with('code', 'codeVerifier');
+
+const appleAuthSchema = Joi.object({
+  identityToken: Joi.string().required(),
+  firstName: Joi.string().trim().max(50).allow("", null).optional(),
+  surname: Joi.string().trim().max(50).allow("", null).optional(),
+  email: Joi.string().trim().lowercase().email().allow("", null).optional(),
+});
 
 const otpRequestSchema = Joi.object({
   identifier: Joi.string().required(),
@@ -85,6 +97,7 @@ module.exports = {
   checkUserSchema,
   refreshTokenSchema,
   googleAuthSchema,
+  appleAuthSchema,
   otpRequestSchema,
   otpVerifySchema,
   passwordChangeRequestSchema,

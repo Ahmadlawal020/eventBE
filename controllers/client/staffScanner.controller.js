@@ -94,16 +94,31 @@ const verifyTicketStaff = async (req, res) => {
         return res.status(400).json({ success: false, message: "This ticket does not belong to the currently active event." });
       }
 
+      const isWalkIn = Boolean(ticket.walkInBuyer && ticket.guestDetails?.fullName);
+      const guestName = isWalkIn
+        ? ticket.guestDetails.fullName
+        : ticket.owner
+          ? `${ticket.owner.firstName || ""} ${ticket.owner.surname || ""}`.trim() || ticket.guestDetails?.fullName || "Guest"
+          : ticket.guestDetails?.fullName || "Guest";
+      const guestEmail = isWalkIn
+        ? ticket.guestDetails?.email
+        : ticket.owner?.email || ticket.guestDetails?.email;
+      const guestPhone = isWalkIn
+        ? ticket.guestDetails?.phoneNumber
+        : ticket.owner?.phoneNumber || ticket.guestDetails?.phoneNumber;
+
       return res.status(200).json({
         success: true,
         data: {
           ticketNumber: ticket.ticketNumber,
-          ticketName: ticket.ticketName,
-          guestName: ticket.owner ? `${ticket.owner.firstName} ${ticket.owner.surname}` : "Guest",
-          guestEmail: ticket.owner?.email,
-          guestPhone: ticket.owner?.phoneNumber,
+          ticketName: ticket.ticketSnapshot?.name || ticket.ticketName,
+          ticketPerks: ticket.ticketSnapshot?.description || "",
+          additionalInstruction: ticket.ticketSnapshot?.additionalInstruction || "",
+          ticketType: ticket.ticketSnapshot?.ticketType || "",
+          guestName,
+          guestEmail,
+          guestPhone,
           eventTitle: ticket.eventSnapshot?.title || ticket.eventId?.title,
-          price: ticket.ticketSnapshot?.price,
           eventDate: ticket.validSchedule?.from || ticket.eventSnapshot?.schedule?.startDate,
           status: ticket.status,
           eventStatus: ticket.eventId?.status,
@@ -116,7 +131,7 @@ const verifyTicketStaff = async (req, res) => {
     } else if (listingType === "event-center") {
       const ticket = await EventCenterBooking.findOne({ ticketNumber: lookupTicketNumber })
         .populate("buyer", "firstName surname email phoneNumber")
-        .populate("eventCenter", "venueName");
+        .populate("eventCenter", "venueName capacity checkIn checkOut");
 
       if (!ticket) {
         return res.status(404).json({ success: false, message: "Booking pass not found." });
@@ -128,6 +143,10 @@ const verifyTicketStaff = async (req, res) => {
       }
 
       const currentCheckIn = await require("../../services/bookingAttendance.service").currentSessionCheckIn(ticket, listingId);
+      const outstandingBalanceMinor = Math.max(
+        0,
+        Number(ticket.rescheduleSettlement?.outstandingBalanceMinor || 0)
+      );
       return res.status(200).json({
         success: true,
         data: {
@@ -135,15 +154,30 @@ const verifyTicketStaff = async (req, res) => {
           guestName: ticket.buyer ? `${ticket.buyer.firstName} ${ticket.buyer.surname}` : ticket.guestDetails?.fullName || "Guest",
           guestEmail: ticket.buyer?.email || ticket.guestDetails?.email,
           guestPhone: ticket.buyer?.phoneNumber || ticket.guestDetails?.phoneNumber,
-          venueName: ticket.eventCenter?.venueName,
+          venueName: ticket.venueSnapshot?.venueName || ticket.eventCenter?.venueName,
+          liveVenueName: ticket.eventCenter?.venueName || "",
+          bookedCapacity: ticket.venueSnapshot?.capacity?.max ?? ticket.eventCenter?.capacity?.max ?? null,
+          bookedCheckIn: ticket.venueSnapshot?.checkIn || ticket.eventCenter?.checkIn || null,
+          bookedCheckOut: ticket.venueSnapshot?.checkOut || ticket.eventCenter?.checkOut || null,
           duration: ticket.duration,
           bookingUnit: ticket.bookingUnit,
-          totalPrice: ticket.totalPrice,
+          outstandingBalanceMinor,
+          outstandingCurrency: ticket.rescheduleSettlement?.currency || ticket.totalPrice?.currency || "NGN",
           selectedDates: ticket.selectedDates,
           status: ticket.status,
           paymentStatus: ticket.paymentStatus,
           isCheckedIn: currentCheckIn.isCheckedIn,
           checkedInAt: currentCheckIn.checkedInAt,
+          canCheckIn: currentCheckIn.canCheckIn,
+          entryReason: currentCheckIn.entryReason,
+          entryClosed: currentCheckIn.entryClosed,
+          attendanceSummary: currentCheckIn.summary,
+          sessions: currentCheckIn.sessions,
+          refundHold: Boolean(
+            ticket.rescheduleCheckoutId ||
+            ticket.paymentResolutionRequired ||
+            ticket.refund?.state,
+          ),
           type: "EVENT_CENTER"
         }
       });
@@ -223,7 +257,7 @@ const validateTicketStaff = async (req, res) => {
             tierName: existingTicket.ticketName,
             reason: "DUPLICATE_ENTRY",
             req,
-          }).catch(() => {});
+          }).catch(() => { });
           return res.status(409).json({
             success: false,
             message: "⚠️ DUPLICATE ENTRY — This ticket has already been used.",
@@ -246,20 +280,29 @@ const validateTicketStaff = async (req, res) => {
             tierName: existingTicket.ticketName,
             reason: "TICKET_CANCELLED",
             req,
-          }).catch(() => {});
+          }).catch(() => { });
           return res.status(400).json({ success: false, message: "This ticket has been cancelled and cannot be used for entry." });
         }
 
         return res.status(400).json({ success: false, message: `Ticket status: ${existingTicket.status}` });
       }
 
+      const redeemedGuestName =
+        ticket.walkInBuyer && ticket.guestDetails?.fullName
+          ? ticket.guestDetails.fullName
+          : ticket.owner
+            ? `${ticket.owner.firstName || ""} ${ticket.owner.surname || ""}`.trim() || ticket.guestDetails?.fullName || "Guest"
+            : ticket.guestDetails?.fullName || "Guest";
       res.status(200).json({
         success: true,
         message: "✅ Ticket validated — Welcome to the event!",
         data: {
           ticketNumber: ticket.ticketNumber,
-          ticketName: ticket.ticketName,
-          ownerName: ticket.owner ? `${ticket.owner.firstName} ${ticket.owner.surname}` : "Guest",
+          ticketName: ticket.ticketSnapshot?.name || ticket.ticketName,
+          ticketPerks: ticket.ticketSnapshot?.description || "",
+          additionalInstruction: ticket.ticketSnapshot?.additionalInstruction || "",
+          guestName: redeemedGuestName,
+          ownerName: redeemedGuestName,
           eventTitle: ticket.eventSnapshot?.title,
           eventDate: ticket.validSchedule?.from || ticket.eventSnapshot?.schedule?.startDate,
           isCheckedIn: true,
@@ -295,7 +338,7 @@ const validateTicketStaff = async (req, res) => {
         data: {
           ticketNumber: ticket.ticketNumber,
           guestName: ticket.buyer ? `${ticket.buyer.firstName} ${ticket.buyer.surname}` : ticket.guestDetails?.fullName || "Guest",
-          venueName: ticket.eventCenter?.venueName,
+          venueName: ticket.venueSnapshot?.venueName || ticket.eventCenter?.venueName,
           duration: ticket.duration,
           bookingUnit: ticket.bookingUnit,
           selectedDates: ticket.selectedDates,

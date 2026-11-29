@@ -9,12 +9,17 @@ function refundOutcome(refund, booking) {
   if (["pending", "processing"].includes(refund.status)) return "PENDING";
   return "NEEDS_ATTENTION";
 }
-async function processVenueRefund(id, Booking = require("../models/client/eventCenterBooking.schema")) {
+async function processVenueRefund(id, Model = require("../models/client/eventCenterBooking.schema")) {
+  // Never run automatic Paystack refunds on reschedule top-ups or split-payment checkouts.
+  if (Model?.modelName === "VenueRescheduleCheckout") return;
   const token = randomUUID();
-  const booking = await Booking.findOneAndUpdate({
+  const booking = await Model.findOneAndUpdate({
     _id: id, status: "CANCELLED",
+    $and: [
+      { $or: [{ checkoutSubaccount: { $exists: false } }, { checkoutSubaccount: null }, { checkoutSubaccount: "" }] },
+      { $or: [{ "refund.leaseUntil": { $exists: false } }, { "refund.leaseUntil": null }, { "refund.leaseUntil": { $lte: new Date() } }] },
+    ],
     "refund.state": { $in: ["QUEUED", "SUBMITTING", "PENDING", "NEEDS_ATTENTION"] },
-    $or: [{ "refund.leaseUntil": { $exists: false } }, { "refund.leaseUntil": { $lte: new Date() } }],
   }, { $set: { "refund.leaseUntil": new Date(Date.now() + 120000), "refund.leaseToken": token } }, { new: true });
   if (!booking) return;
   const filter = { _id: id, "refund.leaseToken": token };
@@ -24,7 +29,7 @@ async function processVenueRefund(id, Booking = require("../models/client/eventC
     let response;
     if (state === "QUEUED") {
       // Persist intent before the provider call. A crash must never trigger another blind POST.
-      const claimed = await Booking.updateOne({ ...filter, "refund.state": "QUEUED", "refund.leaseUntil": { $gt: new Date() } },
+      const claimed = await Model.updateOne({ ...filter, "refund.state": "QUEUED", "refund.leaseUntil": { $gt: new Date() } },
         { $set: { "refund.state": "SUBMITTING" }, $inc: { "refund.attempts": 1 } });
       if (!claimed.modifiedCount) return;
       state = "SUBMITTING";
@@ -44,7 +49,7 @@ async function processVenueRefund(id, Booking = require("../models/client/eventC
     state = state === "QUEUED" ? "QUEUED" : "NEEDS_ATTENTION";
   }
   await mongoose.connection.transaction(async session => {
-    const result = await Booking.updateOne(filter, {
+    const result = await Model.updateOne(filter, {
       $set: {
         "refund.state": state, "refund.providerId": providerId, "refund.lastError": lastError || "",
         "refund.leaseUntil": new Date(Date.now() + (state === "NEEDS_ATTENTION" ? 15 : 1) * 60000),
@@ -59,15 +64,34 @@ async function processVenueRefund(id, Booking = require("../models/client/eventC
   });
 }
 async function processVenueRefunds() {
-  const due = await Booking.find({
+  // Unaccepted REVIEW venue bookings (100% held in platform escrow without subaccount split)
+  // are refunded automatically via Paystack. All split-payment or accepted bookings are settled manually.
+  const eligibleReviewEscrowFilter = {
+    status: "CANCELLED",
+    bookingMode: "REVIEW",
+    "cancellation.refundMode": { $ne: "DIRECT" },
     "refund.state": { $in: ["QUEUED", "SUBMITTING", "PENDING", "NEEDS_ATTENTION"] },
-    $or: [{ "refund.leaseUntil": { $exists: false } }, { "refund.leaseUntil": { $lte: new Date() } }],
-  }).select("_id").limit(100).lean();
+    $and: [
+      { $or: [{ checkoutSubaccount: { $exists: false } }, { checkoutSubaccount: null }, { checkoutSubaccount: "" }] },
+      { $or: [{ ticketNumber: { $exists: false } }, { ticketNumber: null }, { ticketNumber: "" }] },
+      { $or: [{ "refund.leaseUntil": { $exists: false } }, { "refund.leaseUntil": null }, { "refund.leaseUntil": { $lte: new Date() } }] },
+    ],
+  };
+  const due = await Booking.find(eligibleReviewEscrowFilter).select("_id").limit(100).lean();
   let failed = 0;
   for (const booking of due) {
     try { await processVenueRefund(booking._id); }
     catch (error) { failed++; console.error("[VENUE REFUND]", String(booking._id), error.message); }
   }
-  return { processed: due.length, failed };
+  const awaitingManualRefund = await Booking.countDocuments({
+    paymentResolutionRequired: true,
+    paymentStatus: { $ne: "REFUNDED" },
+    $or: [
+      { bookingMode: { $ne: "REVIEW" } },
+      { checkoutSubaccount: { $exists: true, $nin: [null, ""] } },
+      { "refund.state": "NEEDS_ATTENTION" },
+    ],
+  });
+  return { processed: due.length, failed, awaitingManualRefund };
 }
 module.exports = { processVenueRefund, processVenueRefunds, refundOutcome };

@@ -84,21 +84,37 @@ const dispatchBroadcast = async (req, res) => {
     const users = await User.find(query).select("_id").lean();
     record.recipientCount = users.length;
     await record.save();
+    const targetRole = targetGroup === "organisers" ? "organiser" : "user";
     const result = await notifications.dispatchBulkNotifications({
       recipients: users.map((user) => user._id),
       sender: req.user.id,
       type: notifications.NOTIFICATION_TYPES.ANNOUNCEMENT,
+      targetRole,
       title: record.title,
       message: record.message,
       priority: priority.toLowerCase(),
       channels: ["in_app", "push"],
-      data: { broadcastId: String(record._id) },
+      data: { broadcastId: String(record._id), targetGroup, targetRole },
     });
     record.sentCount = result.inAppCount;
     record.pushCount = result.pushCount;
     record.status = result.inAppCount < users.length ? "PARTIAL" : "COMPLETED";
     record.completedAt = new Date();
     await record.save();
+    await require("../../services/management/adminAudit.service").recordAdminAction({
+      req,
+      action: "BROADCAST_SENT",
+      targetType: "AdminBroadcast",
+      targetId: record._id,
+      metadata: {
+        targetGroup,
+        priority,
+        recipientCount: record.recipientCount,
+        sentCount: record.sentCount,
+        pushCount: record.pushCount,
+        status: record.status,
+      },
+    });
     return res.status(201).json({ success: true, data: resultFor(record) });
   } catch (error) {
     if (record) {

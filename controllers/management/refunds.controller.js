@@ -4,6 +4,7 @@ const {
 const EventBooking = require("../../models/client/eventBooking.schema");
 const EventCenterBooking = require("../../models/client/eventCenterBooking.schema");
 const EventRefund = require("../../models/client/eventRefund.schema");
+const VenueRescheduleCheckout = require("../../models/client/venueRescheduleCheckout.schema");
 const mongoose = require("mongoose");
 const Staff = require("../../models/management/staff.schema");
 const { recordAdminAction } = require("../../services/management/adminAudit.service");
@@ -46,6 +47,7 @@ const getRefunds = async (req, res) => {
         EventRefund.countDocuments(directQuery),
       ]);
       const metrics = await EventRefund.aggregate([
+        { $match: directQuery },
         { $group: {
           _id: "$currency",
           confirmed: { $sum: { $cond: [{ $eq: ["$status", "CONFIRMED_BY_BUYER"] }, 1, 0] } },
@@ -64,13 +66,19 @@ const getRefunds = async (req, res) => {
         metrics: {
           refunded: metrics.reduce((sum, item) => sum + item.confirmed, 0),
           failed: metrics.reduce((sum, item) => sum + item.attention, 0),
-          volume: metrics.reduce((sum, item) => sum + item.volumeMinor, 0),
+          volume: metrics.reduce((sum, item) => sum + item.volumeMinor, 0) / 100,
           currencies: metrics.map((item) => ({ currency: item._id, volume: item.volumeMinor / 100 })),
         },
         pagination: { total, page: pageNumber, limit: limitNumber, pages: Math.ceil(total / limitNumber) },
       }});
     }
-    const query = { $or: [{ paymentStatus: { $in: ["REFUNDED", "FAILED_REFUND"] } }, { "refund.state": { $exists: true } }] };
+    const query = {
+      $or: [
+        { paymentStatus: { $in: ["REFUNDED", "FAILED_REFUND"] } },
+        { "refund.state": { $exists: true, $ne: null } },
+        { paymentResolutionRequired: true },
+      ],
+    };
     if (search) {
       query.paymentReference = new RegExp(
         search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
@@ -133,11 +141,19 @@ const getRefundDetail = async (req, res) => {
 
     if (
       refund &&
-      (["REFUNDED", "FAILED_REFUND"].includes(refund.paymentStatus) || refund.refund?.state)
+      (["REFUNDED", "FAILED_REFUND"].includes(refund.paymentStatus) ||
+        refund.refund?.state ||
+        refund.paymentResolutionRequired)
     ) {
       return res.status(200).json({
         success: true,
-        data: { refund: { ...refund, bookingType: "event" } },
+        data: {
+          refund: {
+            ...refund,
+            bookingType: "event",
+            hasPlatformReceipt: Boolean(refund.paymentResolution?.receipt?.uploadedAt),
+          },
+        },
       });
     }
 
@@ -175,11 +191,44 @@ const getRefundDetail = async (req, res) => {
 
     if (
       refund &&
-      (["REFUNDED", "FAILED_REFUND"].includes(refund.paymentStatus) || refund.refund?.state)
+      (["REFUNDED", "FAILED_REFUND"].includes(refund.paymentStatus) ||
+        refund.refund?.state ||
+        refund.paymentResolutionRequired)
     ) {
       return res.status(200).json({
         success: true,
-        data: { refund: { ...refund, bookingType: "event-center" } },
+        data: {
+          refund: {
+            ...refund,
+            bookingType: "event-center",
+            hasPlatformReceipt: Boolean(refund.paymentResolution?.receipt?.uploadedAt),
+          },
+        },
+      });
+    }
+
+    // Reschedule balance payments appear in the refund ledger, so their
+    // detail view must resolve too.
+    const reschedule = await VenueRescheduleCheckout.findById(id)
+      .populate("buyer", "firstName surname email phoneNumber profilePicture")
+      .populate({
+        path: "eventCenter",
+        select: "venueName status images location createdBy",
+        populate: { path: "createdBy", select: "firstName surname email" },
+      })
+      .populate("booking", "ticketNumber status")
+      .lean();
+    if (reschedule) {
+      return res.status(200).json({
+        success: true,
+        data: {
+          refund: {
+            ...reschedule,
+            bookingType: "event-center",
+            bookingId: reschedule.booking?._id || reschedule.booking || null,
+            hasPlatformReceipt: Boolean(reschedule.paymentResolution?.receipt?.uploadedAt),
+          },
+        },
       });
     }
 
@@ -191,6 +240,72 @@ const getRefundDetail = async (req, res) => {
     res
       .status(500)
       .json({ success: false, message: "Server error fetching refund detail" });
+  }
+};
+
+const getRefundReceipt = async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Invalid refund ID." });
+    }
+    const refund = await EventRefund.findById(req.params.id)
+      .select("+receipt.publicId eventId bookingId")
+      .lean();
+    if (refund) {
+      if (!refund.receipt?.publicId) {
+        return res.status(404).json({ success: false, message: "No proof-of-payment receipt uploaded for this refund." });
+      }
+      const cloudinary = require("../../utils/cloudinary");
+      const url = cloudinary.utils.private_download_url(refund.receipt.publicId, refund.receipt.format, {
+        type: "authenticated",
+        resource_type: "image",
+        attachment: false,
+        expires_at: Math.floor(Date.now() / 1000) + 300,
+      });
+      await recordAdminAction({
+        req,
+        action: "EVENT_REFUND_RECEIPT_VIEWED",
+        targetType: "EventRefund",
+        targetId: refund._id,
+        metadata: { eventId: refund.eventId, bookingId: refund.bookingId },
+      });
+      res.set("Cache-Control", "no-store");
+      return res.json({ success: true, data: { url } });
+    }
+
+    // Fallback: check platform-settled refunds on EventBooking / EventCenterBooking / VenueRescheduleCheckout
+    const { getSignedReceiptUrl } = require("../../services/management/settlementReceipt.service");
+    for (const [Model, targetType] of [
+      [EventBooking, "EventBooking"],
+      [EventCenterBooking, "EventCenterBooking"],
+      [VenueRescheduleCheckout, "VenueRescheduleCheckout"],
+    ]) {
+      const doc = await Model.findById(req.params.id)
+        .select("+paymentResolution.receipt.publicId paymentResolution")
+        .lean();
+      if (doc) {
+        if (!doc.paymentResolution?.receipt?.publicId) {
+          return res.status(404).json({
+            success: false,
+            message: "No manual settlement receipt uploaded for this platform refund.",
+          });
+        }
+        const url = getSignedReceiptUrl(doc.paymentResolution.receipt);
+        await recordAdminAction({
+          req,
+          action: "PLATFORM_REFUND_RECEIPT_VIEWED",
+          targetType,
+          targetId: doc._id,
+        });
+        res.set("Cache-Control", "no-store");
+        return res.json({ success: true, data: { url } });
+      }
+    }
+
+    return res.status(404).json({ success: false, message: "Refund record not found." });
+  } catch (error) {
+    console.error("[ADMIN EVENT REFUND RECEIPT ERROR]", error);
+    return res.status(500).json({ success: false, message: "Could not load refund receipt." });
   }
 };
 
@@ -250,10 +365,19 @@ const resolveDirectRefundCase = async (req, res) => {
   } catch (error) { console.error("[RESOLVE DIRECT REFUND CASE]", error); return res.status(500).json({ success: false, message: "Could not resolve refund case." }); }
 };
 
+const recoverDirectRefundCase = (req, res) =>
+  require("../../services/refundRecovery.service").recoverUnpaidDirectRefund(
+    req,
+    res,
+    "event",
+  );
+
 module.exports = {
   getRefunds,
   getRefundDetail,
+  getRefundReceipt,
   assignDirectRefundCase,
   addDirectRefundCaseNote,
   resolveDirectRefundCase,
+  recoverDirectRefundCase,
 };

@@ -22,9 +22,19 @@ async function changeImages(id, actor, { publicId, toPosition }, remove = false)
     const index = images.findIndex(image => image.publicId === publicId);
     if (index < 0) throw fail(404, "Photo not found in this venue.");
     if (!remove && (!Number.isInteger(toPosition) || toPosition < 0 || toPosition >= images.length)) throw fail(400, "Choose a valid photo position.");
-    if (remove && venue.status === "LISTED") {
-      const settings = await require("./eventCenterSettings.service").getEventCenterSettings();
-      if (images.length <= settings.publishing.minimumImages) throw fail(409, "Add a replacement photo before removing this photo from a published venue.");
+    if (remove) {
+      const { findActiveUpcomingVenueBookings } = require("./listingBookingGuard.service");
+      const activeBookings = await findActiveUpcomingVenueBookings(venue._id, session);
+      if (activeBookings.length > 0) {
+        throw fail(
+          409,
+          "You cannot delete existing venue photos while guests have upcoming bookings. You may still upload additional photos.",
+        );
+      }
+      if (venue.status === "LISTED") {
+        const settings = await require("./eventCenterSettings.service").getEventCenterSettings();
+        if (images.length <= settings.publishing.minimumImages) throw fail(409, "Add a replacement photo before removing this photo from a published venue.");
+      }
     }
     const [image] = images.splice(index, 1);
     if (!remove) images.splice(toPosition, 0, image);

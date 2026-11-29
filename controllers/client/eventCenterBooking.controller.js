@@ -67,11 +67,13 @@ exports.getEventCenterBookings = async (req, res) => {
       query.status = status;
     }
 
-    // Since EventCenterBookings have an array of selectedDates, we filter based on the last date in the array
+    // Filter based on Africa/Lagos calendar day so host timezone never drifts
+    const lagosTodayKey = require("../../services/bookingAttendance.service").dayOf(new Date());
+    const lagosTodayStart = new Date(`${lagosTodayKey}T00:00:00.000Z`);
     if (timeFilter === "upcoming") {
-      query["selectedDates.date"] = { $gte: new Date(new Date().setHours(0, 0, 0, 0)) };
+      query["selectedDates.date"] = { $gte: lagosTodayStart };
     } else if (timeFilter === "past") {
-      query["selectedDates.date"] = { $lt: new Date(new Date().setHours(0, 0, 0, 0)) };
+      query["selectedDates.date"] = { $lt: lagosTodayStart };
     }
 
     const skip = (page - 1) * limit;
@@ -278,10 +280,9 @@ exports.getBookingStats = async (req, res) => {
       return res.status(403).json({ success: false, message: auth.error });
     }
 
-    const startOfDay = new Date();
-    startOfDay.setHours(0, 0, 0, 0);
-    const endOfDay = new Date();
-    endOfDay.setHours(23, 59, 59, 999);
+    const today = require("../../services/bookingAttendance.service").dayOf(new Date());
+    const startOfDay = new Date(`${today}T00:00:00.000Z`);
+    const endOfDay = new Date(`${today}T23:59:59.999Z`);
 
     // Get all bookings that include today in their selected dates
     const todaysBookingsQuery = {
@@ -294,7 +295,6 @@ exports.getBookingStats = async (req, res) => {
 
     const attendanceBookings = await require("../../services/bookingAttendance.service").attendanceForBookings(
       await EventCenterBooking.find(todaysBookingsQuery).lean());
-    const today = require("../../services/bookingAttendance.service").bookingSessions({ bookingUnit: "day", selectedDates: [{ date: new Date() }] })[0].date;
     const checkedInToday = attendanceBookings.filter(b => b.attendance.sessions.some(session => session.date === today && session.status === "ATTENDED")).length;
 
     const totalActiveBookings = await EventCenterBooking.countDocuments({

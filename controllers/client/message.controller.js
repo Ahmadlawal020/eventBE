@@ -55,8 +55,15 @@ const checkCustomerCareAccess = async (userId, listingId, listingType) => {
 
 // 📤 Send Message
 const sendMessage = async (req, res) => {
-  const { content, contextType, contextId, conversationId, recipientId } = req.body;
+  const { content, contextType, contextId, conversationId, recipientId } = req.body || {};
   const senderId = req.user.id;
+
+  if (typeof content !== "string" || !content.trim()) {
+    return res.status(400).json({
+      success: false,
+      message: "Message content is required.",
+    });
+  }
 
   try {
     let conversation;
@@ -67,9 +74,18 @@ const sendMessage = async (req, res) => {
 
     // 1. Get Context and Identify Organiser
     if (conversationId) {
+      if (!mongoose.isValidObjectId(conversationId)) {
+        return res.status(400).json({ success: false, message: "Invalid conversation ID" });
+      }
       conversation = await Conversation.findById(conversationId);
       if (!conversation) {
         return res.status(404).json({ success: false, message: "Conversation not found" });
+      }
+      if (conversation.contextType === "Support") {
+        return res.status(400).json({
+          success: false,
+          message: "Use the support ticket reply endpoint for support conversations.",
+        });
       }
       finalContextType = conversation.contextType;
       finalContextId = conversation.contextId;
@@ -84,6 +100,12 @@ const sendMessage = async (req, res) => {
     if (!context) {
       return res.status(404).json({ success: false, message: "Context listing not found" });
     }
+    if (!conversationId && finalContextType === "EventCenter" && context.archivedAt) {
+      return res.status(409).json({
+        success: false,
+        message: "This event center is no longer accepting new inquiries.",
+      });
+    }
 
     const organiserId = context.createdBy.toString();
 
@@ -91,6 +113,15 @@ const sendMessage = async (req, res) => {
     const isSenderRepresentative = await checkCustomerCareAccess(senderId, finalContextId, finalContextType);
 
     if (conversationId) {
+      const isParticipant = (conversation.participants || []).some(
+        (p) => String(p) === String(senderId),
+      );
+      if (!isParticipant && !isSenderRepresentative) {
+        return res.status(403).json({
+          success: false,
+          message: "Not authorized to send messages in this conversation",
+        });
+      }
       if (isSenderRepresentative) {
         // If host representative replies, recipient is the guest participant
         receiverId = conversation.participants.find(
@@ -211,11 +242,12 @@ const sendMessage = async (req, res) => {
     await context.save();
 
     // 3. Create Message
+    const trimmedContent = content.trim().slice(0, 3000);
     const newMessage = new Message({
       conversationId: conversation._id,
       sender: senderId,
       receiver: receiverId,
-      content: content.trim(),
+      content: trimmedContent,
       contextType: finalContextType,
       contextId: finalContextId,
     });
@@ -236,8 +268,8 @@ const sendMessage = async (req, res) => {
 
     // 5. Dispatch Message Notification (Push & In-App)
     try {
-      const senderUser = await User.findById(senderId).select("firstName surname profilePicture").lean();
-      const senderName = `${senderUser?.firstName || ""} ${senderUser?.surname || ""}`.trim() || "Someone";
+      const senderUser = await User.findById(senderId).select("firstName surname preferredFirstName profilePicture").lean();
+      const senderName = `${senderUser?.preferredFirstName || senderUser?.firstName || ""} ${senderUser?.surname || ""}`.trim() || "Someone";
       const snippet = content.length > 80 ? `${content.substring(0, 80)}...` : content;
 
       const targetRole = isSenderRepresentative ? "user" : "organiser";
@@ -266,8 +298,8 @@ const sendMessage = async (req, res) => {
     }
 
     const populatedMessage = await Message.findById(savedMessage._id)
-      .populate("sender", "firstName surname profilePicture")
-      .populate("receiver", "firstName surname profilePicture")
+      .populate("sender", "firstName surname preferredFirstName profilePicture")
+      .populate("receiver", "firstName surname preferredFirstName profilePicture")
       .lean();
 
     res.status(201).json({
@@ -316,12 +348,13 @@ const getConversations = async (req, res) => {
     const allOrganiserListingIds = [...new Set([...agentListingIds, ...ownedListingIds])];
 
     const conversations = await Conversation.find({
+      contextType: { $in: ["Event", "EventCenter"] },
       $or: [
         { participants: userId },
         { contextId: { $in: allOrganiserListingIds } },
       ],
     })
-      .populate("participants", "firstName surname profilePicture")
+      .populate("participants", "firstName surname preferredFirstName profilePicture")
       .populate({
         path: "lastMessage",
         select: "content createdAt sender read",
@@ -387,11 +420,14 @@ const getMessages = async (req, res) => {
     const isParticipant = (conversation.participants || []).some(
       (p) => p.toString() === userId.toString()
     );
-    const isReaderRepresentative = await checkCustomerCareAccess(
-      userId,
-      conversation.contextId,
-      conversation.contextType
-    );
+    const isSupportConversation = conversation.contextType === "Support";
+    const isReaderRepresentative = isSupportConversation
+      ? false
+      : await checkCustomerCareAccess(
+          userId,
+          conversation.contextId,
+          conversation.contextType
+        );
 
     if (!isParticipant && !isReaderRepresentative) {
       return res.status(403).json({
@@ -405,15 +441,15 @@ const getMessages = async (req, res) => {
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limit)
-        .populate("sender", "firstName surname profilePicture")
-        .populate("receiver", "firstName surname profilePicture")
+        .populate("sender", "firstName surname preferredFirstName profilePicture")
+        .populate("receiver", "firstName surname preferredFirstName profilePicture")
         .lean(),
       Message.countDocuments({ conversationId }),
     ]);
 
     // Mark messages as read
-    if (isReaderRepresentative) {
-      // Mark all incoming guest messages as read
+    if (isReaderRepresentative || isSupportConversation) {
+      // Mark all incoming messages not sent by this user as read
       await Message.updateMany(
         { conversationId, sender: { $ne: userId }, read: false },
         { $set: { read: true } }
@@ -437,7 +473,7 @@ const getMessages = async (req, res) => {
     let contextListing;
     if (conversation.contextType === "Event") {
       contextListing = await Event.findById(conversation.contextId).select("createdBy");
-    } else {
+    } else if (conversation.contextType === "EventCenter") {
       contextListing = await EventCenter.findById(conversation.contextId).select("createdBy");
     }
 
@@ -460,8 +496,254 @@ const getMessages = async (req, res) => {
   }
 };
 
+const createSupportTicket = async (req, res) => {
+  const senderId = req.user.id;
+  const { subject, message, topic, bookingRef } = req.body || {};
+
+  if (
+    typeof subject !== "string" ||
+    !subject.trim() ||
+    typeof message !== "string" ||
+    !message.trim()
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: "Subject and message are required.",
+    });
+  }
+
+  try {
+    const cleanTopic = typeof topic === "string" && topic.trim() ? topic.trim().slice(0, 60) : "booking";
+    const cleanSubject = subject.trim().slice(0, 200);
+    const cleanRef = typeof bookingRef === "string" ? bookingRef.trim().slice(0, 120) : "";
+    const cleanBody = message.trim().slice(0, 3000);
+
+    const formattedContent = [
+      `[${cleanTopic.toUpperCase()}] ${cleanSubject}`,
+      cleanRef ? `Reference: ${cleanRef}` : "",
+      "",
+      cleanBody,
+    ]
+      .filter((line, idx) => idx === 2 || Boolean(line))
+      .join("\n");
+
+    const conversation = await Conversation.create({
+      participants: [senderId],
+      contextType: "Support",
+      contextId: null,
+      isReplied: false,
+    });
+
+    const savedMessage = await Message.create({
+      conversationId: conversation._id,
+      sender: senderId,
+      receiver: null,
+      content: formattedContent,
+      contextType: "Support",
+      contextId: null,
+    });
+
+    conversation.lastMessage = savedMessage._id;
+    await conversation.save();
+
+    const reference = `SUP-${String(conversation._id).slice(-6).toUpperCase()}`;
+    return res.status(201).json({
+      success: true,
+      message: "Support ticket submitted successfully.",
+      data: {
+        reference,
+        conversationId: conversation._id,
+      },
+    });
+  } catch (err) {
+    console.error("[CREATE SUPPORT TICKET ERROR]", err);
+    return res.status(500).json({
+      success: false,
+      message: "Could not submit support ticket.",
+    });
+  }
+};
+
+function parseSupportOpeningTitle(content = "") {
+  const firstLine = String(content || "").split("\n")[0]?.trim() || "";
+  const match = firstLine.match(/^\[([^\]]+)\]\s*(.+)$/);
+  if (match) {
+    return {
+      topic: match[1].trim(),
+      subject: match[2].trim(),
+    };
+  }
+  return {
+    topic: "SUPPORT",
+    subject: firstLine.slice(0, 120) || "Support Inquiry",
+  };
+}
+
+const getSupportTickets = async (req, res) => {
+  const userId = req.user.id;
+  const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+  const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 20));
+  const skip = (page - 1) * limit;
+
+  try {
+    const [conversations, total] = await Promise.all([
+      Conversation.find({
+        participants: userId,
+        contextType: "Support",
+      })
+        .populate({
+          path: "lastMessage",
+          select: "content createdAt sender read",
+        })
+        .sort({ updatedAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+      Conversation.countDocuments({
+        participants: userId,
+        contextType: "Support",
+      }),
+    ]);
+
+    const convIds = conversations.map((c) => c._id);
+    const openingMessages = convIds.length
+      ? await Message.aggregate([
+          { $match: { conversationId: { $in: convIds } } },
+          { $sort: { createdAt: 1 } },
+          {
+            $group: {
+              _id: "$conversationId",
+              firstContent: { $first: "$content" },
+            },
+          },
+        ])
+      : [];
+    const openingByConvId = new Map(
+      openingMessages.map((item) => [String(item._id), item.firstContent || ""])
+    );
+
+    const formatted = conversations.map((conv) => {
+      const openingContent =
+        openingByConvId.get(String(conv._id)) || conv.lastMessage?.content || "";
+      const { topic, subject } = parseSupportOpeningTitle(openingContent);
+      const unreadCount = Number(
+        conv.unreadCount instanceof Map
+          ? conv.unreadCount.get(String(userId)) || 0
+          : conv.unreadCount?.[String(userId)] || 0
+      );
+      return {
+        _id: conv._id,
+        reference: `SUP-${String(conv._id).slice(-6).toUpperCase()}`,
+        topic,
+        subject,
+        isReplied: Boolean(conv.isReplied),
+        unreadCount,
+        lastMessage: conv.lastMessage || null,
+        createdAt: conv.createdAt,
+        updatedAt: conv.updatedAt,
+      };
+    });
+
+    return res.status(200).json({
+      success: true,
+      data: formatted,
+      pagination: {
+        total,
+        page,
+        limit,
+        pages: Math.ceil(total / limit),
+      },
+    });
+  } catch (err) {
+    console.error("[GET SUPPORT TICKETS ERROR]", err);
+    return res.status(500).json({
+      success: false,
+      message: "Could not load support tickets.",
+    });
+  }
+};
+
+const replySupportTicket = async (req, res) => {
+  const senderId = req.user.id;
+  const { conversationId } = req.params;
+  const { content } = req.body || {};
+
+  if (!mongoose.isValidObjectId(conversationId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid support conversation ID.",
+    });
+  }
+  if (typeof content !== "string" || !content.trim()) {
+    return res.status(400).json({
+      success: false,
+      message: "Reply message cannot be empty.",
+    });
+  }
+
+  try {
+    const conversation = await Conversation.findById(conversationId);
+    if (!conversation || conversation.contextType !== "Support") {
+      return res.status(404).json({
+        success: false,
+        message: "Support ticket not found.",
+      });
+    }
+
+    const isParticipant = (conversation.participants || []).some(
+      (p) => String(p) === String(senderId)
+    );
+    if (!isParticipant) {
+      return res.status(403).json({
+        success: false,
+        message: "Not authorized to reply to this support ticket.",
+      });
+    }
+
+    const savedMessage = await Message.create({
+      conversationId: conversation._id,
+      sender: senderId,
+      receiver: null,
+      content: content.trim().slice(0, 3000),
+      contextType: "Support",
+      contextId: null,
+    });
+
+    conversation.lastMessage = savedMessage._id;
+    conversation.isReplied = false;
+
+    const unreadMap =
+      conversation.unreadCount instanceof Map
+        ? conversation.unreadCount
+        : new Map(Object.entries(conversation.unreadCount || {}));
+    unreadMap.set(String(senderId), 0);
+    conversation.unreadCount = unreadMap;
+    await conversation.save();
+
+    const populated = await Message.findById(savedMessage._id)
+      .populate("sender", "firstName surname preferredFirstName profilePicture")
+      .lean();
+
+    return res.status(201).json({
+      success: true,
+      message: "Reply sent to support.",
+      data: populated || savedMessage,
+    });
+  } catch (err) {
+    console.error("[REPLY SUPPORT TICKET ERROR]", err);
+    return res.status(500).json({
+      success: false,
+      message: "Could not send support reply.",
+    });
+  }
+};
+
 module.exports = {
   sendMessage,
+  createSupportTicket,
+  getSupportTickets,
+  replySupportTicket,
+  parseSupportOpeningTitle,
   getConversations,
   getMessages,
 };

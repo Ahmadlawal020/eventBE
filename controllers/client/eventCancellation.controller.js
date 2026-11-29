@@ -17,7 +17,7 @@ async function cancellationPreview(req, res) {
     if (!isOwner(event, req.user.id)) return res.status(403).json({ success: false, message: "Only the original organiser can cancel this event." });
 
     const bookings = await EventBooking.find({ eventId: event._id, paymentStatus: "COMPLETED" })
-      .select("subtotalAmount totalAmount items currency buyer paymentStatus").lean();
+      .select("subtotalAmount totalAmount items currency buyer paymentStatus saleChannel walkInBuyer").lean();
     const paid = bookings.filter((booking) => Number(booking.totalAmount || 0) > 0);
     const tickets = await UserEventTicket.find({ eventId: event._id }).lean();
     const refunds = require("../../services/ticketRefundAllocation.service").cancellationRefunds(paid, tickets, event, new Date());

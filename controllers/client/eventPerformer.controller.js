@@ -36,6 +36,54 @@ async function save(req, res) {
       return Event.findOneAndUpdate(filter, update, { new: true, runValidators: true, session });
     }) : await Event.findOneAndUpdate(filter, update, { new: true, runValidators: true });
     if (!updated) return res.status(404).json({ message: "Performer not found." });
+    if (updated.status !== "IN_PROGRESS") {
+      try {
+        const { recordEventActivity } = require("../../services/recordAudit.service");
+        if (typeof recordEventActivity === "function") {
+          await recordEventActivity({
+            event: updated._id,
+            eventDoc: updated,
+            action: "EVENT_UPDATED",
+            actorId: req.user.id,
+            summary: performerId
+              ? `Updated performer "${performer.name || "lineup"}"`
+              : `Added performer "${performer.name}"`,
+            previousValue: {
+              performers: (event.performers || []).map((p) => p.name).filter(Boolean),
+            },
+            newValue: {
+              performers: (updated.performers || []).map((p) => p.name).filter(Boolean),
+            },
+            req,
+          });
+        }
+      } catch (auditErr) {
+        console.error("[SAVE PERFORMER AUDIT ERROR]", auditErr);
+      }
+    }
+    if (updated.status === "LISTED") {
+      try {
+        const {
+          findActiveEventTickets,
+          notifyEventHoldersOfDetailsUpdate,
+        } = require("../../services/listingBookingGuard.service");
+        const activeTickets = await findActiveEventTickets(updated._id, updated.occurrence || 0);
+        if (activeTickets.length > 0) {
+          await notifyEventHoldersOfDetailsUpdate({
+            event: updated,
+            tickets: activeTickets,
+            changes: [
+              performerId
+                ? "Performer lineup details updated"
+                : `New performer "${performer.name}" added to lineup`,
+            ],
+            actorId: req.user.id,
+          });
+        }
+      } catch (notifyErr) {
+        console.error("[SAVE PERFORMER NOTIFY ERROR]", notifyErr);
+      }
+    }
     return res.status(performerId ? 200 : 201).json({ success: true, data: updated.performers.id(performer._id) });
   } catch (error) {
     if (error.status) return res.status(error.status).json({ message: error.message });

@@ -17,6 +17,7 @@ function venueMoney(bookings, refunds = [], manualBookings = []) {
   for (const b of bookings) {
     const r = row(b.totalPrice?.currency || "NGN");
     if (!["COMPLETED", "REFUNDED", "FAILED_REFUND"].includes(b.paymentStatus)) continue;
+    if (b.paymentResolutionRequired === true || b.status === "PENDING_REVIEW") continue;
     const gross = minor(b.totalPrice.amount);
     r.grossCollections += gross;
     if (b.rescheduleLedger) {
@@ -70,6 +71,7 @@ function venueMoneyBreakdown(bookings = [], refunds = [], manualBookings = [], o
         // Platform collections (organiser's share only, platform fee excluded)
         instantBookingsReceived: 0,
         reviewBookingsReceived: 0,
+        pendingReviewEscrow: 0,
         reschedulePlatformReceived: 0,
         platformTotalReceived: 0,
         // Direct / offline collections (organiser's share only)
@@ -99,9 +101,17 @@ function venueMoneyBreakdown(bookings = [], refunds = [], manualBookings = [], o
   for (const b of bookings) {
     const r = row(b.totalPrice?.currency || "NGN");
     if (!["COMPLETED", "REFUNDED", "FAILED_REFUND"].includes(b.paymentStatus)) continue;
+    if (b.paymentResolutionRequired === true) continue;
     const providerRefunded = b.paymentStatus === "REFUNDED" || b.refund?.state === "PROCESSED";
     const providerRefundPending = !providerRefunded && Boolean(b.refund?.state);
     const baseNet = organiserShareMinor(b);
+
+    if (b.status === "PENDING_REVIEW") {
+      if (!providerRefunded && !providerRefundPending) {
+        r.pendingReviewEscrow += baseNet;
+      }
+      continue;
+    }
 
     // If refunded by provider before payout, it was never settled to organiser
     if (!providerRefunded && !providerRefundPending) {
@@ -191,13 +201,110 @@ function venueMoneyBreakdown(bookings = [], refunds = [], manualBookings = [], o
   });
 }
 
+function venuePeriodMoney(bookings = [], refunds = [], manualBookings = [], operations = [], start, end = new Date()) {
+  const inPeriod = (value) => {
+    if (!value) return false;
+    const t = new Date(value).getTime();
+    return Number.isFinite(t) && t >= start.getTime() && t <= end.getTime();
+  };
+  const opsByBookingId = new Map((operations || []).map((o) => [String(o.bookingId), o]));
+  const rows = new Map();
+  const row = (currency) => {
+    if (!rows.has(currency)) {
+      rows.set(currency, {
+        currency,
+        grossCollections: 0,
+        fees: 0,
+        refundsSent: 0,
+        refundsConfirmed: 0,
+        refundLiability: 0,
+        netReceipts: 0,
+      });
+    }
+    return rows.get(currency);
+  };
+
+  for (const b of bookings) {
+    if (!["COMPLETED", "REFUNDED", "FAILED_REFUND"].includes(b.paymentStatus)) continue;
+    if (b.paymentResolutionRequired === true || b.status === "PENDING_REVIEW") continue;
+    const providerRefunded = b.paymentStatus === "REFUNDED" || b.refund?.state === "PROCESSED";
+    const providerRefundPending = !providerRefunded && Boolean(b.refund?.state);
+    if (providerRefunded || providerRefundPending) continue;
+    const r = row(b.totalPrice?.currency || "NGN");
+    const gross = minor(b.totalPrice?.amount);
+    const collectedAt = b.referralPaymentAt || b.createdAt;
+    if (inPeriod(collectedAt)) {
+      r.grossCollections += gross;
+      r.fees += minor(b.platformFeeAmount);
+    }
+    const ledger = b.rescheduleLedger || opsByBookingId.get(String(b._id));
+    if (ledger?.rescheduleAdjustment) {
+      for (const p of ledger.payments || []) {
+        if (!inPeriod(p.at || ledger.updatedAt)) continue;
+        if (p.kind === "PAYMENT") {
+          r.grossCollections += p.amountMinor || 0;
+          r.fees += p.platformFeeMinor || 0;
+        } else if (p.kind === "REFUND") {
+          r.refundsSent += p.amountMinor || 0;
+        }
+      }
+      for (const f of ledger.refunds || []) {
+        if (f.status === "CONFIRMED" && inPeriod(f.confirmedAt || f.sentAt)) {
+          r.refundsConfirmed += f.amountMinor || 0;
+        }
+      }
+    }
+  }
+
+  for (const f of refunds) {
+    const r = row(f.currency || "NGN");
+    if (Array.isArray(f.installments) && f.installments.length > 0) {
+      for (const inst of f.installments) {
+        if (inPeriod(inst.sentAt)) r.refundsSent += inst.amountMinor || 0;
+        if (inPeriod(inst.confirmedAt)) r.refundsConfirmed += inst.amountMinor || 0;
+      }
+    } else {
+      const sent = f.sentMinor ?? (f.markedPaidAt || f.status === "CONFIRMED_BY_BUYER" ? f.amountMinor : 0);
+      if (sent > 0 && inPeriod(f.markedPaidAt || f.confirmedAt)) r.refundsSent += sent;
+      const confirmed = f.confirmedMinor ?? (f.status === "CONFIRMED_BY_BUYER" ? f.amountMinor : 0);
+      if (confirmed > 0 && inPeriod(f.confirmedAt || f.markedPaidAt)) r.refundsConfirmed += confirmed;
+    }
+  }
+
+  for (const b of manualBookings) {
+    const r = row(b.totalPrice?.currency || "NGN");
+    const record = opsByBookingId.get(String(b._id || b.bookingId));
+    const opening = record?.openingPaidMinor ?? (b.paymentStatus === "COMPLETED" ? minor(b.totalPrice?.amount) : minor(b.depositAmount));
+    if (opening > 0 && inPeriod(b.createdAt || record?.createdAt)) {
+      r.grossCollections += opening;
+    }
+    for (const p of record?.payments || []) {
+      if (!inPeriod(p.at || record?.updatedAt)) continue;
+      if (p.kind === "PAYMENT") r.grossCollections += p.amountMinor || 0;
+      if (p.kind === "REFUND") r.refundsSent += p.amountMinor || 0;
+    }
+    for (const f of record?.refunds || []) {
+      if (f.status === "CONFIRMED" && inPeriod(f.confirmedAt || f.sentAt)) {
+        r.refundsConfirmed += f.amountMinor || 0;
+      }
+    }
+  }
+
+  return [...rows.values()].map((r) => {
+    r.netReceipts = r.grossCollections - r.fees - r.refundsSent;
+    return Object.fromEntries(
+      Object.entries(r).map(([k, v]) => [k, typeof v === "number" ? v / 100 : v]),
+    );
+  });
+}
+
 async function loadVenueMoney(venueIds, manualBookings = []) {
   const ids = venueIds.map(String);
   const [bookings, refunds, allOperations] = await Promise.all([
     require("../models/client/eventCenterBooking.schema").find({ eventCenter: { $in: venueIds } })
-      .select("eventCenter bookingUnit bookingMode totalPrice subtotalPrice organiserPayoutAmount paymentStatus platformFeeAmount refund createdAt status").lean(),
+      .select("eventCenter bookingUnit bookingMode totalPrice subtotalPrice organiserPayoutAmount paymentStatus paymentResolutionRequired platformFeeAmount refund cancellation referralPaymentAt createdAt updatedAt status").lean(),
     require("../models/client/eventCenterRefund.schema").find({ eventCenterId: { $in: venueIds } })
-      .select("eventCenterId bookingId amountMinor currency markedPaidAt status sentMinor confirmedMinor").lean(),
+      .select("eventCenterId bookingId amountMinor currency markedPaidAt confirmedAt status sentMinor confirmedMinor installments").lean(),
     require("../models/client/bookingOperations.schema").find({ eventCenter: { $in: venueIds } }).lean(),
   ]);
   const adjustments = allOperations.filter((op) => op.rescheduleAdjustment);
@@ -213,12 +320,8 @@ async function loadVenueMoney(venueIds, manualBookings = []) {
     const values = venueMoney(subset, refunds.filter(r => bookingIds.has(String(r.bookingId))), manual.filter(b => b.bookingUnit === unit));
     return { _id: unit, revenue: values.reduce((sum, r) => sum + r.netReceipts, 0), currencies: values };
   });
-  const period = (start, end = new Date()) => {
-    const inPeriod = value => value && new Date(value) >= start && new Date(value) <= end;
-    const selected = bookings.filter(b => inPeriod(b.createdAt));
-    const bookingIds = new Set(selected.map(b => String(b._id)));
-    return venueMoney(selected, refunds.filter(r => bookingIds.has(String(r.bookingId))), manual.filter(b => inPeriod(b.createdAt)));
-  };
-  return { currencies, breakdown, allOperations, perVenue, byUnit, period };
+  const period = (start, end = new Date()) =>
+    venuePeriodMoney(bookings, refunds, manual, allOperations, start, end);
+  return { currencies, breakdown, allOperations, perVenue, byUnit, period, bookings, refunds };
 }
-module.exports = { manualMoney, venueMoney, venueMoneyBreakdown, loadVenueMoney };
+module.exports = { manualMoney, venueMoney, venueMoneyBreakdown, venuePeriodMoney, loadVenueMoney };

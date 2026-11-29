@@ -9,6 +9,7 @@ const {
   checkUserSchema,
   refreshTokenSchema,
   googleAuthSchema,
+  appleAuthSchema,
   otpRequestSchema,
   otpVerifySchema,
   passwordChangeRequestSchema,
@@ -22,6 +23,7 @@ const {
   handleLogout,
   handleRefreshToken,
   handleGoogleAuth,
+  handleAppleAuth,
   handleRequestOTP,
   handleVerifyOTP,
   handleRequestPasswordOTP,
@@ -43,8 +45,9 @@ router.post("/logout", handleLogout);
 // 🔄 Refresh token
 router.post("/refresh", validateRequest(refreshTokenSchema), handleRefreshToken);
 
-// 🌐 Google Auth
+// 🌐 Google & Apple Auth
 router.post("/google", limits.login, validateRequest(googleAuthSchema), handleGoogleAuth);
+router.post("/apple", limits.login, validateRequest(appleAuthSchema), handleAppleAuth);
 
 // 📧 Request OTP
 router.post("/otp/request", limits.otpSend, validateRequest(otpRequestSchema), handleRequestOTP);

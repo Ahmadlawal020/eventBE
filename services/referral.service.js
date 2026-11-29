@@ -1,6 +1,7 @@
 const mongoose = require("mongoose");
 const User = require("../models/client/user.schema");
 const ReferralEarning = require("../models/client/referralEarning.schema");
+const ReferralPayout = require("../models/client/referralPayout.schema");
 const Event = require("../models/client/event.schema");
 const EventCenter = require("../models/client/eventCenter.schema");
 const EventBooking = require("../models/client/eventBooking.schema");
@@ -215,13 +216,37 @@ const getReferralStats = async (userId) => {
     },
   ]);
 
-  const totalEarned = earningsAgg[0]?.totalEarned ?? 0;
-  const ticketEarnings = earningsAgg[0]?.ticketEarnings ?? 0;
-  const venueEarnings = earningsAgg[0]?.venueEarnings ?? 0;
-  const pendingEarnings = earningsAgg[0]?.pendingEarnings ?? 0;
-  const paidOut = 0; // Payout disbursement tracking
-  const availableBalance = Math.max(0, totalEarned - paidOut);
+  const totalEarned = Math.round((earningsAgg[0]?.totalEarned ?? 0) * 100) / 100;
+  const ticketEarnings = Math.round((earningsAgg[0]?.ticketEarnings ?? 0) * 100) / 100;
+  const venueEarnings = Math.round((earningsAgg[0]?.venueEarnings ?? 0) * 100) / 100;
+  const pendingEarnings = Math.round((earningsAgg[0]?.pendingEarnings ?? 0) * 100) / 100;
   const totalTransactions = earningsAgg[0]?.totalTransactions ?? 0;
+
+  const [payoutAgg, payoutDocs] = await Promise.all([
+    ReferralPayout.aggregate([
+      { $match: { referrer: new mongoose.Types.ObjectId(userId) } },
+      {
+        $group: {
+          _id: null,
+          paidOut: {
+            $sum: { $cond: [{ $eq: ["$status", "PAID"] }, "$amount", 0] },
+          },
+          requestedAmount: {
+            $sum: { $cond: [{ $eq: ["$status", "REQUESTED"] }, "$amount", 0] },
+          },
+        },
+      },
+    ]),
+    ReferralPayout.find({ referrer: userId })
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .lean(),
+  ]);
+
+  const paidOut = Math.round((payoutAgg[0]?.paidOut ?? 0) * 100) / 100;
+  const requestedPayouts = Math.round((payoutAgg[0]?.requestedAmount ?? 0) * 100) / 100;
+  const availableBalance = Math.max(0, Math.round((totalEarned - paidOut - requestedPayouts) * 100) / 100);
+  const unpaidBalance = Math.max(0, Math.round((totalEarned - paidOut) * 100) / 100);
 
   // 3. Fetch earnings breakdown per referred user
   const userEarningsMap = {};
@@ -295,7 +320,37 @@ const getReferralStats = async (userId) => {
     };
   });
 
-  const payoutMethod = (user.bankDetails && user.vendorAccountCode) ? user.bankDetails : null;
+  const payoutMethod = user.bankDetails?.accountNumber ? user.bankDetails : null;
+
+  const payouts = payoutDocs.map((p) => ({
+    id: String(p._id),
+    title:
+      p.status === "PAID"
+        ? "Referral Commission Payout"
+        : p.status === "REJECTED"
+          ? "Declined Payout Request"
+          : "Referral Payout Request",
+    category: "REFERRAL_PAYOUT",
+    date: p.paidAt || p.createdAt,
+    createdAt: p.createdAt,
+    paidAt: p.paidAt,
+    amount: p.amount,
+    currency: p.currency || "NGN",
+    type: "out",
+    status:
+      p.status === "PAID"
+        ? "COMPLETED"
+        : p.status === "REQUESTED"
+          ? "PENDING"
+          : "REJECTED",
+    rawStatus: p.status,
+    reference: p.settlementReference || `REFPAY-${String(p._id).slice(-6).toUpperCase()}`,
+    notes: p.notes || "",
+    bankDetails: p.bankDetails || null,
+    hasReceipt: Boolean(p.receipt?.uploadedAt),
+    receiptUploadedAt: p.receipt?.uploadedAt || null,
+    supportFlag: p.supportFlag || null,
+  }));
 
   return {
     referralCode,
@@ -313,6 +368,10 @@ const getReferralStats = async (userId) => {
       formattedPendingEarnings: `₦${pendingEarnings.toLocaleString()}`,
       paidOut,
       formattedPaidOut: `₦${paidOut.toLocaleString()}`,
+      requestedPayouts,
+      formattedRequestedPayouts: `₦${requestedPayouts.toLocaleString()}`,
+      unpaidBalance,
+      formattedUnpaidBalance: `₦${unpaidBalance.toLocaleString()}`,
       availableBalance,
       formattedAvailableBalance: `₦${availableBalance.toLocaleString()}`,
       totalReferrals,
@@ -320,6 +379,7 @@ const getReferralStats = async (userId) => {
       totalTransactions,
     },
     payoutMethod,
+    payouts,
     programSettings: {
       commissionPercentage: commissionPercent,
       durationDays,
@@ -409,6 +469,125 @@ const applyReferralCode = async (userId, rawCode) => {
   };
 };
 
+const requestReferralPayout = async (userId, { amount, notes } = {}) => {
+  const user = await User.findById(userId).select("firstName surname email bankDetails isActive").lean();
+  if (!user || user.isActive === false) {
+    throw Object.assign(new Error("Account is not eligible for payout requests."), { statusCode: 403 });
+  }
+  if (!user.bankDetails?.accountNumber || !user.bankDetails?.bankCode) {
+    throw Object.assign(
+      new Error("Please connect your payout bank account first before requesting a referral payout."),
+      { statusCode: 400 },
+    );
+  }
+
+  const referrerObjectId = new mongoose.Types.ObjectId(userId);
+  const [earnAgg, payoutAgg] = await Promise.all([
+    ReferralEarning.aggregate([
+      { $match: { referrer: referrerObjectId, status: "COMPLETED" } },
+      { $group: { _id: null, totalEarned: { $sum: "$commissionAmount" } } },
+    ]),
+    ReferralPayout.aggregate([
+      { $match: { referrer: referrerObjectId, status: { $in: ["PAID", "REQUESTED"] } } },
+      { $group: { _id: null, reserved: { $sum: "$amount" } } },
+    ]),
+  ]);
+
+  const totalEarned = Math.round((earnAgg[0]?.totalEarned ?? 0) * 100) / 100;
+  const reserved = Math.round((payoutAgg[0]?.reserved ?? 0) * 100) / 100;
+  const available = Math.max(0, Math.round((totalEarned - reserved) * 100) / 100);
+
+  if (available <= 0) {
+    throw Object.assign(new Error("You have no available referral balance to withdraw right now."), {
+      statusCode: 409,
+    });
+  }
+
+  const requestedAmount =
+    amount === undefined || amount === null || amount === ""
+      ? available
+      : Math.round(Number(amount) * 100) / 100;
+
+  if (!Number.isFinite(requestedAmount) || requestedAmount <= 0) {
+    throw Object.assign(new Error("Enter a valid payout amount greater than zero."), { statusCode: 400 });
+  }
+  if (requestedAmount > available) {
+    throw Object.assign(
+      new Error(`Requested amount (NGN ${requestedAmount.toLocaleString()}) exceeds your available referral balance (NGN ${available.toLocaleString()}).`),
+      { statusCode: 409 },
+    );
+  }
+
+  const created = await ReferralPayout.create({
+    referrer: referrerObjectId,
+    amount: requestedAmount,
+    currency: "NGN",
+    status: "REQUESTED",
+    requestedByRole: "USER",
+    bankDetails: {
+      bankName: user.bankDetails.bankName || "",
+      bankCode: user.bankDetails.bankCode || "",
+      accountName: user.bankDetails.accountName || "",
+      accountNumber: user.bankDetails.accountNumber || "",
+    },
+    notes: typeof notes === "string" ? notes.trim().slice(0, 500) : "",
+  });
+
+  return created;
+};
+
+const getUserReferralPayoutReceipt = async (userId, payoutId) => {
+  if (!mongoose.isValidObjectId(payoutId)) {
+    throw Object.assign(new Error("Invalid payout ID."), { statusCode: 400 });
+  }
+  const payout = await ReferralPayout.findOne({
+    _id: payoutId,
+    referrer: userId,
+  })
+    .select("+receipt.publicId")
+    .lean();
+  if (!payout) {
+    throw Object.assign(new Error("Referral payout record not found."), { statusCode: 404 });
+  }
+  if (!payout.receipt?.publicId) {
+    throw Object.assign(new Error("No payment receipt has been uploaded for this payout yet."), {
+      statusCode: 404,
+    });
+  }
+  const { getSignedReceiptUrl } = require("./management/settlementReceipt.service");
+  return {
+    url: getSignedReceiptUrl(payout.receipt),
+    uploadedAt: payout.receipt.uploadedAt,
+    settlementReference: payout.settlementReference || "",
+    amount: payout.amount,
+    currency: payout.currency || "NGN",
+  };
+};
+
+const flagReferralPayoutIssue = async (userId, payoutId, message) => {
+  if (!mongoose.isValidObjectId(payoutId)) {
+    throw Object.assign(new Error("Invalid payout ID."), { statusCode: 400 });
+  }
+  const trimmed = typeof message === "string" ? message.trim() : "";
+  if (trimmed.length < 5 || trimmed.length > 1000) {
+    throw Object.assign(new Error("Describe the issue in 5 to 1000 characters."), { statusCode: 400 });
+  }
+  const payout = await ReferralPayout.findOne({ _id: payoutId, referrer: userId });
+  if (!payout) {
+    throw Object.assign(new Error("Referral payout record not found."), { statusCode: 404 });
+  }
+  payout.supportFlag = {
+    isOpen: true,
+    message: trimmed,
+    flaggedAt: new Date(),
+    resolvedAt: null,
+    resolvedBy: null,
+    resolution: "",
+  };
+  await payout.save();
+  return payout;
+};
+
 module.exports = {
   ensureUserReferralCode,
   calculateAffiliateReward,
@@ -416,4 +595,7 @@ module.exports = {
   recordBookingReferral,
   getReferralStats,
   applyReferralCode,
+  requestReferralPayout,
+  getUserReferralPayoutReceipt,
+  flagReferralPayoutIssue,
 };

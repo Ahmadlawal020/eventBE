@@ -28,39 +28,55 @@ function buildUnifiedLedgerEntries({
 }) {
   const entries = [];
   const opsByBookingId = new Map(operations.map((o) => [String(o.bookingId), o]));
+  const eventRefundBookingIds = new Set(
+    (eventRefunds || []).map((r) => String(r.bookingId || "")).filter(Boolean),
+  );
 
   // 1. Event Ticket Sales (Online, Manual/Door, Comp)
   for (const t of eventBookings) {
-    const eventTitle = eventMap.get(String(t.eventId)) || "Event";
+    const eventTitle = eventMap.get(String(t.eventId?._id || t.eventId)) || t.eventId?.title || "Event";
     const channel = t.saleChannel || "ONLINE";
+    const isComp = channel === "COMP";
     const totalTicketsCount = (t.items || []).reduce((sum, item) => sum + (item.quantity || 1), 0);
-    const netAmount = (t.organiserPayoutAmount ?? t.subtotalAmount ?? t.totalAmount ?? 0) / 100;
-    const grossAmount = (t.subtotalAmount ?? t.totalAmount ?? 0) / 100;
-    const feeAmount =
-      (t.organiserFeeAmount != null
-        ? t.organiserFeeAmount
-        : t.platformFeeAmount ?? 0) / 100;
+    const netAmount = isComp
+      ? 0
+      : (t.organiserPayoutAmount ?? t.subtotalAmount ?? t.totalAmount ?? 0) / 100;
+    const grossAmount = isComp ? 0 : (t.subtotalAmount ?? t.totalAmount ?? 0) / 100;
+    const feeAmount = isComp
+      ? 0
+      : (t.organiserFeeAmount != null
+          ? t.organiserFeeAmount
+          : t.platformFeeAmount ?? 0) / 100;
     const labelPrefix =
-      channel === "COMP" ? "Comp Ticket" : channel === "MANUAL" ? "Door / Manual Ticket" : "Ticket";
+      isComp ? "Comp Ticket" : channel === "MANUAL" ? "Door / Manual Ticket" : "Ticket";
+    const settledBeforeEventCancel =
+      t.status === "CANCELLED" &&
+      t.paymentStatus === "COMPLETED" &&
+      !t.paymentResolutionRequired &&
+      (Boolean(t._hasRefundRecord) || eventRefundBookingIds.has(String(t._id)));
     entries.push({
       id: String(t._id),
       title: `${labelPrefix} - ${eventTitle}`,
-      listingId: String(t.eventId || ""),
+      listingId: String(t.eventId?._id || t.eventId || ""),
       listingType: "Event",
       listingTitle: eventTitle,
       category: "TICKET_SALE",
       subCategory:
-        channel === "COMP" ? "COMP_TICKET" : channel === "MANUAL" ? "MANUAL_TICKET" : "ONLINE_TICKET",
+        isComp ? "COMP_TICKET" : channel === "MANUAL" ? "MANUAL_TICKET" : "ONLINE_TICKET",
       date: t.referralPaymentAt || t.createdAt,
       amount: netAmount,
       grossAmount,
       platformFee: feeAmount,
       currency: t.currency || "NGN",
       type: "in",
-      paymentMethod: t.paymentMethod || "PAYSTACK",
+      paymentMethod: isComp ? "COMP" : t.paymentMethod || "PAYSTACK",
       status: t.paymentResolutionRequired
         ? "UNDER_REVIEW"
-        : t.paymentStatus || "COMPLETED",
+        : settledBeforeEventCancel
+          ? "COMPLETED"
+          : t.status === "CANCELLED"
+            ? "CANCELLED"
+            : t.paymentStatus || "COMPLETED",
       reference: t.paymentReference || t.paystackReference || `TCK_${String(t._id).slice(-6)}`,
       customerName:
         t.guestDetails?.fullName ||
@@ -69,7 +85,9 @@ function buildUnifiedLedgerEntries({
       customerEmail: t.guestDetails?.email || t.buyer?.email || "",
       ticketCount: totalTicketsCount,
       items: t.items || [],
-      notes: t.notes || "",
+      notes: settledBeforeEventCancel
+        ? [t.notes, "Event later cancelled; direct refund tracked separately"].filter(Boolean).join(" • ")
+        : t.notes || "",
     });
   }
 
@@ -340,13 +358,14 @@ function buildUnifiedLedgerEntries({
             : "PENDING";
       entries.push({
         id: `payout-${p._id}`,
+        payoutId: String(p._id),
         title: `Bank Payout - ${vName}`,
         listingId: String(p.booking?.eventCenter?._id || ""),
         listingType: "EventCenter",
         listingTitle: vName,
         category: "VENUE_PAYOUT",
         subCategory: "BANK_PAYOUT",
-        date: p.updatedAt || p.createdAt,
+        date: p.settledAt || p.updatedAt || p.createdAt,
         amount: (p.amountMinor || 0) / 100,
         grossAmount: (p.amountMinor || 0) / 100,
         platformFee: 0,
@@ -355,10 +374,11 @@ function buildUnifiedLedgerEntries({
         paymentMethod: "BANK_TRANSFER",
         status: normalizedStatus,
         rawStatus: p.status,
-        reference: p.reference || `PAY_${String(p._id).slice(-6)}`,
+        reference: p.settlementReference || p.reference || `PAY_${String(p._id).slice(-6)}`,
+        hasReceipt: Boolean(p.receipt?.uploadedAt),
         customerName: "",
         customerEmail: "",
-        notes: "",
+        notes: p.notes || "",
       });
     }
   }
@@ -555,7 +575,7 @@ function buildAnnualTaxSummary({
     if (isValidDate(e.date)) years.add(new Date(e.date).getUTCFullYear());
   }
   for (const p of payouts) {
-    const dt = p.updatedAt || p.createdAt;
+    const dt = p.settledAt || p.updatedAt || p.createdAt;
     if (isValidDate(dt)) years.add(new Date(dt).getUTCFullYear());
   }
 
@@ -595,7 +615,7 @@ function buildAnnualTaxSummary({
 
     for (const item of entries) {
       if (!inYear(item.date)) continue;
-      if (item.category === "VENUE_PAYOUT") continue;
+      if (item.category === "VENUE_PAYOUT" || item.subCategory === "COMP_TICKET") continue;
       const status = String(item.status || "").toUpperCase();
       const row = get(item.currency || "NGN");
 
@@ -627,7 +647,7 @@ function buildAnnualTaxSummary({
 
     for (const p of payouts) {
       if (p.status !== "SUCCESS") continue;
-      if (!inYear(p.updatedAt || p.createdAt)) continue;
+      if (!inYear(p.settledAt || p.updatedAt || p.createdAt)) continue;
       const row = get(p.currency || "NGN");
       row.payoutsSettled += (p.amountMinor || 0) / 100;
     }
@@ -782,7 +802,7 @@ function generateTaxStatementPDF({ statement, organiserName, organiserEmail, ent
         ["Net Earnings Before Operating Expenses", fmt(currRow.netEarningsBeforeExpenses, currRow.currency)],
         ["Less: Logged Operating Expenses", `-${fmt(currRow.totalExpenses, currRow.currency)}`],
         ["Estimated Net Taxable Income (P&L)", fmt(currRow.netTaxableIncome, currRow.currency), true],
-        ["Bank Payouts Settled via Gateway", fmt(currRow.payoutsSettled, currRow.currency)],
+        ["Venue Bank Payouts Settled", fmt(currRow.payoutsSettled, currRow.currency)],
         ["Total Recorded Ledger Entries", String(currRow.transactionCount || 0)],
       ];
 

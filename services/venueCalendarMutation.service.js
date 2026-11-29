@@ -152,10 +152,30 @@ async function syncManualBookings(previous, candidate, actor, session, options =
   }
 }
 async function commitVenueUpdate(id, patch, expectedUpdatedAt, actor, options = {}) {
-  return mongoose.connection.transaction(async session => {
+  let postCommitNotify = null;
+  const committed = await mongoose.connection.transaction(async session => {
     const previous = await Venue.findById(id).session(session).lean();
     if (!previous || +new Date(previous.updatedAt) !== +new Date(expectedUpdatedAt)) throw fail(409, "The venue changed. Refresh and try again.");
     const candidate = { ...previous, ...patch };
+    const {
+      findActiveUpcomingVenueBookings,
+      evaluateVenuePostBookingEdit,
+    } = require("./listingBookingGuard.service");
+    const activeBookings = await findActiveUpcomingVenueBookings(id, session);
+    if (activeBookings.length > 0) {
+      const guardResult = evaluateVenuePostBookingEdit(previous, candidate, Object.keys(patch));
+      if (guardResult.blockedReason) {
+        throw Object.assign(fail(409, guardResult.blockedReason), {
+          code: guardResult.code || "ACTIVE_BOOKINGS_LOCK",
+        });
+      }
+      if (guardResult.operationalChanges.length > 0) {
+        postCommitNotify = {
+          bookings: activeBookings,
+          changes: guardResult.operationalChanges,
+        };
+      }
+    }
     if (patch.images) await require("./venueMedia.service").attachVenueMedia(patch.images, previous, id, actor, session);
     if (patch.availability || patch.basePrice) {
       candidate.availability = { ...previous.availability, ...(patch.availability || {}) };
@@ -300,12 +320,25 @@ async function commitVenueUpdate(id, patch, expectedUpdatedAt, actor, options = 
           !["availability", "priceHistory", "basePrice", "weekendPrice", "cancellationPolicy", "status"].includes(k)
       );
       if (nonCalendarKeys.length > 0) {
+        const beforeSnap = {};
+        const afterSnap = {};
+        for (const field of nonCalendarKeys) {
+          if (field === "images") {
+            beforeSnap.imageCount = (previous.images || []).length;
+            afterSnap.imageCount = (updated.images || []).length;
+          } else {
+            beforeSnap[field] = previous[field];
+            afterSnap[field] = updated[field];
+          }
+        }
         await recordVenueActivity({
           eventCenter: updated._id,
           venueDoc: updated,
           action: "VENUE_UPDATED",
           actorId: actor,
           summary: `Updated "${updated.venueName}" (${nonCalendarKeys.slice(0, 4).join(", ")})`,
+          previousValue: beforeSnap,
+          newValue: afterSnap,
           metadata: { fields: nonCalendarKeys },
           session,
         });
@@ -314,5 +347,21 @@ async function commitVenueUpdate(id, patch, expectedUpdatedAt, actor, options = 
 
     return updated;
   });
+
+  if (committed && postCommitNotify?.changes?.length) {
+    try {
+      const { notifyVenueBuyersOfListingUpdate } = require("./listingBookingGuard.service");
+      await notifyVenueBuyersOfListingUpdate({
+        venue: committed,
+        bookings: postCommitNotify.bookings,
+        changes: postCommitNotify.changes,
+        actorId: actor,
+      });
+    } catch (notifyErr) {
+      console.error("[VENUE UPDATE BUYER NOTIFY ERROR]", notifyErr);
+    }
+  }
+
+  return committed;
 }
 module.exports = { commitVenueUpdate, syncManualBookings, validateManualSchedule, validateManualBookingWindow, openingMoney };

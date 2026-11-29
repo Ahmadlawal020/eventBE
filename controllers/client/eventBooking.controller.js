@@ -269,7 +269,7 @@ const createBooking = async (req, res) => {
       fees: await getPlatformFees(),
       currency: {
         code: checkoutCurrency,
-        symbol: processedItems.length ? "â‚¦" : "â‚¦",
+        symbol: "₦",
       },
     });
     const pricedItems = pricing.items.map((pricedItem, index) => ({
@@ -368,7 +368,7 @@ const getMyBookings = async (req, res) => {
 
     const [bookings, total] = await Promise.all([
       EventBooking.find(filter)
-        .select("eventId items totalAmount currency paymentMethod paymentStatus paymentReference status paymentResolutionRequired createdAt")
+        .select("eventId items totalAmount currency paymentMethod paymentStatus paymentReference status paymentResolutionRequired paymentResolution.resolvedAt paymentResolution.settlementReference paymentResolution.refundBankDetails paymentResolution.receipt.uploadedAt createdAt")
         .populate("eventId", "title status images location schedule")
         .sort({ createdAt: -1 })
         .skip(skip)

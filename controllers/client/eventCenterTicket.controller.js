@@ -84,7 +84,13 @@ const createTicket = async (req, res) => {
         .json({ success: false, message: "Event Center not found." });
     }
 
-    if (eventCenter.status !== "LISTED") return res.status(409).json({ success: false, message: "This event center is not accepting new bookings." });
+    if (eventCenter.status !== "LISTED" || eventCenter.archivedAt) return res.status(409).json({ success: false, message: "This event center is not accepting new bookings." });
+    if (String(eventCenter.createdBy) === String(buyerId)) {
+      return res.status(400).json({
+        success: false,
+        message: "You cannot book your own event center. Use the organiser calendar to block dates or record a manual booking.",
+      });
+    }
 
     // Match this exact reservation, including hourly slots, before quoting occupied dates.
     const normalizedDates = (selectedDates || []).map(d => ({ date: new Date(d.date),
@@ -264,14 +270,18 @@ const getMyTickets = async (req, res) => {
     const filter = {
       buyer: req.user.id,
       ...(req.query.needsAttention === "true" ? {
-        $or: [{ paymentResolutionRequired: true }, { paymentStatus: "FAILED_REFUND" }],
+        $or: [
+          { paymentResolutionRequired: true },
+          { paymentStatus: "FAILED_REFUND" },
+          { "refund.state": { $in: ["QUEUED", "PENDING", "NEEDS_ATTENTION"] } },
+        ],
       } : {}),
     };
 
     const [tickets, total] = await Promise.all([
       EventCenterBooking.find(filter)
         .populate("eventCenter", "venueName images location")
-        .select("buyer guestDetails eventCenter selectedDates bookingUnit duration totalPrice rescheduledPrice paymentStatus status paymentReference paymentResolutionRequired ticketNumber bookingMode reviewDeadline createdAt")
+        .select("buyer guestDetails eventCenter venueSnapshot selectedDates bookingUnit duration totalPrice rescheduledPrice paymentStatus status paymentReference paymentResolutionRequired paymentResolution.resolvedAt paymentResolution.settlementReference paymentResolution.refundBankDetails paymentResolution.receipt.uploadedAt refund.state refund.amountMinor ticketNumber bookingMode reviewDeadline createdAt")
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limit)
@@ -352,7 +362,7 @@ const validateTicket = async (req, res) => {
         guestName: ticket.buyer
           ? `${ticket.buyer.firstName} ${ticket.buyer.surname}`
           : ticket.guestDetails?.fullName || "Guest",
-        venueName: ticket.eventCenter?.venueName,
+        venueName: ticket.venueSnapshot?.venueName || ticket.eventCenter?.venueName,
         checkedInAt: attendance.recordedAt,
       },
     });
@@ -434,7 +444,7 @@ const verifyTicket = async (req, res) => {
       ticketNumber: lookupTicketNumber,
     })
       .populate("buyer", "firstName surname email phoneNumber")
-      .populate("eventCenter", "venueName location totalPrice bookingUnit");
+      .populate("eventCenter", "venueName location totalPrice bookingUnit capacity checkIn checkOut");
 
     if (!ticket) {
       return res
@@ -465,7 +475,11 @@ const verifyTicket = async (req, res) => {
         guestEmail: ticket.buyer?.email || ticket.guestDetails?.email,
         guestPhone:
           ticket.buyer?.phoneNumber || ticket.guestDetails?.phoneNumber,
-        venueName: ticket.eventCenter?.venueName,
+        venueName: ticket.venueSnapshot?.venueName || ticket.eventCenter?.venueName,
+        liveVenueName: ticket.eventCenter?.venueName || "",
+        bookedCapacity: ticket.venueSnapshot?.capacity?.max ?? ticket.eventCenter?.capacity?.max ?? null,
+        bookedCheckIn: ticket.venueSnapshot?.checkIn || ticket.eventCenter?.checkIn || null,
+        bookedCheckOut: ticket.venueSnapshot?.checkOut || ticket.eventCenter?.checkOut || null,
         status: ticket.status,
         paymentStatus: ticket.paymentStatus,
         totalPrice: ticket.rescheduledPrice?.amount != null ? ticket.rescheduledPrice : ticket.totalPrice,

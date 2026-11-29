@@ -28,10 +28,27 @@ exports.cancel = async (req, res) => {
 exports.organiserRefund = async (req, res) => {
   try {
     if (!valid(req.params.id)) return res.status(400).json({ message: "Invalid booking ID." });
-    const booking = await Booking.findOne({ _id: req.params.id, organiser: req.user.id }).lean();
+    const booking = await Booking.findById(req.params.id)
+      .populate("eventCenter", "createdBy coOrganisers").lean();
     if (!booking) return res.status(404).json({ message: "Booking not found." });
-    const refund = await Refund.findOne({ ticketId: booking._id, organiser: req.user.id })
-      .select("+bankDetails.accountNumber +bankDetails.bankCode").populate("buyer", "firstName surname email").lean();
+    const isOwner = String(booking.organiser) === String(req.user.id) || String(booking.eventCenter?.createdBy) === String(req.user.id);
+    let canAccess = isOwner;
+    if (!canAccess && booking.eventCenter?._id) {
+      const isCoOrg = (booking.eventCenter.coOrganisers || []).some((id) => String(id) === String(req.user.id));
+      if (isCoOrg) {
+        const CoOrganiserInvitation = require("../../models/client/coOrganiserInvitation.schema");
+        const invite = await CoOrganiserInvitation.findOne({
+          coOrganiser: req.user.id,
+          status: "ACCEPTED",
+          listings: { $elemMatch: { listingType: "EventCenter", listingId: booking.eventCenter._id } },
+        }).select("permissions").lean();
+        const perms = invite?.permissions || [];
+        canAccess = perms.includes("VIEW_FINANCES") || perms.includes("ALL_ACCESS");
+      }
+    }
+    if (!canAccess) return res.status(404).json({ message: "Booking not found." });
+    const refund = await Refund.findOne({ ticketId: booking._id })
+      .select("+bankDetails.accountNumber +bankDetails.bankCode +bankDetails.bankName").populate("buyer", "firstName surname email").lean();
     res.json({ success: true, data: refund });
   } catch { res.status(500).json({ message: "Could not load refund." }); }
 };

@@ -64,7 +64,14 @@ function bookingSessions(booking) {
   return sessions;
 }
 function attendanceFor(booking, records = [], now = new Date()) {
-  const eligible = ["ACTIVE", "CONFIRMED", "COMPLETED"].includes(booking.status);
+  const isManual = booking.bookingType === "MANUAL" || String(booking._id || booking.bookingId || "").startsWith("manual-");
+  const paymentEligible = isManual || (
+    (booking.paymentStatus == null || booking.paymentStatus === "COMPLETED") &&
+    !booking.paymentResolutionRequired &&
+    !booking.refund?.state &&
+    !booking.rescheduleCheckoutId
+  );
+  const eligible = ["ACTIVE", "CONFIRMED", "COMPLETED"].includes(booking.status) && paymentEligible;
   const legacy = booking.checkIn?.isCheckedIn && booking.checkIn.checkedInAt ? booking.checkIn : null;
   let legacyMatched = false;
   const sessions = bookingSessions(booking).map(session => {
@@ -234,7 +241,7 @@ async function currentSessionCheckIn(booking, eventCenterId) {
   const session = att.sessions.find(item => item.phase === "ONGOING");
   const last = session?.audit[session.audit.length - 1];
   const isCheckedIn = Boolean(session?.status === "ATTENDED");
-  const canCheckIn = Boolean(session && !isCheckedIn);
+  const canCheckIn = Boolean(att.eligible && session && !isCheckedIn);
   let entryReason = null;
   let entryClosed = false;
   if (!session) {

@@ -180,7 +180,7 @@ test("discovery privacy, trust, bounded eligibility and transactional wishlist i
       await Attendance.collection.updateOne({ _id:"attendance-test" },{ $set:{ status:"NO_SHOW" } });
       assert.ok((await profile()).profile.venues.BANQUET_HALL<=confirmed);
       await VenueBooking.deleteOne({ _id:booking });
-      await Attendance.deleteMany({});
+      await Attendance.collection.deleteMany({});
     });
     await t.test("HTTP endpoints protect identity and return validation status codes",async () => {
       const express=require("express"),request=require("supertest"),jwt=require("jsonwebtoken");

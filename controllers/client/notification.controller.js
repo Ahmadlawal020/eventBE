@@ -1,7 +1,129 @@
 const Notification = require("../../models/client/notification.schema");
 const User = require("../../models/client/user.schema");
+const Event = require("../../models/client/event.schema");
+const EventCenter = require("../../models/client/eventCenter.schema");
+const Conversation = require("../../models/client/conversation.schema");
+const CoOrganiserInvitation = require("../../models/client/coOrganiserInvitation.schema");
+const StaffInvitation = require("../../models/client/staffInvitation.schema");
 const { isExpoPushToken } = require("../../services/notification/push.service");
-const { NOTIFICATION_CATEGORIES } = require("../../constants/notificationTypes");
+const {
+  NOTIFICATION_CATEGORIES,
+  NOTIFICATION_ROLES,
+  ORGANISER_SCREENS,
+  ORGANISER_ONLY_TYPES,
+} = require("../../constants/notificationTypes");
+
+const normalizeRole = (role) => {
+  if (typeof role !== "string") return null;
+  const value = role.trim().toLowerCase();
+  if (value === NOTIFICATION_ROLES.USER || value === NOTIFICATION_ROLES.ORGANISER) {
+    return value;
+  }
+  return null;
+};
+
+/**
+ * Resolves conversation IDs where the logged-in user acts as an organiser/host representative
+ * (mirrors getConversations in message.controller.js) so legacy MESSAGE_RECEIVED notifications
+ * without an explicit targetRole are scoped accurately.
+ */
+const getOrganiserConversationIds = async (userId) => {
+  const [events, centers, coOrganiserInvites, staffInvites] = await Promise.all([
+    Event.find({ $or: [{ createdBy: userId }, { coOrganisers: userId }] }).select("_id").lean(),
+    EventCenter.find({ $or: [{ createdBy: userId }, { coOrganisers: userId }] }).select("_id").lean(),
+    CoOrganiserInvitation.find({
+      coOrganiser: userId,
+      status: "ACCEPTED",
+      permissions: { $in: ["CUSTOMER_CARE", "MANAGE_CUSTOMER_CARE", "ALL_ACCESS"] },
+    }).select("listings.listingId").lean(),
+    StaffInvitation.find({
+      staff: userId,
+      status: "ACCEPTED",
+      permissions: { $in: ["CUSTOMER_CARE", "MANAGE_CUSTOMER_CARE", "ALL_ACCESS"] },
+    }).select("listings.listingId").lean(),
+  ]);
+
+  const listingIds = new Set([
+    ...events.map((e) => String(e._id)),
+    ...centers.map((c) => String(c._id)),
+  ]);
+  coOrganiserInvites.forEach((inv) =>
+    (inv.listings || []).forEach((l) => l?.listingId && listingIds.add(String(l.listingId)))
+  );
+  staffInvites.forEach((inv) =>
+    (inv.listings || []).forEach((l) => l?.listingId && listingIds.add(String(l.listingId)))
+  );
+
+  if (listingIds.size === 0) return [];
+
+  const conversations = await Conversation.find({
+    contextId: { $in: Array.from(listingIds) },
+  }).select("_id").lean();
+
+  return conversations.map((c) => c._id);
+};
+
+const buildRoleFilter = async (userId, rawRole) => {
+  const role = normalizeRole(rawRole);
+  if (!role) return null;
+
+  const organiserConvIds = await getOrganiserConversationIds(userId);
+  const legacyOrganiserBranches = [
+    { "data.screen": { $in: ORGANISER_SCREENS } },
+    { type: { $in: ORGANISER_ONLY_TYPES } },
+    {
+      type: "BOOKING_CREATED",
+      $or: [
+        { "data.eventCenterId": { $exists: true, $ne: null } },
+        { title: { $regex: /^New (Ticket Sale|Venue Booking)/i } },
+      ],
+    },
+    { type: "ANNOUNCEMENT", "data.targetGroup": "organisers" },
+  ];
+
+  if (organiserConvIds.length > 0) {
+    legacyOrganiserBranches.push({
+      type: "MESSAGE_RECEIVED",
+      $or: [
+        { referenceId: { $in: organiserConvIds } },
+        { "data.conversationId": { $in: organiserConvIds.map(String) } },
+      ],
+    });
+  }
+
+  if (role === NOTIFICATION_ROLES.ORGANISER) {
+    return {
+      $or: [
+        { targetRole: NOTIFICATION_ROLES.ORGANISER },
+        { "data.targetRole": NOTIFICATION_ROLES.ORGANISER },
+        {
+          targetRole: { $ne: NOTIFICATION_ROLES.USER },
+          "data.targetRole": { $ne: NOTIFICATION_ROLES.USER },
+          $or: legacyOrganiserBranches,
+        },
+      ],
+    };
+  }
+
+  return {
+    $or: [
+      { targetRole: NOTIFICATION_ROLES.USER },
+      { "data.targetRole": NOTIFICATION_ROLES.USER },
+      {
+        targetRole: { $ne: NOTIFICATION_ROLES.ORGANISER },
+        "data.targetRole": { $ne: NOTIFICATION_ROLES.ORGANISER },
+        $nor: legacyOrganiserBranches,
+      },
+    ],
+  };
+};
+
+const combineFilters = (...parts) => {
+  const active = parts.filter((part) => part && Object.keys(part).length > 0);
+  if (active.length === 0) return {};
+  if (active.length === 1) return active[0];
+  return { $and: active };
+};
 
 /**
  * 📩 Get paginated notifications for the logged-in user with filtering
@@ -13,17 +135,21 @@ const getMyNotifications = async (req, res) => {
     const limit = Math.min(50, Math.max(1, parseInt(req.query.limit) || 20));
     const skip = (page - 1) * limit;
 
-    const { category, unreadOnly } = req.query;
+    const { category, unreadOnly, role } = req.query;
 
-    const filter = { recipient: userId };
+    const baseFilter = { recipient: userId };
 
     if (category && category !== "ALL" && Object.values(NOTIFICATION_CATEGORIES).includes(category.toUpperCase())) {
-      filter.category = category.toUpperCase();
+      baseFilter.category = category.toUpperCase();
     }
 
     if (unreadOnly === "true" || unreadOnly === true) {
-      filter.isRead = false;
+      baseFilter.isRead = false;
     }
+
+    const roleFilter = await buildRoleFilter(userId, role);
+    const filter = combineFilters(baseFilter, roleFilter);
+    const unreadFilter = combineFilters({ recipient: userId, isRead: false }, roleFilter);
 
     const [notifications, total, unreadCount] = await Promise.all([
       Notification.find(filter)
@@ -33,7 +159,7 @@ const getMyNotifications = async (req, res) => {
         .limit(limit)
         .lean(),
       Notification.countDocuments(filter),
-      Notification.countDocuments({ recipient: userId, isRead: false }),
+      Notification.countDocuments(unreadFilter),
     ]);
 
     res.json({
@@ -59,7 +185,10 @@ const getMyNotifications = async (req, res) => {
 const getUnreadCount = async (req, res) => {
   try {
     const userId = req.user.id;
-    const unreadCount = await Notification.countDocuments({ recipient: userId, isRead: false });
+    const roleFilter = await buildRoleFilter(userId, req.query.role);
+    const unreadCount = await Notification.countDocuments(
+      combineFilters({ recipient: userId, isRead: false }, roleFilter)
+    );
 
     res.json({
       success: true,
@@ -105,9 +234,10 @@ const markAsRead = async (req, res) => {
 const markAllAsRead = async (req, res) => {
   try {
     const userId = req.user.id;
+    const roleFilter = await buildRoleFilter(userId, req.query.role || req.body?.role);
 
     const result = await Notification.updateMany(
-      { recipient: userId, isRead: false },
+      combineFilters({ recipient: userId, isRead: false }, roleFilter),
       { $set: { isRead: true, readAt: new Date() } }
     );
 
@@ -152,14 +282,15 @@ const deleteNotification = async (req, res) => {
 const clearNotifications = async (req, res) => {
   try {
     const userId = req.user.id;
-    const { mode = "read_only" } = req.query;
+    const { mode = "read_only", role } = req.query;
 
-    const query = { recipient: userId };
+    const baseQuery = { recipient: userId };
     if (mode === "read_only") {
-      query.isRead = true;
+      baseQuery.isRead = true;
     }
 
-    const result = await Notification.deleteMany(query);
+    const roleFilter = await buildRoleFilter(userId, role);
+    const result = await Notification.deleteMany(combineFilters(baseQuery, roleFilter));
 
     res.json({
       success: true,

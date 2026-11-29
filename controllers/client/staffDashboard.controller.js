@@ -124,7 +124,7 @@ exports.getStaffDetailedProfile = async (req, res) => {
       ]
     })
       .populate("listings.listingId", "title venueName images")
-      .populate("permissionHistory.changedBy", "firstName surname email")
+      .populate("permissionHistory.actor", "firstName surname email")
       .select("permissions listings organiser status permissionHistory acceptedAt revokedAt leftAt createdAt updatedAt")
       .sort({ updatedAt: -1 });
 
@@ -138,13 +138,15 @@ exports.getStaffDetailedProfile = async (req, res) => {
         (inv.permissionHistory || []).map((entry) => ({
           action: entry.action,
           previousPermissions: entry.previousPermissions || [],
-          newPermissions: entry.newPermissions || [],
-          changedAt: entry.changedAt || inv.updatedAt,
+          newPermissions: entry.permissions?.length
+            ? entry.permissions
+            : entry.newPermissions || inv.permissions || [],
+          changedAt: entry.at || entry.changedAt || inv.updatedAt,
           reason: entry.reason || "",
           changedByName:
-            entry.changedBy && typeof entry.changedBy === "object"
-              ? `${entry.changedBy.firstName || ""} ${entry.changedBy.surname || ""}`.trim() || entry.changedBy.email
-              : "Organiser",
+            entry.actor && typeof entry.actor === "object"
+              ? `${entry.actor.firstName || ""} ${entry.actor.surname || ""}`.trim() || entry.actor.email
+              : entry.actorSnapshot?.name || "Organiser",
         }))
       )
       .sort((a, b) => new Date(b.changedAt || 0).getTime() - new Date(a.changedAt || 0).getTime());
@@ -260,7 +262,19 @@ exports.updateStaffAccess = async (req, res) => {
 
     const invitation = await StaffInvitation.findByIdAndUpdate(
       existingInvitation._id,
-      { permissions, listings: mergedListings },
+      {
+        $set: { permissions, listings: mergedListings },
+        $push: {
+          permissionHistory: {
+            action: "PERMISSIONS_UPDATED",
+            permissions,
+            listings: mergedListings,
+            actor: organiserId,
+            actorRole: "ORGANISER",
+            at: new Date(),
+          },
+        },
+      },
       { new: true }
     );
 

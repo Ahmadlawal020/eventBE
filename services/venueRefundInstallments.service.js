@@ -1,11 +1,21 @@
 const mongoose = require("mongoose");
 const Refund = require("../models/client/eventCenterRefund.schema");
+const Venue = require("../models/client/eventCenter.schema");
+const { hasVenuePermission } = require("./venueAccess.service");
 const { queueNotices } = require("./eventCenterRefundNotifications.service");
-const fail = message => { throw Object.assign(new Error(message), { status: 409 }); };
+const fail = (message, status = 409) => { throw Object.assign(new Error(message), { status, statusCode: status }); };
 async function markPaid(id, actor, payload) {
   return mongoose.connection.transaction(async session => {
-    const r = await Refund.findOne({ _id: id, organiser: actor, ticketId: { $type: "objectId" } }).select("+receipt.publicId +bankDetails.accountNumber +bankDetails.bankCode").session(session);
+    const r = await Refund.findOne({ _id: id, ticketId: { $type: "objectId" } }).select("+receipt.publicId +bankDetails.accountNumber +bankDetails.bankCode").session(session);
     if (!r) fail("Refund not found.");
+    if (String(r.organiser) !== String(actor)) {
+      const venue = r.eventCenterId
+        ? await Venue.findById(r.eventCenterId).select("_id createdBy").session(session).lean()
+        : null;
+      if (!await hasVenuePermission(actor, venue, ["VIEW_FINANCES", "MANAGE_BOOKINGS"])) {
+        fail("You do not have permission to record this refund payment.", 403);
+      }
+    }
     if (r.installments?.some(p => p.id === payload.settlementId)) return r;
     if (!["DUE_FROM_ORGANISER", "OVERDUE"].includes(r.status) || r.markedPaidAt || !r.settlement?.id || r.settlement.id !== payload.settlementId || r.receipt?.settlementId !== payload.settlementId || !r.receipt?.publicId || !r.receipt.uploadedAt || r.settlement.bankDetailsVersion !== r.bankDetailsVersion) fail("Lock the refund account and upload a receipt before recording this payment.");
     require("./eventCenterRefundBankDetails.service").normalizeRefundBankDetails(r.bankDetails.toObject());

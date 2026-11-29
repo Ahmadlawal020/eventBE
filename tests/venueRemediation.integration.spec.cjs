@@ -17,7 +17,9 @@ test("venue audit remediation enforces permissions and atomic booking invariants
   db = await MongoMemoryReplSet.create({ replSet: { count: 1 } }); await mongoose.connect(db.getUri(), { dbName: "isolated_venue_remediation" });
   await Promise.all([Venue.init(), Booking.init(), Operations.init(), History.init(), Outbox.init(), Invitation.init()]);
   async function fixture() {
-    return Venue.create({ createdBy: oid(), venueName: "Test hall", status: "LISTED", basePrice: { amount: 100, currency: "NGN", unit: "day" }, availability: { operationalHours: { open: "08:00", close: "20:00" }, unavailableDates: [], unavailableSlots: [] } });
+    const ownerId = oid();
+    await require("../models/client/user.schema").collection.insertOne({ _id: ownerId, firstName: "Test", surname: "Host", email: `host-${ownerId}@example.invalid`, isIdentityVerified: true, vendorAccountCode: "ACCT_test", bankDetails: { accountName: "Test Host", accountNumber: "0123456789", bankCode: "058" } });
+    return Venue.create({ createdBy: ownerId, venueName: "Test hall", status: "LISTED", basePrice: { amount: 100, currency: "NGN", unit: "day" }, cancellationPolicy: { allowGuestReschedule: true, maxReschedules: 1, rescheduleNoticeHours: 24 }, availability: { operationalHours: { open: "08:00", close: "20:00" }, unavailableDates: [], unavailableSlots: [] } });
   }
   const manual = (date, extra = {}) => ({ date, type: "MANUAL", bookingId: "manual-test", clientName: "Test guest", totalPrice: 100, depositAmount: 0, paymentStatus: "pending", ...extra });
   const checkout = (venue, date = day(20)) => ({ buyer: oid(), organiser: venue.createdBy, bookingUnit: "day", duration: 1,
@@ -232,7 +234,7 @@ test("venue audit remediation enforces permissions and atomic booking invariants
     const refund = await Refund.create({ eventCenterId: v._id, bookingId: b._id, ticketId: b._id, organiser: v.createdBy, buyer: b.buyer, amountMinor: 10000, currency: "NGN", dueAt: new Date(Date.now()+86400000),
       status: "DUE_FROM_ORGANISER", bankDetails: { accountName: "Test Customer", accountNumber: "0123456789", bankCode: "058" }, bankDetailsVersion: 1,
       settlement: { id: "first-part", bankDetailsVersion: 1 }, receipt: { settlementId: "first-part", publicId: "private-test-receipt-one", format: "png", uploadedAt: new Date() } });
-    await assert.rejects(service.markPaid(refund._id,oid(),{ settlementId: "first-part", amountMinor:4000,organiserReference:"test" }),{ status:409 });
+    await assert.rejects(service.markPaid(refund._id,oid(),{ settlementId: "first-part", amountMinor:4000,organiserReference:"test" }),{ status:403 });
     await Promise.all([1,2].map(() => service.markPaid(refund._id,v.createdBy,{ settlementId: "first-part", amountMinor:4000,organiserReference:"test" })));
     let saved = await Refund.findById(refund._id); assert.equal(saved.sentMinor,4000); assert.equal(saved.installments.length,1);
     await assert.rejects(service.confirm(refund._id,b.buyer,"wrong"),{ status:409 });

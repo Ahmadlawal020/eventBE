@@ -30,6 +30,10 @@ const ticketTransferRequestSchema = new mongoose.Schema(
       default: "PENDING",
       index: true,
     },
+    respondedAt: {
+      type: Date,
+      default: null,
+    },
   },
   { timestamps: true }
 );

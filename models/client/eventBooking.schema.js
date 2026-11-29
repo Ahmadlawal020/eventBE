@@ -100,8 +100,23 @@ const eventBookingSchema = new Schema(
     paymentResolutionRequired: {type:Boolean, default:false},
     paymentResolution: {
       owner: { type: Schema.Types.ObjectId, ref: "Staff" },
-      claimedAt: Date, resolvedAt: Date, resolvedBy: { type: Schema.Types.ObjectId, ref: "Staff" },
-      settlementReference: String, notes: String,
+      claimedAt: Date,
+      resolvedAt: Date,
+      resolvedBy: { type: Schema.Types.ObjectId, ref: "Staff" },
+      settlementReference: String,
+      notes: String,
+      refundBankDetails: {
+        bankName: String,
+        bankCode: String,
+        accountName: String,
+        accountNumber: String,
+        submittedAt: Date,
+      },
+      receipt: {
+        publicId: { type: String, select: false },
+        format: String,
+        uploadedAt: Date,
+      },
     },
     reservationExpiresAt: {type:Date, index:true},
     reservationReconciliation: {

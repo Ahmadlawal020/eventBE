@@ -79,7 +79,7 @@ const staffSchema = new mongoose.Schema(
     // Roles and Permissions
     roles: {
       type: [String],
-      enum: ["super_admin", "finance_admin", "moderator"],
+      enum: ["super_admin", "finance_admin", "moderator", "support_admin"],
       validate: {
         validator: (roles) => Array.isArray(roles) && roles.length === 1,
         message: "A staff member must have exactly one role",

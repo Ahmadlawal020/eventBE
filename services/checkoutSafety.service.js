@@ -48,7 +48,7 @@ const venueQuote = (venue, input, { organiserOverride = false } = {}) => {
     const hasWeekend = venue.weekendPricingEnabled !== false && Number(weekend?.amount) > 0;
     const customPrices = venue.availability?.customPrices || venue.pricing?.customPrices || [];
     const defaultDayAmount = Number([0,6].includes(weekday) && hasWeekend ? weekend.amount : base?.amount);
-    const dayOverride = customPrices.find(p => !String(p.date || "").includes("T") && dayKey(p.date) === date) ||
+    const dayOverride = customPrices.find(p => typeof p.date === "string" && !p.date.includes("T") && dayKey(p.date) === date) ||
       (unit === "day" ? customPrices.find(p => dayKey(p.date) === date) : null);
     const amount = Number(dayOverride?.amount ?? dayOverride?.price ?? defaultDayAmount);
     if (!Number.isFinite(amount) || amount <= 0) throw fail("Venue price must be a positive amount");
@@ -208,7 +208,9 @@ async function completePayment(reference, transaction, {buyerId, kind} = {}) {
     if (type === "EVENT_CENTER" && booking.status === "CANCELLED" && !booking.refund?.state && booking.cancellation?.refundMode !== "DIRECT") {
       booking.paymentStatus = "COMPLETED";
       booking.paymentResolutionRequired = true;
-      booking.refund = { state: "QUEUED", requestedAt: new Date(), amountMinor: Math.round(booking.totalPrice.amount * 100) };
+      if (!booking.checkoutSubaccount) {
+        booking.refund = { state: "QUEUED", requestedAt: new Date(), amountMinor: Math.round(booking.totalPrice.amount * 100) };
+      }
       await booking.save({ session });
     }
     if (booking.status === "CANCELLED" || booking.paymentResolutionRequired) {
@@ -244,13 +246,22 @@ async function completePayment(reference, transaction, {buyerId, kind} = {}) {
         return dayBlocked || hoursBlocked;
       });
       if (conflict) {
-        booking.paymentStatus="COMPLETED";booking.status="CANCELLED";booking.paymentResolutionRequired=true;
-        booking.refund = { state: "QUEUED", requestedAt: new Date(), amountMinor: Math.round(booking.totalPrice.amount * 100) };
+        const isReviewEscrow = booking.bookingMode === "REVIEW" && !booking.checkoutSubaccount;
+        booking.paymentStatus = "COMPLETED";
+        booking.status = "CANCELLED";
+        booking.paymentResolutionRequired = true;
+        if (isReviewEscrow) {
+          booking.refund = { state: "QUEUED", requestedAt: new Date(), amountMinor: Math.round(booking.totalPrice.amount * 100) };
+        }
         booking.inventoryReserved = false;
-        await booking.save({session});
+        await booking.save({ session });
         await Venue.updateOne({ _id: booking.eventCenter }, { $pull: { "availability.unavailableDates": { bookingId: String(booking._id) }, "availability.unavailableSlots": { bookingId: String(booking._id) } } }, { session });
-        await require("./venueBookingEvents.service").recordVenueEvent(booking, "CANCELLED", null, session, { reason: "Payment received, but the reservation could not be confirmed. A provider refund is queued." });
-        return {booking,type,conflict:true,changed:true};
+        await require("./venueBookingEvents.service").recordVenueEvent(booking, "CANCELLED", null, session, {
+          reason: isReviewEscrow
+            ? "Payment received, but the reservation could not be confirmed. A provider refund is queued."
+            : "Payment received, but the reservation could not be confirmed. Submit your bank details in Payment History for a manual refund.",
+        });
+        return { booking, type, conflict: true, changed: true };
       }
       const common = {type:"BOOKED",bookingId:String(booking._id),clientName:booking.guestDetails?.fullName,clientEmail:booking.guestDetails?.email,clientPhone:booking.guestDetails?.phoneNumber};
       const field = booking.bookingUnit === "day" ? "unavailableDates" : "unavailableSlots";

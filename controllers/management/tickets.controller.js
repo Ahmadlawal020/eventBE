@@ -60,7 +60,7 @@ const getTickets = async (req, res) => {
     if (ticketType && ["PAID", "FREE", "DONATION"].includes(ticketType)) {
       ticketTypeQuery.ticketType = ticketType;
     }
-    if (status && ["UNREDEEMED", "REDEEMED", "CANCELLED"].includes(status)) {
+    if (status && ["UNREDEEMED", "REDEEMED", "CANCELLED", "EXPIRED"].includes(status)) {
       issuedTicketQuery.status = status;
     }
     if (checkInStatus === "checked_in") {
@@ -297,9 +297,13 @@ const getTicketDetail = async (req, res) => {
 
     ticket = await UserEventTicket.findById(id)
       .select(
-        "bookingId eventId ticketTypeId ticketName ticketNumber status owner qrPayload eventSnapshot ticketSnapshot checkIn redeemedAt redeemedBy transferHistory createdAt updatedAt",
+        "bookingId eventId ticketTypeId ticketName ticketNumber status owner qrPayload validSchedule eventSnapshot ticketSnapshot checkIn checkInHistory redeemedAt redeemedBy invalidatedReason invalidatedAt refundHold saleChannel walkInBuyer guestDetails occurrence transferHistory createdAt updatedAt",
       )
       .populate("owner", "firstName surname email phoneNumber profilePicture")
+      .populate(
+        "eventId",
+        "title status eventType images location schedule arrivalGuide performers",
+      )
       .populate(
         "bookingId",
         "paymentStatus paymentMethod totalAmount currency status createdAt",
@@ -335,7 +339,322 @@ const getTicketDetail = async (req, res) => {
   }
 };
 
+const getGateOverview = async (req, res) => {
+  try {
+    const requestedEventId =
+      typeof req.query.eventId === "string" &&
+      mongoose.isValidObjectId(req.query.eventId)
+        ? req.query.eventId
+        : null;
+
+    const events = await Event.find({
+      status: { $in: ["LISTED", "UNLISTED", "COMPLETED"] },
+    })
+      .select("_id title status location schedule capacity occurrence")
+      .sort({ "schedule.from": -1, createdAt: -1 })
+      .limit(50)
+      .lean();
+
+    let selectedEvent = requestedEventId
+      ? events.find((e) => String(e._id) === requestedEventId)
+      : events.find((e) => e.status === "LISTED") || events[0];
+
+    if (!selectedEvent && requestedEventId) {
+      selectedEvent = await Event.findById(requestedEventId)
+        .select("_id title status location schedule capacity occurrence")
+        .lean();
+    }
+
+    const eventOptions = events.map((e) => ({
+      _id: String(e._id),
+      title: e.title || "Untitled event",
+      status: e.status,
+      schedule: e.schedule,
+    }));
+
+    if (!selectedEvent) {
+      return res.status(200).json({
+        success: true,
+        data: {
+          events: eventOptions,
+          eventId: null,
+          eventTitle: "No events available",
+          venueName: "—",
+          totalCapacity: 0,
+          totalIssued: 0,
+          totalCheckedIn: 0,
+          checkInPercentage: 0,
+          peakScanVelocity: 0,
+          currentVelocity: 0,
+          stations: [],
+          recentScans: [],
+          duplicateAlerts: [],
+        },
+      });
+    }
+
+    const [tierAgg, issuedTickets] = await Promise.all([
+      Ticket.aggregate([
+        { $match: { eventId: selectedEvent._id } },
+        {
+          $group: {
+            _id: null,
+            capacity: { $sum: "$totalQuantity" },
+            sold: { $sum: "$soldQuantity" },
+          },
+        },
+      ]),
+      UserEventTicket.find({
+        eventId: selectedEvent._id,
+        status: { $ne: "CANCELLED" },
+      })
+        .select(
+          "_id ticketNumber ticketName status checkIn checkInHistory guestDetails owner updatedAt",
+        )
+        .populate("owner", "firstName surname email")
+        .lean(),
+    ]);
+
+    const totalIssued = issuedTickets.length;
+    const totalCapacity = Math.max(
+      selectedEvent.capacity || 0,
+      tierAgg[0]?.capacity || 0,
+      totalIssued,
+    );
+    const totalCheckedIn = issuedTickets.filter(
+      (t) => t.checkIn?.isCheckedIn || t.status === "REDEEMED",
+    ).length;
+    const checkInPercentage = totalIssued
+      ? Math.round((totalCheckedIn / totalIssued) * 100)
+      : 0;
+
+    const now = Date.now();
+    const fiveMinAgo = now - 5 * 60 * 1000;
+    const allScans = [];
+    const stationMap = new Map();
+    const minuteBuckets = new Map();
+
+    for (const ticket of issuedTickets) {
+      const guestName =
+        ticket.guestDetails?.fullName ||
+        (ticket.owner && typeof ticket.owner === "object"
+          ? `${ticket.owner.firstName || ""} ${ticket.owner.surname || ""}`.trim() ||
+            ticket.owner.email
+          : null) ||
+        "Guest";
+
+      const history = Array.isArray(ticket.checkInHistory)
+        ? ticket.checkInHistory
+        : [];
+      for (const entry of history) {
+        const atMs = entry.at ? new Date(entry.at).getTime() : 0;
+        const attendantName =
+          entry.actorSnapshot?.name || entry.actorRole || "Gate Staff";
+        const gateName = entry.method === "MANUAL" ? "Manual Desk" : "QR Gate";
+        const scanStatus =
+          entry.action === "CHECKED_IN"
+            ? "SUCCESS"
+            : entry.action === "SCAN_REJECTED"
+              ? "DUPLICATE_ALERT"
+              : "INVALID_REVOKED";
+
+        allScans.push({
+          id: `${ticket._id}-${entry._id || atMs}`,
+          ticketId: String(ticket._id),
+          ticketNumber: ticket.ticketNumber,
+          guestName,
+          tierName: ticket.ticketName || "General",
+          gateName,
+          attendantName,
+          scannedAt: entry.at || ticket.updatedAt,
+          reason: entry.reason || undefined,
+          status: scanStatus,
+          _atMs: atMs,
+        });
+
+        if (entry.action === "CHECKED_IN") {
+          const minuteKey = Math.floor(atMs / 60000);
+          minuteBuckets.set(minuteKey, (minuteBuckets.get(minuteKey) || 0) + 1);
+          const stationKey = `${attendantName}::${gateName}`;
+          const existing = stationMap.get(stationKey) || {
+            gateId: stationKey,
+            name: gateName,
+            scansCount: 0,
+            activeAttendant: attendantName,
+            lastAt: 0,
+          };
+          existing.scansCount += 1;
+          if (atMs > existing.lastAt) existing.lastAt = atMs;
+          stationMap.set(stationKey, existing);
+        }
+      }
+    }
+
+    allScans.sort((a, b) => b._atMs - a._atMs);
+    const recentScans = allScans.slice(0, 30).map(({ _atMs, ...scan }) => scan);
+    const duplicateAlerts = allScans
+      .filter((s) => s.status === "DUPLICATE_ALERT")
+      .slice(0, 20)
+      .map(({ _atMs, ...scan }) => scan);
+
+    const recentFiveMin = allScans.filter(
+      (s) => s.status === "SUCCESS" && s._atMs >= fiveMinAgo,
+    ).length;
+    const currentVelocity = Math.round((recentFiveMin / 5) * 10) / 10;
+    const peakScanVelocity = minuteBuckets.size
+      ? Math.max(...minuteBuckets.values())
+      : 0;
+
+    const stations = [...stationMap.values()]
+      .sort((a, b) => b.scansCount - a.scansCount)
+      .slice(0, 8)
+      .map(({ lastAt, ...station }) => ({
+        ...station,
+        status:
+          now - lastAt <= 5 * 60 * 1000
+            ? "BUSY"
+            : now - lastAt <= 30 * 60 * 1000
+              ? "ONLINE"
+              : "STANDBY",
+      }));
+
+    const venueName =
+      selectedEvent.location?.addressString ||
+      [selectedEvent.location?.city, selectedEvent.location?.country]
+        .filter(Boolean)
+        .join(", ") ||
+      "Location not provided";
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        events: eventOptions,
+        eventId: String(selectedEvent._id),
+        eventTitle: selectedEvent.title || "Untitled event",
+        eventStatus: selectedEvent.status,
+        venueName,
+        totalCapacity,
+        totalIssued,
+        totalCheckedIn,
+        checkInPercentage,
+        peakScanVelocity,
+        currentVelocity,
+        stations,
+        recentScans,
+        duplicateAlerts,
+      },
+    });
+  } catch (error) {
+    console.error("[ADMIN GATE OVERVIEW ERROR]", error);
+    return res.status(500).json({
+      success: false,
+      message: "Server error loading gate operations overview",
+    });
+  }
+};
+
+const adminManualCheckIn = async (req, res) => {
+  try {
+    const ticketNumber =
+      typeof req.body?.ticketNumber === "string"
+        ? req.body.ticketNumber.trim()
+        : "";
+    const notes =
+      typeof req.body?.notes === "string" ? req.body.notes.trim().slice(0, 500) : "";
+
+    if (!ticketNumber) {
+      return res.status(400).json({
+        success: false,
+        message: "Enter a ticket number to authorize entry.",
+      });
+    }
+
+    const existing = await UserEventTicket.findOne({ ticketNumber })
+      .select("_id eventId ticketNumber status checkIn refundHold")
+      .lean();
+
+    if (!existing) {
+      return res.status(404).json({
+        success: false,
+        message: `Ticket ${ticketNumber} was not found.`,
+      });
+    }
+    if (existing.refundHold) {
+      return res.status(409).json({
+        success: false,
+        message: "Entry is blocked because this ticket has an active refund hold.",
+      });
+    }
+    if (existing.status === "REDEEMED" || existing.checkIn?.isCheckedIn) {
+      return res.status(409).json({
+        success: false,
+        message: "This ticket has already been checked in.",
+      });
+    }
+    if (existing.status !== "UNREDEEMED") {
+      return res.status(409).json({
+        success: false,
+        message: `Ticket cannot be checked in from status ${existing.status}.`,
+      });
+    }
+
+    const { checkInEventTicket } = require("../../services/eventEntry.service");
+    const checkedIn = await checkInEventTicket({
+      eventId: existing.eventId,
+      ticketId: existing._id,
+      ticketNumber: existing.ticketNumber,
+      actor: req.user.id,
+      method: "MANUAL",
+    });
+
+    if (!checkedIn) {
+      return res.status(409).json({
+        success: false,
+        message:
+          "Ticket could not be checked in. It may be expired, from a prior occurrence, or already redeemed.",
+      });
+    }
+
+    const { recordAdminAction } = require("../../services/management/adminAudit.service");
+    await recordAdminAction({
+      req,
+      action: "ADMIN_MANUAL_TICKET_CHECKIN",
+      targetType: "UserEventTicket",
+      targetId: checkedIn._id,
+      previousValue: { status: existing.status, isCheckedIn: false },
+      newValue: { status: checkedIn.status, isCheckedIn: true, method: "MANUAL" },
+      metadata: {
+        ticketNumber: checkedIn.ticketNumber,
+        eventId: checkedIn.eventId,
+        notes: notes || undefined,
+      },
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: `Checked in ${checkedIn.ticketNumber}`,
+      data: {
+        ticketId: checkedIn._id,
+        ticketNumber: checkedIn.ticketNumber,
+        status: checkedIn.status,
+      },
+    });
+  } catch (error) {
+    console.error("[ADMIN MANUAL CHECKIN ERROR]", error);
+    const statusCode = error.statusCode || 500;
+    return res.status(statusCode).json({
+      success: false,
+      message:
+        statusCode !== 500
+          ? error.message
+          : "Server error processing manual check-in",
+    });
+  }
+};
+
 module.exports = {
   getTickets,
   getTicketDetail,
+  getGateOverview,
+  adminManualCheckIn,
 };

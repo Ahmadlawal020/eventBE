@@ -12,6 +12,26 @@ const schema = new mongoose.Schema({
  checkoutAccessCode: { type: String, select: false }, checkoutUrl: { type: String, select: false },
  checkoutToken: { type: String, select: false }, checkoutLockedUntil: Date, checkoutAttemptedAt: Date,
  reservationExpiresAt: Date, nextCheckAt: Date, paymentResolutionRequired: { type: Boolean, default: false },
+ paymentResolution: {
+   owner: { type: mongoose.Schema.Types.ObjectId, ref: "Staff" },
+   claimedAt: Date,
+   resolvedAt: Date,
+   resolvedBy: { type: mongoose.Schema.Types.ObjectId, ref: "Staff" },
+   settlementReference: String,
+   notes: String,
+   refundBankDetails: {
+     bankName: String,
+     bankCode: String,
+     accountName: String,
+     accountNumber: String,
+     submittedAt: Date,
+   },
+   receipt: {
+     publicId: { type: String, select: false },
+     format: String,
+     uploadedAt: Date,
+   },
+ },
  review: mongoose.Schema.Types.Mixed, reason: String, originalCount: Number, ledgerRevision: Number,
  refund: { state: String, amountMinor: Number, providerId: String, leaseUntil: Date, leaseToken: String, lastError: String, attempts: Number },
 }, { timestamps: true });

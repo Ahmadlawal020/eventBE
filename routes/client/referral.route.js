@@ -4,11 +4,17 @@ const verifyJWT = require("../../middleware/verifyJWT");
 const {
   getUserReferralStats,
   applyUserReferralCode,
+  createUserReferralPayoutRequest,
+  getReferralPayoutReceipt,
+  flagUserReferralPayout,
 } = require("../../controllers/client/referral.controller");
 
 router.use(verifyJWT);
 
 router.get("/stats", getUserReferralStats);
 router.post("/apply", applyUserReferralCode);
+router.post("/payout-requests", createUserReferralPayoutRequest);
+router.get("/payouts/:id/receipt", getReferralPayoutReceipt);
+router.post("/payouts/:id/flag", flagUserReferralPayout);
 
 module.exports = router;

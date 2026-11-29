@@ -308,6 +308,7 @@ async function loadFilteredUnifiedBookings(organiserId, queryParams = {}) {
         b.guestPhone,
         b.ticketNumber,
         b.bookingId,
+        b.venueSnapshot?.venueName,
         b.eventCenter?.venueName,
       ]
         .filter(Boolean)
@@ -505,16 +506,17 @@ const generateBookingInvoicePDF = async (req, res) => {
     const attendanceList = await attendanceForBookings([booking]);
     const sessions = attendanceList?.[0]?.attendance?.sessions || [];
 
-    const loc = venueDoc?.location;
+    const snapLoc = booking?.venueSnapshot?.location;
+    const loc = snapLoc?.city || snapLoc?.addressString || snapLoc?.street ? snapLoc : venueDoc?.location;
     const venueAddress = loc
-      ? [loc.addressString || loc.address, loc.city, loc.state, loc.country].filter(Boolean).join(", ")
+      ? [loc.addressString || loc.street || loc.address, loc.city, loc.state, loc.country].filter(Boolean).join(", ")
       : "";
 
     const { generateVenueInvoicePDF } = require("../../services/venueExport.service");
     const pdfBuffer = await generateVenueInvoicePDF({
       booking,
       invoiceNumber,
-      venueName: venueDoc?.venueName || booking.eventCenter?.venueName || "Event Center",
+      venueName: venueDoc?.venueName || booking.venueSnapshot?.venueName || booking.eventCenter?.venueName || "Event Center",
       venueAddress,
       opsRecord: opsRecord || {},
       sessions,
@@ -611,7 +613,7 @@ const getBookingFullDetails = async (req, res) => {
       // Platform booking — fetch from EventCenterBooking
       booking = await EventCenterBooking.findById(bookingId)
         .populate("buyer", "firstName surname email phoneNumber profilePicture isVerified isEmailVerified isPhoneVerified createdAt")
-        .populate("eventCenter", "venueName images location")
+        .populate("eventCenter", "venueName images location capacity amenities venueRules checkIn checkOut handoverDetails")
         .populate("checkIn.checkedInBy", "firstName surname")
         .lean();
 

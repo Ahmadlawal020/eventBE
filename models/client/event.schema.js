@@ -75,7 +75,7 @@ const eventSchema = new mongoose.Schema(
     description: {
       type: String,
       trim: true,
-      maxlength: 250,
+      maxlength: 2000,
     },
 
     /* ===== IMAGES ===== */
@@ -311,6 +311,10 @@ const eventSchema = new mongoose.Schema(
       },
 
       idRequired: {
+        type: Boolean,
+        default: false,
+      },
+      requireProfilePhoto: {
         type: Boolean,
         default: false,
       },

@@ -9,11 +9,12 @@ const Notification = require("../../models/client/notification.schema");
 const checkUserByEmail = async (req, res) => {
   try {
     const { email } = req.query;
-    if (!email) {
+    const normalizedEmail = typeof email === "string" ? email.trim().toLowerCase() : "";
+    if (!normalizedEmail) {
       return res.status(400).json({ success: false, message: "Email is required" });
     }
 
-    const user = await User.findOne({ email: email.toLowerCase() }).select("firstName surname email profilePicture");
+    const user = await User.findOne({ email: normalizedEmail }).select("firstName surname email profilePicture");
     if (!user) {
       return res.status(404).json({ success: false, message: "User not found" });
     }
@@ -37,7 +38,8 @@ const inviteCoOrganiser = async (req, res) => {
     const { coOrganiserEmail, listings, permissions } = req.body;
     const hostId = req.user.id;
 
-    if (!coOrganiserEmail || !listings || !permissions) {
+    const normalizedEmail = typeof coOrganiserEmail === "string" ? coOrganiserEmail.trim().toLowerCase() : "";
+    if (!normalizedEmail || !listings || !permissions) {
       return res.status(400).json({
         success: false,
         message: "Co-organiser email, listings, and permissions are required",
@@ -46,7 +48,7 @@ const inviteCoOrganiser = async (req, res) => {
 
     // 1. Prevent host from inviting themselves
     const hostUser = await User.findById(hostId).select("firstName surname email").lean();
-    if (hostUser && hostUser.email && hostUser.email.toLowerCase() === coOrganiserEmail.toLowerCase()) {
+    if (hostUser && hostUser.email && hostUser.email.toLowerCase() === normalizedEmail) {
       return res.status(400).json({
         success: false,
         message: "You cannot invite yourself as a co-organiser",
@@ -56,7 +58,7 @@ const inviteCoOrganiser = async (req, res) => {
     // 2. Prevent duplicate active pending invitations for the same co-organiser
     const existingInvitation = await CoOrganiserInvitation.findOne({
       host: hostId,
-      coOrganiserEmail: coOrganiserEmail.toLowerCase(),
+      coOrganiserEmail: normalizedEmail,
       status: "PENDING",
     });
 
@@ -68,7 +70,7 @@ const inviteCoOrganiser = async (req, res) => {
     }
 
     // Check if co-organiser exists in the system
-    const coOrganiser = await User.findOne({ email: coOrganiserEmail.toLowerCase() });
+    const coOrganiser = await User.findOne({ email: normalizedEmail });
 
     // 3. Securely validate listing ownership & prevent inviting existing active co-organisers
     const Event = require("../../models/client/event.schema");
@@ -87,11 +89,17 @@ const inviteCoOrganiser = async (req, res) => {
           message: `Authorization failed: You do not own listing ${item.listingId}`,
         });
       }
+      if (item.listingType === "EventCenter" && listing.archivedAt) {
+        return res.status(409).json({
+          success: false,
+          message: "Removed event centers cannot accept new co-organisers.",
+        });
+      }
 
       if (coOrganiser && listing.coOrganisers && listing.coOrganisers.some(id => id.toString() === coOrganiser._id.toString())) {
         return res.status(400).json({
           success: false,
-          message: `User is already an active co-organiser for listing ${listing.title || listing.name || item.listingId}.`,
+          message: `User is already an active co-organiser for listing ${listing.title || listing.venueName || listing.name || item.listingId}.`,
         });
       }
     }
@@ -99,7 +107,7 @@ const inviteCoOrganiser = async (req, res) => {
     // Create the invitation with initial permissionHistory record
     const invitation = await CoOrganiserInvitation.create({
       host: hostId,
-      coOrganiserEmail: coOrganiserEmail.toLowerCase(),
+      coOrganiserEmail: normalizedEmail,
       coOrganiser: coOrganiser ? coOrganiser._id : null,
       listings,
       permissions,
@@ -205,12 +213,34 @@ const getMyCoOrganiserInvitations = async (req, res) => {
 const getInvitationById = async (req, res) => {
   try {
     const { id } = req.params;
+    const userId = req.user.id;
+    const currentUser = await User.findById(userId).select("email").lean();
+    const userEmail = currentUser?.email?.toLowerCase() || "";
+
+    if (userEmail) {
+      await CoOrganiserInvitation.updateOne(
+        { _id: id, coOrganiser: null, coOrganiserEmail: userEmail },
+        { $set: { coOrganiser: userId } }
+      );
+    }
+
     const invitation = await CoOrganiserInvitation.findById(id)
       .populate("host", "firstName surname profilePicture")
       .populate("listings.listingId", "title name venueName images bannerImage type");
 
     if (!invitation) {
       return res.status(404).json({ success: false, message: "Invitation not found" });
+    }
+
+    const hostId = String(invitation.host?._id || invitation.host || "");
+    const recipientId = String(invitation.coOrganiser?._id || invitation.coOrganiser || "");
+    const recipientEmail = (invitation.coOrganiserEmail || "").toLowerCase();
+    if (
+      hostId !== String(userId) &&
+      recipientId !== String(userId) &&
+      (!userEmail || recipientEmail !== userEmail)
+    ) {
+      return res.status(403).json({ success: false, message: "Not authorized to view this invitation" });
     }
 
     res.json({
@@ -236,6 +266,15 @@ const respondToInvitation = async (req, res) => {
       return res.status(400).json({ success: false, message: "Invalid action" });
     }
 
+    const currentUser = await User.findById(userId).select("email firstName surname").lean();
+    const userEmail = currentUser?.email?.toLowerCase() || "";
+    if (userEmail) {
+      await CoOrganiserInvitation.updateOne(
+        { _id: id, coOrganiser: null, coOrganiserEmail: userEmail, status: "PENDING" },
+        { $set: { coOrganiser: userId } }
+      );
+    }
+
     const invitation = await CoOrganiserInvitation.findOneAndUpdate(
       { _id: id, coOrganiser: userId, status: "PENDING" },
       {
@@ -259,10 +298,14 @@ const respondToInvitation = async (req, res) => {
       return res.status(404).json({ success: false, message: "Invitation not found or already processed" });
     }
 
-    // If accepted, add co-organiser to the actual listings
+    // If accepted, grant organiser role to user and add co-organiser to the actual listings
     if (action === "ACCEPTED") {
       const Event = require("../../models/client/event.schema");
       const EventCenter = require("../../models/client/eventCenter.schema");
+
+      await User.findByIdAndUpdate(userId, {
+        $addToSet: { roles: "organiser" },
+      });
 
       for (const item of invitation.listings) {
         if (item.listingType === "Event") {
@@ -439,6 +482,38 @@ const removeCoOrganiser = async (req, res) => {
         metadata: { coOrganiserId },
         req,
       }).catch(() => {});
+    }
+
+    try {
+      const listingTitle = listing.title || listing.venueName || "a listing";
+      if (!isRemovingSelf) {
+        await dispatchNotification({
+          recipient: coOrganiserId,
+          sender: hostId,
+          type: NOTIFICATION_TYPES.CO_ORGANISER_REMOVED,
+          title: "Co-organiser access removed",
+          message: `Your co-organiser access for "${listingTitle}" has been removed.`,
+          referenceId: listingId,
+          referenceType: listingType,
+          data: { listingId: String(listingId), listingType },
+        });
+      } else if (listing.createdBy) {
+        const actorUser = await User.findById(hostId).select("firstName surname").lean();
+        const actorName = `${actorUser?.firstName || ""} ${actorUser?.surname || ""}`.trim() || "A co-organiser";
+        await dispatchNotification({
+          recipient: listing.createdBy,
+          sender: hostId,
+          type: NOTIFICATION_TYPES.SYSTEM,
+          targetRole: "organiser",
+          title: "Co-organiser left listing",
+          message: `${actorName} stepped down as co-organiser for "${listingTitle}".`,
+          referenceId: listingId,
+          referenceType: listingType,
+          data: { screen: "CoOrganiserList", listingId: String(listingId), listingType, targetRole: "organiser" },
+        });
+      }
+    } catch (notifErr) {
+      console.error("[REMOVE CO-ORGANISER NOTIFY ERROR]", notifErr?.message || notifErr);
     }
 
     res.json({

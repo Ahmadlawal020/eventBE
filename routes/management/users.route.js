@@ -1,16 +1,25 @@
 const express = require("express");
 const router = express.Router();
 const verifyAdmin = require("../../middleware/management/verifyAdmin");
+const verifyModerator = require("../../middleware/management/verifyModerator");
 const {
   getUsers,
   getUserDetails,
+  getAdminOrganiserFinanceLedger,
+  exportAdminOrganiserFinanceLedgerCsv,
   updateUserStatus,
   updateUserVerification,
+  updateUserLegalIdentity,
 } = require("../../controllers/management/users.controller");
 
-router.get("/", verifyAdmin, getUsers);
-router.get("/:id", verifyAdmin, getUserDetails);
-router.patch("/:id/status", verifyAdmin, updateUserStatus);
-router.patch("/:id/verification", verifyAdmin, updateUserVerification);
+// User account and identity management is restricted to moderators and owners.
+router.use(verifyAdmin, verifyModerator);
+router.get("/", getUsers);
+router.get("/:id/finance-ledger/export.csv", exportAdminOrganiserFinanceLedgerCsv);
+router.get("/:id/finance-ledger", getAdminOrganiserFinanceLedger);
+router.get("/:id", getUserDetails);
+router.patch("/:id/status", updateUserStatus);
+router.patch("/:id/verification", updateUserVerification);
+router.patch("/:id/legal-identity", updateUserLegalIdentity);
 
 module.exports = router;

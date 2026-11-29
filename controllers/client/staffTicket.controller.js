@@ -24,6 +24,11 @@ const verifyStaffEventAccess = async (staffId, eventId) => {
     return { error: "You do not have staff access to this event.", status: 403 };
   }
 
+  const allowedPerms = ["SCAN_TICKET", "MANAGE_TICKETS", "ALL_ACCESS"];
+  if (!invitation.permissions?.some((p) => allowedPerms.includes(p))) {
+    return { error: "Ticket or check-in permission is required to view attendees.", status: 403 };
+  }
+
   return { invitation };
 };
 
@@ -145,7 +150,9 @@ exports.getStaffEventTickets = async (req, res) => {
 
     if (status === "SCANNED" || status === "REDEEMED") {
       query.status = "REDEEMED";
-    } else if (status === "BOUGHT" || status === "UNREDEEMED") {
+    } else if (status === "UNREDEEMED") {
+      query.status = "UNREDEEMED";
+    } else if (status === "BOUGHT") {
       query.status = { $in: ["UNREDEEMED", "REDEEMED"] };
     } else if (status === "CANCELLED") {
       query.status = "CANCELLED";
@@ -158,6 +165,7 @@ exports.getStaffEventTickets = async (req, res) => {
     const skip = (parseInt(page) - 1) * parseInt(limit);
 
     const tickets = await UserEventTicket.find(query)
+      .select("-qrPayload -ticketSnapshot.price")
       .populate("owner", "firstName surname email profilePicture phoneNumber")
       .sort({ createdAt: -1 })
       .skip(skip)
@@ -196,6 +204,7 @@ exports.getStaffTicketDetails = async (req, res) => {
     }
 
     const ticket = await UserEventTicket.findById(ticketId)
+      .select("-qrPayload -ticketSnapshot.price")
       .populate("owner", "firstName surname email profilePicture phoneNumber")
       .populate("eventId", "title status images schedule");
 
@@ -239,13 +248,22 @@ exports.searchStaffTickets = async (req, res) => {
       return res.status(access.status).json({ success: false, message: access.error });
     }
 
-    // Search by ticket number first
+    const safeSearch = String(searchQuery).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+    // Search by ticket number or walk-in guestDetails first
     let tickets = await UserEventTicket.find({
       eventId: new mongoose.Types.ObjectId(eventId),
-      ticketNumber: { $regex: searchQuery, $options: "i" },
-    }).populate("owner", "firstName surname email profilePicture phoneNumber");
+      $or: [
+        { ticketNumber: { $regex: safeSearch, $options: "i" } },
+        { "guestDetails.fullName": { $regex: safeSearch, $options: "i" } },
+        { "guestDetails.email": { $regex: safeSearch, $options: "i" } },
+        { "guestDetails.phoneNumber": { $regex: safeSearch, $options: "i" } },
+      ],
+    })
+      .select("-qrPayload -ticketSnapshot.price")
+      .populate("owner", "firstName surname email profilePicture phoneNumber");
 
-    // If not found, search by owner details (using populated field won't work, use aggregate)
+    // If not found, search by owner details (using aggregate)
     if (tickets.length === 0) {
       tickets = await UserEventTicket.aggregate([
         { $match: { eventId: new mongoose.Types.ObjectId(eventId) } },
@@ -257,13 +275,13 @@ exports.searchStaffTickets = async (req, res) => {
             as: "owner",
           },
         },
-        { $unwind: "$owner" },
+        { $unwind: { path: "$owner", preserveNullAndEmptyArrays: true } },
         {
           $match: {
             $or: [
-              { "owner.firstName": { $regex: searchQuery, $options: "i" } },
-              { "owner.surname": { $regex: searchQuery, $options: "i" } },
-              { "owner.email": { $regex: searchQuery, $options: "i" } },
+              { "owner.firstName": { $regex: safeSearch, $options: "i" } },
+              { "owner.surname": { $regex: safeSearch, $options: "i" } },
+              { "owner.email": { $regex: safeSearch, $options: "i" } },
             ],
           },
         },
@@ -275,8 +293,11 @@ exports.searchStaffTickets = async (req, res) => {
             redeemedAt: 1,
             checkIn: 1,
             createdAt: 1,
+            walkInBuyer: 1,
+            guestDetails: 1,
             eventSnapshot: 1,
-            ticketSnapshot: 1,
+            "ticketSnapshot.name": 1,
+            "ticketSnapshot.ticketType": 1,
             "owner._id": 1,
             "owner.firstName": 1,
             "owner.surname": 1,
@@ -382,7 +403,9 @@ exports.staffCancelTicket = async (req, res) => {
       return res.status(access.status).json({ success: false, message: access.error });
     }
 
-    if (!access.invitation.permissions?.includes("ALL_ACCESS")) return res.status(403).json({ success: false, message: "Full ticket-management access is required to cancel an issued ticket." });
+    if (!access.invitation.permissions?.some((p) => ["MANAGE_TICKETS", "SCAN_TICKET", "ALL_ACCESS"].includes(p))) {
+      return res.status(403).json({ success: false, message: "Ticket or check-in permission is required to request a ticket void." });
+    }
     if (ticket.status === "CANCELLED") {
       return res.status(400).json({ success: false, message: "Ticket is already cancelled." });
     }

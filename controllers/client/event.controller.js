@@ -129,7 +129,35 @@ const createEvent = async (req, res) => {
     const savedEvent = await mongoose.connection.transaction(async session => {
       if (images?.length || performers?.length) await require("../../services/eventMedia.service").attachMedia(
         { images, performers }, {}, newEvent._id, req.user.id, session);
-      return newEvent.save({ session });
+      const created = await newEvent.save({ session });
+      const { recordEventActivity } = require("../../services/recordAudit.service");
+      await recordEventActivity({
+        event: created._id,
+        eventDoc: created,
+        organiser: req.user.id,
+        action: "EVENT_CREATED",
+        actorId: req.user.id,
+        actorRole: "ORGANISER",
+        summary: `Created event "${created.title || "Untitled event"}" (${created.status})`,
+        newValue: { status: created.status, eventType: created.eventType },
+        req,
+        session,
+      });
+      if (created.status === "LISTED") {
+        await recordEventActivity({
+          event: created._id,
+          eventDoc: created,
+          organiser: req.user.id,
+          action: "EVENT_PUBLISHED",
+          actorId: req.user.id,
+          actorRole: "ORGANISER",
+          summary: `Published event "${created.title || "Untitled event"}" live`,
+          newValue: { status: "LISTED" },
+          req,
+          session,
+        });
+      }
+      return created;
     });
 
     res.status(201).json({
@@ -156,14 +184,18 @@ const getEvents = async (req, res) => {
     const limit = Math.min(50, Math.max(1, parseInt(req.query.limit) || 20));
     const skip = (page - 1) * limit;
 
+    const publicFilter = {
+      status: "LISTED",
+      "moderation.status": { $nin: ["UNLISTED", "CANCELLED"] },
+    };
     const [events, total] = await Promise.all([
-      Event.find({ status: "LISTED" })
-        .populate("createdBy", "firstName surname")
+      Event.find(publicFilter)
+        .populate("createdBy", "firstName surname preferredFirstName")
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limit)
         .lean(),
-      Event.countDocuments({ status: "LISTED" }),
+      Event.countDocuments(publicFilter),
     ]);
 
     res.json({
@@ -186,10 +218,10 @@ const getEventById = async (req, res) => {
     const event = await Event.findById(id)
       .populate(
         "createdBy",
-        "firstName surname profilePicture isIdentityVerified isPhoneVerified",
+        "firstName surname preferredFirstName profilePicture isIdentityVerified isPhoneVerified",
       )
-      .populate("coOrganisers", "firstName surname profilePicture")
-      .populate("staff", "firstName surname profilePicture");
+      .populate("coOrganisers", "firstName surname preferredFirstName profilePicture")
+      .populate("staff", "firstName surname preferredFirstName profilePicture");
     if (!event)
       return res
         .status(404)
@@ -197,10 +229,27 @@ const getEventById = async (req, res) => {
 
     if (!require("../../services/listingVisibility").canViewListing(event, req.user)) return res.status(404).json({ success: false, message: "Listing is not available." });
 
+    const viewerId = req.user?.id ? String(req.user.id) : "";
+    const isTeamViewer = Boolean(
+      viewerId &&
+      (String(event.createdBy?._id || event.createdBy) === viewerId ||
+        (event.coOrganisers || []).some((u) => String(u?._id || u) === viewerId) ||
+        (event.staff || []).some((u) => String(u?._id || u) === viewerId)),
+    );
+    let responseData = event;
+    if (isTeamViewer) {
+      const { getEventBookingLockSummary } = require("../../services/listingBookingGuard.service");
+      if (typeof getEventBookingLockSummary === "function") {
+        const bookingLock = await getEventBookingLockSummary(event);
+        const plain = typeof event.toObject === "function" ? event.toObject() : event;
+        responseData = { ...plain, bookingLock };
+      }
+    }
+
     res.json({
       success: true,
       message: "Event fetched successfully",
-      data: event,
+      data: responseData,
     });
   } catch (err) {
     console.error(err);
@@ -214,7 +263,7 @@ const getMyDraftEvents = async (req, res) => {
     const drafts = await Event.find({
       status: "IN_PROGRESS",
       $or: [{ createdBy: req.user.id }, { coOrganisers: req.user.id }],
-    }).populate("createdBy", "firstName surname");
+    }).populate("createdBy", "firstName surname preferredFirstName");
 
     res.json({
       success: true,
@@ -291,7 +340,7 @@ const updateEvent = async (req, res) => {
     delete updatePayload.previousTicketPolicy;
     delete updatePayload.expectedUpdatedAt;
     if (prevEvent.status === "CANCELLED" &&
-        (updatePayload.status !== undefined || updatePayload.isDraft !== undefined)) {
+      (updatePayload.status !== undefined || updatePayload.isDraft !== undefined)) {
       return res.status(409).json({ success: false, message: "A cancelled event cannot be relisted. Create a new event instead." });
     }
     const { occurrenceEnded, changeSchedule } = require("../../services/eventOccurrence.service");
@@ -439,6 +488,7 @@ const updateEvent = async (req, res) => {
     }
     delete updatePayload.isDraft;
     let adjustedTicketCount = 0;
+    let postCommitEventNotify = null;
     const updatedEvent = await mongoose.connection.transaction(async session => {
       const locked = await Event.findOneAndUpdate(
         { _id: id, status: prevEvent.status, updatedAt: prevEvent.updatedAt },
@@ -449,6 +499,40 @@ const updateEvent = async (req, res) => {
       if (updatePayload.schedule && await require("../../models/client/userEventTicket.schema").exists({ eventId: id, refundHold: true }).session(session))
         throw Object.assign(Error("Resolve tickets held for refund settlement before changing dates."), { status: 409 });
       const restarted = await changeSchedule(locked, updatePayload, req.body.previousTicketPolicy, session);
+      const needsTicketGuardCheck =
+        !restarted &&
+        ["eventType", "location", "title", "arrivalGuide", "performers"].some((k) =>
+          Object.hasOwn(updatePayload, k),
+        );
+      if (needsTicketGuardCheck) {
+        const {
+          findActiveEventTickets,
+          evaluateEventPostBookingEdit,
+        } = require("../../services/listingBookingGuard.service");
+        if (typeof findActiveEventTickets === "function") {
+          const activeTickets = await findActiveEventTickets(id, locked.occurrence || 0, session);
+          if (activeTickets.length > 0) {
+            const lockedObj = typeof locked.toObject === "function" ? locked.toObject() : locked;
+            const guardResult = evaluateEventPostBookingEdit(
+              lockedObj,
+              { ...lockedObj, ...updatePayload },
+              Object.keys(updatePayload),
+            );
+            if (guardResult.blockedReason) {
+              throw Object.assign(Error(guardResult.blockedReason), {
+                status: 409,
+                code: guardResult.code || "ACTIVE_TICKETS_LOCK",
+              });
+            }
+            if (guardResult.operationalChanges.length > 0) {
+              postCommitEventNotify = {
+                tickets: activeTickets,
+                changes: guardResult.operationalChanges,
+              };
+            }
+          }
+        }
+      }
       if (updatePayload.capacity !== undefined || restarted) await require("../../services/eventCapacity.service").assertEventCapacity(
         { _id: locked._id, occurrence: updatePayload.occurrence ?? locked.occurrence, capacity: updatePayload.capacity ?? locked.capacity }, 0, session);
       const result = await Event.findByIdAndUpdate(id, { $set: updatePayload }, { new: true, runValidators: true, session });
@@ -460,10 +544,27 @@ const updateEvent = async (req, res) => {
           const filter = { eventId: id, ...occurrenceFilter(locked.occurrence || 0), status: "UNREDEEMED" };
           const holders = await UserTicket.distinct("owner", filter).session(session);
           await UserTicket.updateMany(filter, { $set: { validSchedule: result.schedule } }, { session });
+          const rawFrom = result.schedule?.from || locked.schedule?.from;
+          const parsedFrom = rawFrom ? new Date(rawFrom) : null;
+          const bookingTz =
+            (typeof process !== "undefined" && process.env?.BOOKING_TIME_ZONE) ||
+            "Africa/Lagos";
+          const formattedStart =
+            parsedFrom && Number.isFinite(parsedFrom.getTime())
+              ? new Intl.DateTimeFormat("en-GB", {
+                timeZone: bookingTz,
+                day: "numeric",
+                month: "short",
+                year: "numeric",
+                hour: "2-digit",
+                minute: "2-digit",
+                hourCycle: "h23",
+              }).format(parsedFrom)
+              : "soon";
           await require("../../services/refundNotifications.service").queueNotices(holders.map(recipient => ({
             key: "event-rescheduled:" + id + ":" + result.updatedAt.getTime() + ":" + recipient,
             recipient, sender: result.createdBy, type: "SYSTEM", title: "Event dates changed",
-            message: '"' + result.title + '" has new dates: ' + new Date(result.schedule.from).toISOString() + '. Your ticket remains valid. Open Tickets for details.',
+            message: '"' + result.title + '" has new dates starting ' + formattedStart + '. Your ticket remains valid. Open Tickets for details.',
             data: { eventId: id, screen: "Tickets" },
           })), session);
         }
@@ -472,7 +573,7 @@ const updateEvent = async (req, res) => {
       let recordEventActivity = null;
       try {
         ({ recordEventActivity } = require("../../services/recordAudit.service"));
-      } catch (_) {}
+      } catch (_) { }
       const scheduleChanged =
         Boolean(updatePayload.schedule) &&
         (String(locked.schedule?.from || "") !== String(result.schedule?.from || "") ||
@@ -533,6 +634,20 @@ const updateEvent = async (req, res) => {
       return result;
     });
 
+    if (updatedEvent && postCommitEventNotify?.changes?.length) {
+      try {
+        const { notifyEventHoldersOfDetailsUpdate } = require("../../services/listingBookingGuard.service");
+        await notifyEventHoldersOfDetailsUpdate({
+          event: updatedEvent,
+          tickets: postCommitEventNotify.tickets,
+          changes: postCommitEventNotify.changes,
+          actorId: req.user.id,
+        });
+      } catch (notifyErr) {
+        console.error("[EVENT UPDATE HOLDER NOTIFY ERROR]", notifyErr);
+      }
+    }
+
     res.json({
       success: true,
       message: adjustedTicketCount > 0
@@ -544,7 +659,13 @@ const updateEvent = async (req, res) => {
 
   } catch (err) {
     console.error("[UPDATE EVENT]", err);
-    if (err.status === 409) return res.status(409).json({ success: false, message: err.message });
+    if (err.status === 409) {
+      return res.status(409).json({
+        success: false,
+        message: err.message,
+        ...(err.code ? { code: err.code } : {}),
+      });
+    }
     if (err.status === 400 || err.name === "ValidationError" || err.name === "CastError") {
       return res.status(400).json({
         success: false,
@@ -711,7 +832,7 @@ const deleteEvent = async (req, res) => {
       const draft = await Event.findOneAndUpdate({ _id: id, status: "IN_PROGRESS", createdBy: req.user.id },
         { $inc: { saleVersion: 1 } }, { new: true, session });
       if (!draft || await require("../../models/client/eventBooking.schema").exists({ eventId: id }).session(session) ||
-          await require("../../models/client/eventRefund.schema").exists({ eventId: id }).session(session)) {
+        await require("../../models/client/eventRefund.schema").exists({ eventId: id }).session(session)) {
         throw Object.assign(new Error("Only unused drafts can be deleted. Cancel or unlist published events to preserve buyer and refund records."), { statusCode: 409 });
       }
       await Ticket.deleteMany({ eventId: id }, { session });
@@ -845,11 +966,32 @@ const deleteEventPerformer = async (req, res) => {
       });
     }
 
+    const removedName = performer.name;
     event.performers = event.performers.filter(
       (p) => p._id.toString() !== performerId,
     );
 
     await event.save();
+
+    if (event.status === "LISTED") {
+      try {
+        const {
+          findActiveEventTickets,
+          notifyEventHoldersOfDetailsUpdate,
+        } = require("../../services/listingBookingGuard.service");
+        const activeTickets = await findActiveEventTickets(event._id, event.occurrence || 0);
+        if (activeTickets.length > 0) {
+          await notifyEventHoldersOfDetailsUpdate({
+            event,
+            tickets: activeTickets,
+            changes: [`Performer "${removedName}" removed from lineup`],
+            actorId: req.user.id,
+          });
+        }
+      } catch (notifyErr) {
+        console.error("[DELETE PERFORMER NOTIFY ERROR]", notifyErr);
+      }
+    }
 
     res.json({
       success: true,

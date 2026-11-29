@@ -28,9 +28,9 @@ const eventSettingsSchema = new Schema(
             },
             maxDescriptionLength: {
                 type: Number,
-                default: 250,
+                default: 2000,
                 min: 50,
-                max: 250,
+                max: 5000,
             },
             minImages: { type: Number, default: 1, min: 0, max: 30 },
             maxImages: { type: Number, default: 10, min: 1, max: 50 },

@@ -1,6 +1,7 @@
 const express = require("express");
 const router = express.Router();
 const verifyAdmin = require("../../middleware/management/verifyAdmin");
+const { requireAdminRoles } = verifyAdmin;
 const {
   getStaffMembers,
   getStaffById,
@@ -13,7 +14,7 @@ const {
   deleteStaff,
 } = require("../../controllers/management/staff.controller");
 
-router.use(verifyAdmin); // Protect all routes
+router.use(verifyAdmin, requireAdminRoles(["admin", "super_admin", "superadmin"])); // Protect all routes
 
 router.get("/", getStaffMembers);
 router.post("/invite", inviteStaff);

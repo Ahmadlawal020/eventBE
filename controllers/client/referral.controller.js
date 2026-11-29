@@ -2,9 +2,12 @@ const asyncHandler = require("express-async-handler");
 const {
   getReferralStats,
   applyReferralCode,
+  requestReferralPayout,
+  getUserReferralPayoutReceipt,
+  flagReferralPayoutIssue,
 } = require("../../services/referral.service");
 
-// @desc    Get user referral dashboard stats, link, list of referred users & earnings
+// @desc    Get user referral dashboard stats, link, list of referred users, earnings & payouts
 // @route   GET /api/referrals/stats
 // @access  Private
 const getUserReferralStats = asyncHandler(async (req, res) => {
@@ -45,7 +48,64 @@ const applyUserReferralCode = asyncHandler(async (req, res) => {
   }
 });
 
+// @desc    Request manual referral commission payout
+// @route   POST /api/referrals/payout-requests
+// @access  Private
+const createUserReferralPayoutRequest = asyncHandler(async (req, res) => {
+  try {
+    const created = await requestReferralPayout(req.user.id, req.body || {});
+    return res.status(201).json({
+      success: true,
+      message: "Referral payout request submitted. Management will transfer your funds and upload the receipt.",
+      data: created,
+    });
+  } catch (error) {
+    return res.status(error.statusCode || 400).json({
+      success: false,
+      message: error.message || "Could not submit payout request.",
+    });
+  }
+});
+
+// @desc    View signed receipt URL for a settled referral payout
+// @route   GET /api/referrals/payouts/:id/receipt
+// @access  Private
+const getReferralPayoutReceipt = asyncHandler(async (req, res) => {
+  try {
+    const data = await getUserReferralPayoutReceipt(req.user.id, req.params.id);
+    res.set("Cache-Control", "no-store");
+    return res.status(200).json({ success: true, data });
+  } catch (error) {
+    return res.status(error.statusCode || 404).json({
+      success: false,
+      message: error.message || "Could not load payout receipt.",
+    });
+  }
+});
+
+// @desc    Flag an issue with a referral payout for finance support review
+// @route   POST /api/referrals/payouts/:id/flag
+// @access  Private
+const flagUserReferralPayout = asyncHandler(async (req, res) => {
+  try {
+    const updated = await flagReferralPayoutIssue(req.user.id, req.params.id, req.body?.message);
+    return res.status(200).json({
+      success: true,
+      message: "Issue reported to Finance Management.",
+      data: updated,
+    });
+  } catch (error) {
+    return res.status(error.statusCode || 400).json({
+      success: false,
+      message: error.message || "Could not report payout issue.",
+    });
+  }
+});
+
 module.exports = {
   getUserReferralStats,
   applyUserReferralCode,
+  createUserReferralPayoutRequest,
+  getReferralPayoutReceipt,
+  flagUserReferralPayout,
 };

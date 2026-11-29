@@ -87,7 +87,7 @@ function formatVenueBookingsCsv({
     const row = [
       bookingKey,
       b.ticketNumber || "",
-      b.eventCenter?.venueName || "",
+      b.venueSnapshot?.venueName || b.eventCenter?.venueName || "",
       isManual ? "MANUAL" : "PLATFORM",
       b.bookingMode || (isManual ? "DIRECT" : "INSTANT"),
       b.guestName || b.guestDetails?.fullName || "",
@@ -158,15 +158,36 @@ function generateVenueInvoicePDF({
     const isPaidInFull = calc.balanceMinor === 0 && booking.status !== "CANCELLED";
     const docTitle = isPaidInFull ? "BOOKING RECEIPT" : "BOOKING INVOICE";
 
+    const snap = booking?.venueSnapshot || null;
+    const snapLoc = snap?.location || null;
+    const snapshotAddress = snapLoc
+      ? [
+          snapLoc.addressString || snapLoc.street,
+          snapLoc.city,
+          snapLoc.state,
+          snapLoc.country,
+        ]
+          .filter(Boolean)
+          .join(", ")
+      : "";
+    const effectiveVenueName =
+      snap?.venueName || venueName || booking.eventCenter?.venueName || "Event Center";
+    const liveVenueName = venueName || booking.eventCenter?.venueName || "";
+    const displayVenueHeading =
+      snap?.venueName && liveVenueName && snap.venueName !== liveVenueName
+        ? `${snap.venueName} (currently listed as ${liveVenueName})`
+        : effectiveVenueName;
+    const effectiveVenueAddress = snapshotAddress || venueAddress || "";
+
     // Header
     doc.fontSize(22).font("Helvetica-Bold").fillColor("#111111").text("Munasaba", 50, 50);
     doc
       .fontSize(10)
       .font("Helvetica")
       .fillColor("#6B7280")
-      .text(venueName || booking.eventCenter?.venueName || "Event Center", 50, 76);
-    if (venueAddress) {
-      doc.fontSize(8.5).fillColor("#6B7280").text(venueAddress, 50, 90, { width: 260 });
+      .text(displayVenueHeading, 50, 76, { width: 260 });
+    if (effectiveVenueAddress) {
+      doc.fontSize(8.5).fillColor("#6B7280").text(effectiveVenueAddress, 50, 92, { width: 260 });
     }
 
     doc
@@ -243,6 +264,18 @@ function generateVenueInvoicePDF({
     }
     if (opsRecord?.paymentDueDate) {
       doc.text(`Payment Due Date: ${new Date(opsRecord.paymentDueDate).toISOString().slice(0, 10)}`, 310, rightY);
+      rightY += 14;
+    }
+    if (snap?.capacity?.max != null) {
+      doc.text(`Booked Capacity: Up to ${Number(snap.capacity.max).toLocaleString("en-US")} guests`, 310, rightY, { width: 235 });
+      rightY += 14;
+    }
+    if (snap?.checkIn?.start || snap?.checkOut?.by) {
+      const checkInLabel = snap.checkIn?.isFlexible
+        ? "Flexible"
+        : [snap.checkIn?.start, snap.checkIn?.end].filter(Boolean).join("–") || "-";
+      const checkOutLabel = snap.checkOut?.by || "-";
+      doc.text(`Check-In / Out: ${checkInLabel} / by ${checkOutLabel}`, 310, rightY, { width: 235 });
       rightY += 14;
     }
 

@@ -17,10 +17,15 @@ const oid = (value) => {
   return new mongoose.Types.ObjectId(value);
 };
 async function owner(req) {
+  const { hasVenuePermission } = require("../../services/venueAccess.service");
   const event = await Venue.findById(oid(req.params.id))
-    .select("createdBy")
+    .select("_id createdBy")
     .lean();
-  if (!event || String(event.createdBy) !== String(req.user.id))
+  if (!event) throw Object.assign(new Error("Event center not found."), { status: 404 });
+  const allowed =
+    String(event.createdBy) === String(req.user.id) ||
+    (await hasVenuePermission(req.user.id, event, ["VIEW_FINANCES", "MANAGE_BOOKINGS"]));
+  if (!allowed)
     throw Object.assign(new Error("Event center not found."), { status: 404 });
   return event;
 }

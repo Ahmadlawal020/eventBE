@@ -5,7 +5,11 @@ let scheduler, server, closing = false;
 async function shutdown(exitCode = 0) {
   if (closing) return; closing = true;
   const deadline = setTimeout(() => process.exit(1), 30000); deadline.unref();
-  try { if (server) server.close(); if (scheduler) await scheduler.stop(); await mongoose.disconnect(); }
+  try {
+    if (server) await new Promise((resolve) => server.close(() => resolve()));
+    if (scheduler) await scheduler.stop();
+    await mongoose.disconnect();
+  }
   finally { clearTimeout(deadline); process.exitCode = exitCode; }
 }
 async function main() {
@@ -27,5 +31,6 @@ async function main() {
   server.listen(Number(process.env.WORKER_PORT || 5002), process.env.WORKER_HOST || "0.0.0.0", () => console.log(JSON.stringify({ workerPort: server.address().port })));
 }
 process.on("SIGTERM", () => void shutdown()); process.on("SIGINT", () => void shutdown());
-process.on("unhandledRejection", () => void shutdown(1)); process.on("uncaughtException", () => void shutdown(1));
+process.on("unhandledRejection", (reason) => { console.error("[WORKER UNHANDLED REJECTION]", reason); void shutdown(1); });
+process.on("uncaughtException", (error) => { console.error("[WORKER UNCAUGHT EXCEPTION]", error); void shutdown(1); });
 main().catch(error => { console.error("[WORKER STARTUP]", error.message); void shutdown(1); });

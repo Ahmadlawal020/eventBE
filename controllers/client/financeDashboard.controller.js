@@ -8,6 +8,7 @@ const EventRefund = require("../../models/client/eventRefund.schema");
 const VenuePayout = require("../../models/client/venuePayout.schema");
 const OrganiserExpense = require("../../models/client/organiserExpense.schema");
 const { getPaymentGateway } = require("../../services/payment");
+const { evaluateBankAccountNameMatch } = require("../../utils/bankAccountNameMatch");
 const { loadEventMoney } = require("../../services/eventMoney.service");
 const { loadVenueMoney } = require("../../services/venueMoney.service");
 const { venueFinanceSummary } = require("../../services/venueFinanceSummary.service");
@@ -26,214 +27,41 @@ const mongoose = require("mongoose");
 
 const gateway = getPaymentGateway();
 
-/**
- * Shared loader for organiser financial context (owned + VIEW_FINANCES / ALL_ACCESS
- * co-organiser events and venues, bookings, refunds, operations, payouts, expenses).
- */
-async function loadOrganiserFinanceContext(userId, { populateCustomers = false } = {}) {
-  const userObjectId = new mongoose.Types.ObjectId(userId);
-  const [user, userEvents, candidateVenues] = await Promise.all([
-    User.findById(userId).select("firstName surname fullName email bankDetails vendorAccountCode").lean(),
-    financialEvents(userObjectId),
-    EventCenter.find({
-      $or: [{ createdBy: userObjectId }, { coOrganisers: userObjectId }],
-    })
-      .select("_id venueName status createdBy availability basePrice images location createdAt updatedAt")
-      .lean(),
-  ]);
+const RESOLVED_BANK_CACHE_TTL_MS = 15 * 60 * 1000;
+const RESOLVED_BANK_CACHE_MAX_SIZE = 500;
+const resolvedBankAccountCache = new Map();
 
-  const venueInvites = candidateVenues.some((v) => String(v.createdBy) !== String(userId))
-    ? await CoOrganiserInvitation.find({
-        coOrganiser: userObjectId,
-        status: "ACCEPTED",
-        permissions: { $in: ["VIEW_FINANCES", "ALL_ACCESS"] },
-      })
-        .select("host listings")
-        .lean()
-    : [];
-
-  const ownedVenues = candidateVenues.filter((v) => {
-    if (String(v.createdBy) === String(userId)) return true;
-    return venueInvites.some(
-      (inv) =>
-        String(inv.host) === String(v.createdBy) &&
-        (inv.listings || []).some((l) => String(l.listingId) === String(v._id)),
-    );
-  });
-
-  const eventIds = userEvents.map((e) => e._id);
-  const eventMap = new Map(userEvents.map((e) => [String(e._id), e.title]));
-  const financeVenueIds = ownedVenues.map((v) => v._id);
-  const venueNameById = new Map(ownedVenues.map((v) => [String(v._id), v.venueName || "Event Venue"]));
-  const venueMatch =
-    financeVenueIds.length > 0
-      ? { $or: [{ organiser: userObjectId }, { eventCenter: { $in: financeVenueIds } }] }
-      : { organiser: userObjectId };
-
-  const expenseOr = [{ organiser: userObjectId }];
-  if (eventIds.length > 0) expenseOr.push({ listingType: "Event", listingId: { $in: eventIds } });
-  if (financeVenueIds.length > 0) expenseOr.push({ listingType: "EventCenter", listingId: { $in: financeVenueIds } });
-
-  const [directBookings, eventMoneyData, venueBookingsForPayout, expenses] = await Promise.all([
-    getManualBookings(ownedVenues),
-    loadEventMoney(eventIds),
-    financeVenueIds.length > 0
-      ? EventCenterBooking.find(venueMatch).select("_id").lean()
-      : [],
-    OrganiserExpense.find({ isDeleted: false, $or: expenseOr })
-      .sort({ incurredAt: -1 })
-      .lean(),
-  ]);
-
-  const venueBookingIds = venueBookingsForPayout.map((b) => b._id);
-  const payoutQuery =
-    venueBookingIds.length > 0
-      ? { $or: [{ organiser: userObjectId }, { booking: { $in: venueBookingIds } }] }
-      : { organiser: userObjectId };
-
-  const [venueMoneyData, payoutRecords] = await Promise.all([
-    loadVenueMoney(financeVenueIds, directBookings),
-    VenuePayout.find(payoutQuery)
-      .populate({
-        path: "booking",
-        select: "eventCenter ticketNumber",
-        populate: { path: "eventCenter", select: "venueName" },
-      })
-      .sort({ createdAt: -1 })
-      .lean(),
-  ]);
-
-  let populatedVenueBookings = venueMoneyData.bookings || [];
-  let populatedEventBookings = eventMoneyData.bookings || [];
-  let populatedVenueRefunds = venueMoneyData.refunds || [];
-  let populatedEventRefunds = eventMoneyData.refunds || [];
-
-  if (populateCustomers) {
-    const [vb, eb, vr, er] = await Promise.all([
-      financeVenueIds.length > 0
-        ? EventCenterBooking.find(venueMatch)
-            .populate("eventCenter", "venueName")
-            .populate("buyer", "firstName surname fullName email")
-            .sort({ createdAt: -1 })
-            .lean()
-        : [],
-      eventIds.length > 0
-        ? EventBooking.find({ eventId: { $in: eventIds } })
-            .populate("buyer", "firstName surname fullName email")
-            .sort({ createdAt: -1 })
-            .lean()
-        : [],
-      financeVenueIds.length > 0
-        ? EventCenterRefund.find({
-            $or: [{ organiser: userObjectId }, { eventCenterId: { $in: financeVenueIds } }],
-            $and: [
-              {
-                $or: [
-                  { markedPaidAt: { $type: "date" } },
-                  { "installments.0": { $exists: true } },
-                  { status: "CONFIRMED_BY_BUYER" },
-                ],
-              },
-            ],
-          })
-            .select("eventCenterId buyer amountMinor sentMinor confirmedMinor installments currency markedPaidAt confirmedAt status organiserReference createdAt")
-            .populate("eventCenterId", "venueName")
-            .populate("buyer", "firstName surname fullName email")
-            .sort({ updatedAt: -1 })
-            .lean()
-        : [],
-      eventIds.length > 0
-        ? EventRefund.find({
-            eventId: { $in: eventIds },
-            markedPaidAt: { $type: "date" },
-          })
-            .select("eventId buyer amountMinor currency markedPaidAt confirmedAt status organiserReference")
-            .populate("eventId", "title")
-            .populate("buyer", "firstName surname fullName email")
-            .sort({ markedPaidAt: -1 })
-            .lean()
-        : [],
-    ]);
-    populatedVenueBookings = vb;
-    populatedEventBookings = eb;
-    populatedVenueRefunds = vr;
-    populatedEventRefunds = er;
-  }
-
-  return {
-    user,
-    userObjectId,
-    userEvents,
-    ownedVenues,
-    eventIds,
-    financeVenueIds,
-    eventMap,
-    venueNameById,
-    venueMatch,
-    directBookings,
-    eventMoneyData,
-    venueMoneyData,
-    payoutRecords,
-    expenses,
-    populatedVenueBookings,
-    populatedEventBookings,
-    populatedVenueRefunds,
-    populatedEventRefunds,
-  };
+function makeBankCacheKey(userId, bankCode, accountNumber) {
+  return `${String(userId)}:${String(bankCode).trim()}:${String(accountNumber).trim()}`;
 }
 
-function combineCurrencyTotals(eventBreakdown = [], venueBreakdown = [], expenses = []) {
-  const map = new Map();
-  const get = (currency) => {
-    const code = currency || "NGN";
-    if (!map.has(code)) {
-      map.set(code, {
-        currency: code,
-        ticketNetEarnings: 0,
-        venueNetEarnings: 0,
-        totalNetEarnings: 0,
-        totalRefundsSent: 0,
-        totalRefundsOwed: 0,
-        totalExpenses: 0,
-        netProfit: 0,
-      });
-    }
-    return map.get(code);
-  };
+function getCachedResolvedBankAccount(userId, bankCode, accountNumber) {
+  const key = makeBankCacheKey(userId, bankCode, accountNumber);
+  const entry = resolvedBankAccountCache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    resolvedBankAccountCache.delete(key);
+    return null;
+  }
+  return entry.data;
+}
 
-  for (const row of eventBreakdown) {
-    const r = get(row.currency);
-    r.ticketNetEarnings += Number(row.netEventEarnings || 0);
-    r.totalRefundsSent += Number(row.refundsSent || 0);
-    r.totalRefundsOwed += Number(row.refundsOwed || 0);
+function setCachedResolvedBankAccount(userId, bankCode, accountNumber, data) {
+  if (resolvedBankAccountCache.size >= RESOLVED_BANK_CACHE_MAX_SIZE) {
+    const oldestKey = resolvedBankAccountCache.keys().next().value;
+    if (oldestKey !== undefined) resolvedBankAccountCache.delete(oldestKey);
   }
-  for (const row of venueBreakdown) {
-    const r = get(row.currency);
-    r.venueNetEarnings += Number(row.netOrganiserEarnings || 0);
-    r.totalRefundsSent += Number(row.totalRefundsSent || 0);
-    r.totalRefundsOwed += Number(row.totalRefundsOwed || 0);
-  }
-  for (const exp of expenses) {
-    if (exp.isDeleted) continue;
-    const r = get(exp.currency);
-    r.totalExpenses += (exp.amountMinor || 0) / 100;
-  }
-
-  return [...map.values()].map((r) => {
-    const totalNet = r.ticketNetEarnings + r.venueNetEarnings;
-    return {
-      currency: r.currency,
-      ticketNetEarnings: Number(r.ticketNetEarnings.toFixed(2)),
-      venueNetEarnings: Number(r.venueNetEarnings.toFixed(2)),
-      totalNetEarnings: Number(totalNet.toFixed(2)),
-      totalRefundsSent: Number(r.totalRefundsSent.toFixed(2)),
-      totalRefundsOwed: Number(r.totalRefundsOwed.toFixed(2)),
-      totalExpenses: Number(r.totalExpenses.toFixed(2)),
-      netProfit: Number((totalNet - r.totalExpenses).toFixed(2)),
-    };
+  resolvedBankAccountCache.set(makeBankCacheKey(userId, bankCode, accountNumber), {
+    data,
+    expiresAt: Date.now() + RESOLVED_BANK_CACHE_TTL_MS,
   });
 }
 
+function deleteCachedResolvedBankAccount(userId, bankCode, accountNumber) {
+  resolvedBankAccountCache.delete(makeBankCacheKey(userId, bankCode, accountNumber));
+}
+
+const { loadOrganiserFinanceContext, combineCurrencyTotals } = require("../../services/organiserFinanceContext.service");
 /**
  * @desc    Get finance stats, balance, weekly trends, and recent transactions
  * @route   GET /api/finance-dashboard/stats
@@ -334,14 +162,16 @@ const getFinanceStats = async (req, res) => {
       const dayTicketSum = moneyForCurrency(eventMoneyData.period(dayDate, endMs));
       const dayTotal = Number((dayVenueSum + dayTicketSum).toFixed(2));
 
-      const symbol = primaryCurrency === "NGN" ? "₦" : `${primaryCurrency} `;
+      const symbol = primaryCurrency === "NGN" ? "\u20A6" : `${primaryCurrency} `;
+      const absTotal = Math.abs(dayTotal);
       let formattedVal = `${symbol}0`;
-      if (Math.abs(dayTotal) >= 1000000) {
-        formattedVal = `${dayTotal < 0 ? "-" : ""}${symbol}${(Math.abs(dayTotal) / 1000000).toFixed(1)}M`;
-      } else if (Math.abs(dayTotal) >= 1000) {
-        formattedVal = `${dayTotal < 0 ? "-" : ""}${symbol}${Math.round(Math.abs(dayTotal) / 1000)}k`;
+      if (absTotal >= 1000000) {
+        formattedVal = `${dayTotal < 0 ? "-" : ""}${symbol}${(absTotal / 1000000).toFixed(1).replace(/\.0$/, "")}M`;
+      } else if (absTotal >= 1000) {
+        formattedVal = `${dayTotal < 0 ? "-" : ""}${symbol}${Math.round(absTotal / 1000)}k`;
       } else if (dayTotal !== 0) {
-        formattedVal = `${dayTotal < 0 ? "-" : ""}${symbol}${Math.abs(dayTotal)}`;
+        const smallVal = absTotal < 1 ? Number(absTotal.toFixed(2)) : Math.round(absTotal);
+        formattedVal = `${dayTotal < 0 ? "-" : ""}${symbol}${smallVal}`;
       }
 
       weeklyTrends.push({
@@ -382,13 +212,16 @@ const getFinanceStats = async (req, res) => {
           id: String(p._id),
           title: `Bank Payout - ${venueTitle}`,
           category: "VENUE_PAYOUT",
-          date: p.updatedAt || p.createdAt,
+          date: p.settledAt || p.updatedAt || p.createdAt,
           amount: (p.amountMinor || 0) / 100,
           currency: p.currency || "NGN",
           type: "out",
           status: normalizedStatus,
           rawStatus: p.status,
-          reference: p.reference || `PAY_${String(p._id).slice(-6)}`,
+          reference: p.settlementReference || p.reference || `PAY_${String(p._id).slice(-6)}`,
+          notes: p.notes || "",
+          hasReceipt: Boolean(p.receipt?.uploadedAt),
+          receiptUploadedAt: p.receipt?.uploadedAt || null,
         };
       });
 
@@ -424,7 +257,12 @@ const getFinanceStats = async (req, res) => {
       0,
     );
     const completedVenueBookings =
-      (venueMoneyData.bookings || []).filter((b) => b.paymentStatus === "COMPLETED").length +
+      (venueMoneyData.bookings || []).filter(
+        (b) =>
+          b.paymentStatus === "COMPLETED" &&
+          !b.paymentResolutionRequired &&
+          !["CANCELLED", "PENDING_REVIEW"].includes(b.status),
+      ).length +
       directBookings.filter((b) => b.status !== "CANCELLED" && (b.manualFinance?.grossCollectedMinor || 0) > 0).length;
 
     const activeUserEvents = userEvents.filter((e) => e.status !== "IN_PROGRESS");
@@ -781,11 +619,47 @@ const verifyAccount = async (req, res) => {
   }
 
   try {
-    const accountInfo = await gateway.resolveBankAccount(accountNumber, bankCode);
-    res.status(200).json({ success: true, data: accountInfo });
+    const cachedAccount = getCachedResolvedBankAccount(req.user.id, bankCode, accountNumber);
+    const [accountInfo, user] = await Promise.all([
+      cachedAccount
+        ? Promise.resolve(cachedAccount)
+        : gateway.resolveBankAccount(accountNumber, bankCode),
+      User.findById(req.user.id).select("firstName surname isIdentityVerified").lean(),
+    ]);
+
+    if (!cachedAccount && accountInfo?.account_name) {
+      setCachedResolvedBankAccount(req.user.id, bankCode, accountNumber, accountInfo);
+    }
+
+    const match = evaluateBankAccountNameMatch({
+      accountName: accountInfo?.account_name,
+      firstName: user?.firstName,
+      surname: user?.surname,
+    });
+
+    res.status(200).json({
+      success: true,
+      data: {
+        ...accountInfo,
+        nameMatchesProfile: match.matches,
+        profileLegalName: match.legalFullName,
+        isIdentityVerified: Boolean(user?.isIdentityVerified),
+      },
+    });
   } catch (error) {
     console.error("[VERIFY ACCOUNT ERROR]", error);
-    res.status(400).json({ success: false, message: "Could not verify account details" });
+    if (error?.response?.status === 429) {
+      return res.status(429).json({
+        success: false,
+        message:
+          error?.response?.data?.message ||
+          "Bank account verification limit reached temporarily. Please try again later.",
+      });
+    }
+    res.status(400).json({
+      success: false,
+      message: error?.response?.data?.message || "Could not verify account details",
+    });
   }
 };
 
@@ -804,10 +678,10 @@ const verifyPassword = async (req, res) => {
       return res.status(404).json({ success: false, message: "User not found" });
     }
 
-    if (user.authProvider === "google" && !user.password) {
+    if (["google", "apple"].includes(user.authProvider) && !user.password) {
       return res.status(200).json({
         success: true,
-        message: "Identity verified via Google authentication",
+        message: `Identity verified via ${user.authProvider} authentication`,
         isGoogleUser: true,
       });
     }
@@ -835,38 +709,107 @@ const verifyPassword = async (req, res) => {
  */
 const setupSubaccount = async (req, res) => {
   const userId = req.user.id;
-  const { bankCode, accountNumber, accountName, bankName } = req.body;
+  const { bankCode, accountNumber, bankName } = req.body;
+
+  if (!bankCode || !accountNumber) {
+    return res.status(400).json({
+      success: false,
+      message: "Bank code and account number are required.",
+    });
+  }
 
   try {
     const user = await User.findById(userId);
     if (!user) return res.status(404).json({ success: false, message: "User not found" });
 
-    if (user.vendorAccountCode) {
+    if (user.vendorAccountCode || (req.body?.purpose === "referral" && user.bankDetails?.accountNumber)) {
       return res.status(400).json({
         success: false,
         message: "An existing payout method must be removed before adding a new one.",
       });
     }
 
-    const PlatformFees = require("../../models/management/platformFees.schema");
-    const fees = await PlatformFees.findOne({ key: "platform_fees" }).lean();
-    const platformFeePercent = Number(fees?.eventCenterCommission ?? fees?.eventCommission ?? 10);
+    const isReferralBankOnly =
+      req.body?.purpose === "referral" && !user.roles?.includes("organiser");
 
-    const vendorData = await gateway.createVendorAccount({
-      businessName: user.fullName || accountName,
-      bankCode: bankCode,
-      accountNumber: accountNumber,
-      platformFeePercent,
+    let resolvedAccount = getCachedResolvedBankAccount(userId, bankCode, accountNumber);
+    if (!resolvedAccount) {
+      try {
+        resolvedAccount = await gateway.resolveBankAccount(accountNumber, bankCode);
+      } catch (resolveErr) {
+        const isRateLimited = resolveErr?.response?.status === 429;
+        if (isRateLimited && !isReferralBankOnly) {
+          console.warn(
+            "[SETUP SUBACCOUNT RESOLVE RATE LIMITED]",
+            resolveErr?.response?.data?.message || resolveErr?.message,
+          );
+          resolvedAccount = null;
+        } else if (isRateLimited) {
+          return res.status(429).json({
+            success: false,
+            message:
+              resolveErr?.response?.data?.message ||
+              "Bank account verification limit reached temporarily. Please try again later.",
+          });
+        } else {
+          console.error("[SETUP SUBACCOUNT RESOLVE ERROR]", resolveErr);
+          return res.status(400).json({
+            success: false,
+            message:
+              resolveErr?.response?.data?.message ||
+              "Could not verify bank account details. Please check the account number and bank.",
+          });
+        }
+      }
+    }
+
+    let resolvedAccountName = String(resolvedAccount?.account_name || "").trim();
+    if (resolvedAccount && !resolvedAccountName) {
+      return res.status(400).json({
+        success: false,
+        message: "Could not resolve bank account holder name.",
+      });
+    }
+
+    if (!isReferralBankOnly) {
+      const PlatformFees = require("../../models/management/platformFees.schema");
+      const fees = await PlatformFees.findOne({ key: "platform_fees" }).lean();
+      const platformFeePercent = Number(fees?.eventCenterCommission ?? fees?.eventCommission ?? 10);
+
+      const vendorData = await gateway.createVendorAccount({
+        businessName: user.fullName || resolvedAccountName || "Munasaba Organiser",
+        bankCode: bankCode,
+        accountNumber: accountNumber,
+        platformFeePercent,
+      });
+
+      user.vendorAccountCode = vendorData.vendorCode;
+      if (!resolvedAccountName) {
+        resolvedAccountName = String(vendorData?.accountName || "").trim();
+      }
+    }
+
+    if (!resolvedAccountName) {
+      return res.status(400).json({
+        success: false,
+        message: "Could not resolve bank account holder name.",
+      });
+    }
+
+    const match = evaluateBankAccountNameMatch({
+      accountName: resolvedAccountName,
+      firstName: user.firstName,
+      surname: user.surname,
     });
 
-    user.vendorAccountCode = vendorData.vendorCode;
     user.bankDetails = {
-      accountName,
-      accountNumber,
+      accountName: resolvedAccountName,
+      accountNumber: String(resolvedAccount?.account_number || accountNumber).trim(),
       bankName,
       bankCode,
     };
     await user.save();
+    deleteCachedResolvedBankAccount(userId, bankCode, accountNumber);
     try {
       const { syncUserEvents } = require("./event.controller");
       const { syncUserEventCenters } = require("./eventCenter.controller");
@@ -881,11 +824,16 @@ const setupSubaccount = async (req, res) => {
     res.status(200).json({
       success: true,
       message: "Payout method connected successfully",
+      nameMatchesProfile: match.matches,
       data: user.bankDetails,
     });
   } catch (error) {
     console.error("[SETUP SUBACCOUNT ERROR]", error);
-    res.status(500).json({ success: false, message: error.message || "Failed to setup payout method" });
+    const providerStatus = error?.response?.status;
+    const statusCode = providerStatus >= 400 && providerStatus < 500 ? providerStatus : 500;
+    const message =
+      error?.response?.data?.message || error.message || "Failed to setup payout method";
+    res.status(statusCode).json({ success: false, message });
   }
 };
 
@@ -896,13 +844,38 @@ const setupSubaccount = async (req, res) => {
  */
 const removeSubaccount = async (req, res) => {
   const userId = req.user.id;
+  const password = req.body?.password;
 
   try {
-    const user = await User.findById(userId);
+    const user = await User.findById(userId).select("+password authProvider vendorAccountCode bankDetails");
     if (!user) return res.status(404).json({ success: false, message: "User not found" });
 
-    if (!user.vendorAccountCode && !user.bankDetails) {
+    if (!(["google", "apple"].includes(user.authProvider) && !user.password)) {
+      if (!password || typeof password !== "string") {
+        return res.status(400).json({ success: false, message: "Password is required to remove your payout method" });
+      }
+      const isMatch = await bcrypt.compare(password, user.password);
+      if (!isMatch) {
+        return res.status(401).json({ success: false, message: "Incorrect password" });
+      }
+    }
+
+    if (!user.vendorAccountCode && !user.bankDetails?.accountNumber) {
       return res.status(400).json({ success: false, message: "No payout method linked to remove" });
+    }
+
+    const inFlightCheckout = await EventCenterBooking.exists({
+      organiser: userId,
+      bookingMode: "INSTANT",
+      status: "ACTIVE",
+      paymentStatus: "PENDING",
+      reservationExpiresAt: { $gt: new Date() },
+    });
+    if (inFlightCheckout) {
+      return res.status(409).json({
+        success: false,
+        message: "A guest checkout is currently in progress for one of your venues. Wait a few minutes and try again.",
+      });
     }
 
     if (user.vendorAccountCode) {
@@ -937,7 +910,159 @@ const removeSubaccount = async (req, res) => {
   }
 };
 
+const getOrganiserVenuePayoutReceipt = async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Invalid payout ID" });
+    }
+    const payout = await VenuePayout.findById(req.params.id)
+      .select("+receipt.publicId")
+      .populate({ path: "booking", select: "eventCenter" })
+      .lean();
+    if (!payout) {
+      return res.status(404).json({ success: false, message: "Payout not found" });
+    }
+    let authorized = String(payout.organiser) === String(req.user.id);
+    if (!authorized && payout.booking?.eventCenter) {
+      const venue = await EventCenter.findById(payout.booking.eventCenter).select("_id createdBy").lean();
+      authorized = await require("../../services/venueAccess.service").hasVenuePermission(
+        req.user.id,
+        venue,
+        ["VIEW_FINANCES", "ALL_ACCESS"],
+      );
+    }
+    if (!authorized) {
+      return res.status(403).json({ success: false, message: "Not authorized to view this payout receipt" });
+    }
+    if (!payout.receipt?.publicId) {
+      return res.status(404).json({ success: false, message: "No settlement receipt uploaded for this payout yet." });
+    }
+    const { getSignedReceiptUrl } = require("../../services/management/settlementReceipt.service");
+    res.set("Cache-Control", "no-store");
+    return res.json({
+      success: true,
+      data: {
+        url: getSignedReceiptUrl(payout.receipt),
+        uploadedAt: payout.receipt.uploadedAt,
+        settlementReference: payout.settlementReference || payout.reference || "",
+      },
+    });
+  } catch (error) {
+    console.error("[GET ORGANISER VENUE PAYOUT RECEIPT]", error);
+    return res.status(500).json({ success: false, message: "Could not load payout receipt" });
+  }
+};
+
+const submitBuyerPlatformRefundBankDetails = async (req, res) => {
+  try {
+    const { kind, id } = req.params;
+    const { bankCode, bankName, accountNumber } = req.body || {};
+    if (!["event", "event-center"].includes(kind) || !mongoose.isValidObjectId(id)) {
+      return res.status(400).json({ success: false, message: "Invalid payment reference" });
+    }
+    if (!bankCode || !accountNumber) {
+      return res.status(400).json({ success: false, message: "Bank code and 10-digit account number are required." });
+    }
+    const Model = kind === "event-center" ? EventCenterBooking : EventBooking;
+    let booking = await Model.findOne({ _id: id, buyer: req.user.id });
+    if (!booking && kind === "event-center") {
+      const VenueRescheduleCheckout = require("../../models/client/venueRescheduleCheckout.schema");
+      booking = await VenueRescheduleCheckout.findOne({ _id: id, buyer: req.user.id });
+    }
+    if (!booking) {
+      return res.status(404).json({ success: false, message: "Payment record not found." });
+    }
+    const needsRefund =
+      booking.paymentResolutionRequired ||
+      booking.paymentStatus === "FAILED_REFUND" ||
+      ["QUEUED", "PENDING", "NEEDS_ATTENTION"].includes(booking.refund?.state || "");
+    if (!needsRefund || booking.paymentStatus === "REFUNDED") {
+      return res.status(409).json({
+        success: false,
+        message: "This payment is not awaiting refund bank details.",
+      });
+    }
+
+    let resolvedAccount;
+    try {
+      resolvedAccount = await gateway.resolveBankAccount(String(accountNumber).trim(), String(bankCode).trim());
+    } catch {
+      return res.status(400).json({
+        success: false,
+        message: "Could not verify bank account details. Check the account number and selected bank.",
+      });
+    }
+    const resolvedAccountName = String(resolvedAccount?.account_name || "").trim();
+    if (!resolvedAccountName) {
+      return res.status(400).json({ success: false, message: "Could not resolve bank account holder name." });
+    }
+
+    const prev = booking.paymentResolution?.toObject?.() || booking.paymentResolution || {};
+    booking.paymentResolution = {
+      ...prev,
+      refundBankDetails: {
+        bankName: String(bankName || bankCode).trim(),
+        bankCode: String(bankCode).trim(),
+        accountName: resolvedAccountName,
+        accountNumber: String(resolvedAccount?.account_number || accountNumber).trim(),
+        submittedAt: new Date(),
+      },
+    };
+    await booking.save();
+
+    return res.json({
+      success: true,
+      message: "Refund bank details saved. Management will process your transfer and upload the receipt.",
+      data: booking.paymentResolution.refundBankDetails,
+    });
+  } catch (error) {
+    console.error("[SUBMIT BUYER PLATFORM REFUND BANK]", error);
+    return res.status(500).json({ success: false, message: "Could not save refund bank details." });
+  }
+};
+
+const getBuyerPlatformRefundReceipt = async (req, res) => {
+  try {
+    const { kind, id } = req.params;
+    if (!["event", "event-center"].includes(kind) || !mongoose.isValidObjectId(id)) {
+      return res.status(400).json({ success: false, message: "Invalid payment reference" });
+    }
+    const Model = kind === "event-center" ? EventCenterBooking : EventBooking;
+    let booking = await Model.findOne({ _id: id, buyer: req.user.id })
+      .select("+paymentResolution.receipt.publicId paymentResolution paymentReference")
+      .lean();
+    if (!booking && kind === "event-center") {
+      const VenueRescheduleCheckout = require("../../models/client/venueRescheduleCheckout.schema");
+      booking = await VenueRescheduleCheckout.findOne({ _id: id, buyer: req.user.id })
+        .select("+paymentResolution.receipt.publicId paymentResolution paymentReference")
+        .lean();
+    }
+    if (!booking) {
+      return res.status(404).json({ success: false, message: "Payment record not found." });
+    }
+    const receipt = booking.paymentResolution?.receipt;
+    if (!receipt?.publicId) {
+      return res.status(404).json({ success: false, message: "No refund receipt has been uploaded yet." });
+    }
+    const { getSignedReceiptUrl } = require("../../services/management/settlementReceipt.service");
+    res.set("Cache-Control", "no-store");
+    return res.json({
+      success: true,
+      data: {
+        url: getSignedReceiptUrl(receipt),
+        uploadedAt: receipt.uploadedAt,
+        settlementReference: booking.paymentResolution?.settlementReference || "",
+      },
+    });
+  } catch (error) {
+    console.error("[GET BUYER PLATFORM REFUND RECEIPT]", error);
+    return res.status(500).json({ success: false, message: "Could not load refund receipt." });
+  }
+};
+
 module.exports = {
+  loadOrganiserFinanceContext,
+  combineCurrencyTotals,
   getFinanceStats,
   getFinanceLedger,
   exportFinanceLedgerCSV,
@@ -949,4 +1074,7 @@ module.exports = {
   verifyPassword,
   setupSubaccount,
   removeSubaccount,
+  getOrganiserVenuePayoutReceipt,
+  submitBuyerPlatformRefundBankDetails,
+  getBuyerPlatformRefundReceipt,
 };

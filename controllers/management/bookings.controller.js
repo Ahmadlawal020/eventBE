@@ -50,7 +50,16 @@ const venueBookingMetrics = async () => {
         },
         confirmed: {
           $sum: {
-            $cond: [{ $in: ["$status", ["ACTIVE", "CONFIRMED"]] }, 1, 0],
+            $cond: [
+              {
+                $and: [
+                  { $in: ["$status", ["ACTIVE", "CONFIRMED"]] },
+                  { $eq: ["$paymentStatus", "COMPLETED"] },
+                ],
+              },
+              1,
+              0,
+            ],
           },
         },
         completed: {
@@ -173,31 +182,30 @@ const getBookings = async (req, res) => {
         : null;
     const [people, events, venues] = expression
       ? await Promise.all([
-          User.find({
-            $or: [
-              { firstName: expression },
-              { surname: expression },
-              { email: expression },
-            ],
-          })
-            .select("_id")
-            .limit(250)
-            .lean(),
-          Event.find({ title: expression }).select("_id").limit(250).lean(),
-          EventCenter.find({ venueName: expression })
-            .select("_id")
-            .limit(250)
-            .lean(),
-        ])
+        User.find({
+          $or: [
+            { firstName: expression },
+            { surname: expression },
+            { email: expression },
+          ],
+        })
+          .select("_id")
+          .limit(250)
+          .lean(),
+        Event.find({ title: expression }).select("_id").limit(250).lean(),
+        EventCenter.find({ venueName: expression })
+          .select("_id")
+          .limit(250)
+          .lean(),
+      ])
       : [[], [], []];
     const peopleIds = people.map((person) => person._id);
     const eventIds = events.map((event) => event._id);
     const venueIds = venues.map((venue) => venue._id);
     const requestedTypes = type === "all" ? ["event", "event-center"] : [type];
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const tomorrow = new Date(today);
-    tomorrow.setDate(tomorrow.getDate() + 1);
+    const lagosTodayKey = require("../../services/bookingAttendance.service").dayOf(new Date());
+    const today = new Date(`${lagosTodayKey}T00:00:00.000Z`);
+    const tomorrow = new Date(today.getTime() + 86400000);
 
     const resultGroups = await Promise.all(
       requestedTypes.map(async (bookingType) => {
@@ -279,27 +287,27 @@ const getBookings = async (req, res) => {
         const population =
           bookingType === "event-center"
             ? [
-                {
-                  path: "buyer",
-                  select: "firstName surname email phoneNumber profilePicture",
-                },
-                { path: "organiser", select: "firstName surname email" },
-                {
-                  path: "eventCenter",
-                  select:
-                    "venueName status images location capacity bookingSettings basePrice createdBy",
-                },
-              ]
+              {
+                path: "buyer",
+                select: "firstName surname email phoneNumber profilePicture",
+              },
+              { path: "organiser", select: "firstName surname email" },
+              {
+                path: "eventCenter",
+                select:
+                  "venueName status images location capacity bookingSettings basePrice createdBy",
+              },
+            ]
             : [
-                {
-                  path: "buyer",
-                  select: "firstName surname email phoneNumber profilePicture",
-                },
-                {
-                  path: "eventId",
-                  select: "title status images location schedule createdBy",
-                },
-              ];
+              {
+                path: "buyer",
+                select: "firstName surname email phoneNumber profilePicture",
+              },
+              {
+                path: "eventId",
+                select: "title status images location schedule createdBy",
+              },
+            ];
 
         const [items, count] = await Promise.all([
           Model.find(query)
@@ -434,16 +442,17 @@ const updateBookingStatus = async (req, res) => {
             await require("../../services/venueBookingEvents.service").recordVenueEvent(
               pendingBooking,
               "CANCELLED",
-              req.user?.id || null,
+              null,
               session,
-              { reason: reason || "Cancelled by administrator before payment completion." },
+              { actorRole: "ADMIN", reason: reason || "Cancelled by administrator before payment completion." },
             );
           });
         } else if (booking.status === "PENDING_REVIEW") {
           await require("../../services/venueLifecycle.service").cancelVenueBooking(id, {
-            actor: req.user?.id || booking.organiser,
+            actor: null,
             mode: "decline",
             reason: reason || "Cancelled by administrator while awaiting review",
+            adminOverride: true,
           });
         } else if (["ACTIVE", "CONFIRMED"].includes(booking.status)) {
           await require("../../services/venueCancellation.service").cancel(id, {
@@ -484,7 +493,7 @@ const updateBookingStatus = async (req, res) => {
           const current = await EventCenterBooking.findById(id).session(session);
           current.status = "COMPLETED";
           await current.save({ session });
-          await require("../../services/venueBookingEvents.service").recordVenueEvent(current, "COMPLETED", req.user?.id || null, session, { reason });
+          await require("../../services/venueBookingEvents.service").recordVenueEvent(current, "COMPLETED", null, session, { actorRole: "ADMIN", reason });
         });
       } else {
         return res.status(409).json({
@@ -499,8 +508,33 @@ const updateBookingStatus = async (req, res) => {
           message: "Cancelled event orders cannot be reactivated.",
         });
       }
-      booking.status = status;
-      await booking.save();
+      if (status === "CANCELLED" && booking.status !== "CANCELLED") {
+        if (booking.paymentStatus === "COMPLETED") {
+          return res.status(409).json({
+            success: false,
+            message:
+              "Paid event orders cannot be cancelled directly because tickets are already issued and refunds are handled manually. Use the Ticket Void Review or Refund workflow instead.",
+          });
+        }
+        if (booking.paymentStatus === "PENDING" && booking.inventoryReserved) {
+          await require("../../services/checkoutSafety.service").expireEventReservation(booking._id);
+        } else {
+          booking.status = "CANCELLED";
+          await booking.save();
+        }
+      } else if (status === "COMPLETED") {
+        if (booking.paymentStatus !== "COMPLETED") {
+          return res.status(409).json({
+            success: false,
+            message: "Only paid event orders can be marked completed.",
+          });
+        }
+        booking.status = "COMPLETED";
+        await booking.save();
+      } else {
+        booking.status = status;
+        await booking.save();
+      }
     }
 
     const updatedBooking = await Model.findById(id).select("status paymentStatus").lean();
@@ -554,7 +588,9 @@ const getBookingDetail = async (req, res) => {
       detailQuery
         .populate("checkIn.checkedInBy", "firstName surname email")
         .populate("transferHistory.fromUser", "firstName surname email")
-        .populate("transferHistory.toUser", "firstName surname email");
+        .populate("transferHistory.toUser", "firstName surname email")
+        .populate("cancellation.actor", "firstName surname email")
+        .populate("rescheduleRequest.resolvedBy", "firstName surname email");
     }
     const booking = await detailQuery.lean();
 
@@ -564,21 +600,86 @@ const getBookingDetail = async (req, res) => {
         .json({ success: false, message: "Booking not found" });
     }
 
+    let venueExtras = {};
+    let eventExtras = {};
     if (type === "event") {
-      await Model.populate(booking, {
-        path: "eventId",
-        select: "title status images location schedule createdBy",
-        populate: { path: "createdBy", select: "firstName surname email" },
-      });
-    } else {
-      await Model.populate(booking, [
-        { path: "organiser", select: "firstName surname email" },
-        {
-          path: "eventCenter",
-          select: "venueName status images location createdBy",
+      const UserEventTicket = require("../../models/client/userEventTicket.schema");
+      const EventRefund = require("../../models/client/eventRefund.schema");
+      const [, issuedTickets, refunds] = await Promise.all([
+        Model.populate(booking, {
+          path: "eventId",
+          select: "title status images location schedule createdBy",
           populate: { path: "createdBy", select: "firstName surname email" },
-        },
+        }),
+        UserEventTicket.find({ bookingId: booking._id })
+          .select(
+            "_id ticketNumber ticketName status checkIn redeemedAt invalidatedReason refundHold createdAt",
+          )
+          .sort({ createdAt: 1 })
+          .lean(),
+        EventRefund.find({ bookingId: booking._id })
+          .select(
+            "_id status amountMinor currency dueAt markedPaidAt confirmedAt disputeReason organiserReference createdAt",
+          )
+          .sort({ createdAt: -1 })
+          .lean(),
       ]);
+      eventExtras = { issuedTickets, refunds };
+    } else {
+      const EventCenterRefund = require("../../models/client/eventCenterRefund.schema");
+      const VenuePayout = require("../../models/client/venuePayout.schema");
+      const VenueRescheduleCheckout = require("../../models/client/venueRescheduleCheckout.schema");
+      const BookingHistory = require("../../models/client/bookingHistory.schema");
+      const BookingAttendance = require("../../models/client/bookingAttendance.schema");
+
+      const [, directRefund, payout, rescheduleCheckouts, history, attendance] =
+        await Promise.all([
+          Model.populate(booking, [
+            { path: "organiser", select: "firstName surname email" },
+            {
+              path: "eventCenter",
+              select: "venueName status images location createdBy",
+              populate: { path: "createdBy", select: "firstName surname email" },
+            },
+          ]),
+          EventCenterRefund.findOne({ bookingId: booking._id })
+            .select(
+              "_id status amountMinor sentMinor confirmedMinor currency dueAt organiserReference markedPaidAt confirmedAt disputeReason installments supportRequest managementCase.status createdAt",
+            )
+            .lean(),
+          VenuePayout.findOne({ booking: booking._id })
+            .select(
+              "_id status amountMinor currency reference providerStatus lastError createdAt updatedAt",
+            )
+            .lean(),
+          VenueRescheduleCheckout.find({ booking: booking._id })
+            .select(
+              "_id paymentReference status paymentStatus totalPrice platformFeeAmount bookingMode paymentResolutionRequired reason refund createdAt updatedAt",
+            )
+            .sort({ createdAt: -1 })
+            .limit(10)
+            .lean(),
+          BookingHistory.find({
+            $or: [{ ticket: booking._id }, { bookingId: String(booking._id) }],
+          })
+            .populate("performedBy", "firstName surname email")
+            .sort({ createdAt: -1 })
+            .limit(30)
+            .lean(),
+          BookingAttendance.find({ bookingId: String(booking._id) })
+            .select("sessionId status revision updatedAt audit")
+            .sort({ sessionId: 1 })
+            .lean(),
+        ]);
+
+      venueExtras = {
+        directRefund: directRefund || null,
+        payout: payout || null,
+        rescheduleCheckouts: rescheduleCheckouts || [],
+        history: history || [],
+        attendance: attendance || [],
+        hasPlatformReceipt: Boolean(booking.paymentResolution?.receipt?.uploadedAt),
+      };
     }
 
     res.status(200).json({
@@ -586,6 +687,8 @@ const getBookingDetail = async (req, res) => {
       data: {
         booking: {
           ...booking,
+          ...eventExtras,
+          ...venueExtras,
           bookingType: type,
           hasQrPayload: Boolean(
             await Model.exists({
@@ -609,46 +712,57 @@ const getBookingDetail = async (req, res) => {
 const getVenueCalendar = async (req, res) => {
   try {
     const { venueId } = req.query;
-    const yearMonth = req.query.yearMonth || new Date().toISOString().slice(0, 7);
+    const { dayOf } = require("../../services/bookingAttendance.service");
+    const yearMonth = req.query.yearMonth || dayOf(new Date()).slice(0, 7);
     if ((venueId && !mongoose.isValidObjectId(venueId)) || !/^\d{4}-(0[1-9]|1[0-2])$/.test(yearMonth))
       return res.status(400).json({ success: false, message: "Choose a valid venue and month." });
     const start = new Date(`${yearMonth}-01T00:00:00Z`), end = new Date(start);
     end.setUTCMonth(end.getUTCMonth() + 1);
     const [bookings, venues, choices] = await Promise.all([
-      EventCenterBooking.find({ ...(venueId ? { eventCenter: venueId } : {}),
+      EventCenterBooking.find({
+        ...(venueId ? { eventCenter: venueId } : {}),
         status: { $in: ["ACTIVE", "CONFIRMED", "PENDING_REVIEW", "COMPLETED"] },
         "selectedDates.date": { $gte: start, $lt: end },
         $or: [{ paymentStatus: "COMPLETED" }, { paymentStatus: "PENDING", inventoryReserved: true }],
-      }).populate("eventCenter", "venueName").lean(),
-      EventCenter.find(venueId ? { _id: venueId } : { $or: [
-        { "availability.unavailableDates.date": { $gte: `${yearMonth}-01`, $lt: end.toISOString().slice(0, 10) } },
-        { "availability.unavailableSlots.date": { $gte: `${yearMonth}-01`, $lt: end.toISOString().slice(0, 10) } },
-      ] }).select("venueName availability").lean(),
+      }).populate("eventCenter", "venueName").populate("buyer", "firstName surname email").lean(),
+      EventCenter.find(venueId ? { _id: venueId } : {
+        $or: [
+          { "availability.unavailableDates.date": { $gte: start, $lt: end } },
+          { "availability.unavailableSlots.date": { $gte: start, $lt: end } },
+        ]
+      }).select("venueName availability").lean(),
       EventCenter.find({ archivedAt: null }).select("venueName").sort({ venueName: 1 }).lean(),
     ]);
     const events = [];
     for (const b of bookings) for (const [i, item] of (b.selectedDates || []).entries()) {
-      const date = new Date(item.date).toISOString().slice(0, 10);
+      const date = dayOf(item.date);
       if (!date.startsWith(yearMonth)) continue;
-      events.push({ id: `${b._id}-${i}`, venueId: String(b.eventCenter?._id || b.eventCenter),
-        venueName: b.eventCenter?.venueName || "Venue", title: b.guestDetails?.fullName || "Online booking",
-        clientName: b.guestDetails?.fullName || "Guest", clientEmail: b.guestDetails?.email || "", date,
+      const buyerName = [b.buyer?.firstName, b.buyer?.surname].filter(Boolean).join(" ").trim();
+      const resolvedName = b.guestDetails?.fullName || buyerName || "Online booking";
+      const resolvedEmail = b.guestDetails?.email || b.buyer?.email || "";
+      events.push({
+        id: `${b._id}-${i}`, bookingId: String(b._id), venueId: String(b.eventCenter?._id || b.eventCenter),
+        venueName: b.eventCenter?.venueName || "Venue", title: resolvedName,
+        clientName: b.guestDetails?.fullName || buyerName || "Guest", clientEmail: resolvedEmail, date,
         startTime: item.startTime || "00:00", endTime: item.endTime || "24:00",
         type: b.paymentStatus === "COMPLETED" && b.status !== "PENDING_REVIEW" ? "BOOKING_CONFIRMED" : "BOOKING_PENDING",
-        bookingReference: b.ticketNumber || String(b._id) });
+        bookingReference: b.ticketNumber || String(b._id)
+      });
     }
     for (const v of venues) for (const field of ["unavailableDates", "unavailableSlots"]) {
       for (const [i, u] of (v.availability?.[field] || []).entries()) {
         if (u.type === "BOOKED" || u.holdId) continue;
-        const date = new Date(u.date || u).toISOString().slice(0, 10);
+        const date = dayOf(u.date || u);
         if (!date.startsWith(yearMonth)) continue;
         const manual = u.type === "MANUAL";
-        events.push({ id: `${v._id}-${field}-${i}`, venueId: String(v._id), venueName: v.venueName,
+        events.push({
+          id: `${v._id}-${field}-${i}`, venueId: String(v._id), venueName: v.venueName,
           title: manual ? `Manual: ${u.clientName || "Guest"}` : "Maintenance / Blackout",
           clientName: u.clientName || "", clientEmail: u.clientEmail || "", date,
           startTime: u.startTime || "00:00", endTime: u.endTime || "24:00",
           type: manual ? "BOOKING_CONFIRMED" : "MAINTENANCE_BLACKOUT",
-          bookingReference: u.bookingId });
+          bookingReference: u.bookingId
+        });
       }
     }
     return res.json({ success: true, data: { events, venues: choices.map(v => ({ id: String(v._id), name: v.venueName })) } });
@@ -658,9 +772,122 @@ const getVenueCalendar = async (req, res) => {
   }
 };
 
+const getManualVenueBookings = async (req, res) => {
+  try {
+    const { search = "", status = "", paymentStatus = "", venueId = "" } = req.query;
+    const page = positiveInteger(req.query.page, 1);
+    const limit = positiveInteger(req.query.limit, 20, 100);
+
+    const venueFilter = venueId && mongoose.isValidObjectId(venueId)
+      ? { _id: venueId }
+      : {};
+    const venues = await EventCenter.find(venueFilter)
+      .select("venueName images location basePrice availability createdBy createdAt updatedAt")
+      .populate("createdBy", "firstName surname email")
+      .lean();
+
+    const { getManualBookings } = require("../../services/manualBookingRead.service");
+    const BookingOperations = require("../../models/client/bookingOperations.schema");
+
+    const allManual = await getManualBookings(venues);
+    const opsRecords = venues.length
+      ? await BookingOperations.find({
+          eventCenter: { $in: venues.map((v) => v._id) },
+        })
+          .populate("customerId", "firstName surname email")
+          .lean()
+      : [];
+
+    const opsMap = new Map(
+      opsRecords.map((op) => [`${String(op.eventCenter)}:${op.bookingId}`, op]),
+    );
+    const venueCreatorMap = new Map(
+      venues.map((v) => [String(v._id), v.createdBy || null]),
+    );
+
+    let enriched = allManual.map((item) => {
+      const key = `${String(item.eventCenter._id)}:${item.bookingId}`;
+      const ops = opsMap.get(key);
+      return {
+        ...item,
+        organiser: venueCreatorMap.get(String(item.eventCenter._id)) || null,
+        linkedCustomer: ops?.customerId || null,
+        claimPending: Boolean(
+          !ops?.customerId &&
+            ops?.claimExpiresAt &&
+            new Date(ops.claimExpiresAt) > new Date(),
+        ),
+        paymentsCount: ops?.payments?.length || 0,
+        refundsCount: ops?.refunds?.length || 0,
+        eventPurpose: ops?.eventPurpose || "",
+      };
+    });
+
+    if (status && ["ACTIVE", "COMPLETED", "CANCELLED"].includes(status)) {
+      enriched = enriched.filter((b) => b.status === status);
+    }
+    if (
+      paymentStatus &&
+      ["COMPLETED", "PARTIALLY_PAID", "PENDING"].includes(paymentStatus)
+    ) {
+      enriched = enriched.filter((b) => b.paymentStatus === paymentStatus);
+    }
+    if (typeof search === "string" && search.trim()) {
+      const q = search.trim().toLowerCase();
+      enriched = enriched.filter(
+        (b) =>
+          (b.guestName || "").toLowerCase().includes(q) ||
+          (b.guestEmail || "").toLowerCase().includes(q) ||
+          (b.bookingId || "").toLowerCase().includes(q) ||
+          (b.eventCenter?.venueName || "").toLowerCase().includes(q),
+      );
+    }
+
+    enriched.sort(
+      (a, b) =>
+        new Date(b.updatedAt || b.createdAt || 0) -
+        new Date(a.updatedAt || a.createdAt || 0),
+    );
+
+    const metrics = {
+      total: allManual.length,
+      active: allManual.filter((b) => b.status === "ACTIVE").length,
+      completed: allManual.filter((b) => b.status === "COMPLETED").length,
+      cancelled: allManual.filter((b) => b.status === "CANCELLED").length,
+      linkedCustomers: opsRecords.filter((o) => Boolean(o.customerId)).length,
+      checkedIn: allManual.filter((b) => b.checkIn?.isCheckedIn).length,
+    };
+
+    const total = enriched.length;
+    const start = (page - 1) * limit;
+    const items = enriched.slice(start, start + limit);
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        bookings: items,
+        metrics,
+        pagination: {
+          total,
+          page,
+          limit,
+          pages: Math.max(1, Math.ceil(total / limit)),
+        },
+      },
+    });
+  } catch (error) {
+    console.error("[ADMIN MANUAL VENUE BOOKINGS ERROR]", error);
+    return res.status(500).json({
+      success: false,
+      message: "Could not load manual venue bookings",
+    });
+  }
+};
+
 module.exports = {
   getBookings,
   getBookingDetail,
   updateBookingStatus,
   getVenueCalendar,
+  getManualVenueBookings,
 };

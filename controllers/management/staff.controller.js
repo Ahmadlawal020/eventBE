@@ -7,7 +7,7 @@ const { sendEmail } = require("../../services/email.service");
 const escapeRegex = (value = "") => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 const crypto = require("crypto");
-const ASSIGNABLE_ROLES = ["super_admin", "finance_admin", "moderator"];
+const ASSIGNABLE_ROLES = ["super_admin", "finance_admin", "moderator", "support_admin"];
 const isAssignableRole = (role) => ASSIGNABLE_ROLES.includes(role);
 const cleanStringArray = (value) => Array.isArray(value) ? value.filter((item) => typeof item === "string" && item.trim()).map((item) => item.trim()) : [];
 
@@ -283,7 +283,11 @@ const updateStaffStatus = asyncHandler(async (req, res) => {
   const previousValue = { isActive: staff.isActive, status: staff.status };
   staff.isActive = isActive;
   staff.status = isActive ? "active" : "suspended";
-  staff.securityVersion += 1;
+  staff.accountStatus = isActive ? "Active" : "Suspended";
+  // sessionVersion is what JWT and refresh verification check; bumping it
+  // revokes every token issued before this status change.
+  staff.sessionVersion = (staff.sessionVersion || 0) + 1;
+  staff.securityVersion = (staff.securityVersion || 0) + 1;
   staff.refreshToken = null;
   if (isActive) {
     staff.suspendedAt = null;
@@ -508,6 +512,7 @@ const deleteStaff = asyncHandler(async (req, res) => {
 
   // Deactivate & lock staff account instead of hard-deleting (preserves foreign-key attribution in AdminAuditLog, refunds & moderation)
   staff.isActive = false;
+  staff.status = "terminated";
   staff.accountStatus = "Locked";
   staff.refreshToken = null;
   staff.sessionVersion = (staff.sessionVersion || 0) + 1;

@@ -12,13 +12,18 @@ function reminderCandidates(venue, bookings, records = [], now = new Date()) {
   };
   for (const booking of bookings) {
     if (!["ACTIVE", "CONFIRMED", "COMPLETED"].includes(booking.status)) continue;
+    if (booking.bookingType !== "MANUAL" && booking.paymentStatus !== "COMPLETED") continue;
     for (const session of booking.attendance.sessions) {
       const until = new Date(session.startsAt) - now;
       if (until > 0 && until <= 24 * 3600000) {
         const suffix = `${session.sessionId}:${until <= 2 * 3600000 ? "2H" : "24H"}`;
-        const message = `${venue.venueName}: booking on ${session.date}${session.allDay ? "" : ` at ${session.startTime}`}.`;
-        add(booking, venue.createdBy, "VENUE_SESSION_REMINDER", suffix, message);
-        if (booking.buyer && String(booking.buyer) !== String(venue.createdBy)) add(booking, booking.buyer, "VENUE_SESSION_REMINDER", suffix, message, true);
+        const hostMessage = `${venue.venueName}: booking on ${session.date}${session.allDay ? "" : ` at ${session.startTime}`}.`;
+        add(booking, venue.createdBy, "VENUE_SESSION_REMINDER", suffix, hostMessage);
+        if (booking.buyer && String(booking.buyer) !== String(venue.createdBy)) {
+          const buyerVenueName = booking.venueSnapshot?.venueName || venue.venueName;
+          const buyerMessage = `${buyerVenueName}: booking on ${session.date}${session.allDay ? "" : ` at ${session.startTime}`}.`;
+          add(booking, booking.buyer, "VENUE_SESSION_REMINDER", suffix, buyerMessage, true);
+        }
       }
       if (session.status === "UNCONFIRMED" && !(booking.attendance?.summary?.attended > 0) && now - new Date(session.endsAt) <= 7 * 86400000) {
         add(booking, venue.createdBy, "VENUE_ATTENDANCE_FOLLOWUP", session.sessionId, `${venue.venueName}: confirm attendance for the session on ${session.date}.`);
@@ -40,7 +45,7 @@ async function runVenueReminders() {
   const Reminder = require("../models/client/bookingReminder.schema");
   for (const venue of venues) {
     const [platform, manual, records] = await Promise.all([
-      require("../models/client/eventCenterBooking.schema").find({ eventCenter: venue._id, status: { $in: ["ACTIVE", "CONFIRMED", "COMPLETED"] } }).lean(),
+      require("../models/client/eventCenterBooking.schema").find({ eventCenter: venue._id, status: { $in: ["ACTIVE", "CONFIRMED", "COMPLETED"] }, paymentStatus: "COMPLETED" }).lean(),
       require("./manualBookingRead.service").getManualBookings([venue]),
       require("../models/client/bookingOperations.schema").find({ eventCenter: venue._id }).lean(),
     ]);

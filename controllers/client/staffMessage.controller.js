@@ -217,6 +217,7 @@ const sendStaffMessage = async (req, res) => {
         recipient: receiverId,
         sender: staffId,
         type: NOTIFICATION_TYPES.MESSAGE_RECEIVED,
+        targetRole: "user",
         title: `Message from ${staffName}`,
         message: snippet,
         referenceId: conversation._id,
@@ -225,6 +226,9 @@ const sendStaffMessage = async (req, res) => {
           screen: "ChatScreen",
           conversationId: String(conversation._id),
           senderId: String(staffId),
+          contextType: finalContextType,
+          contextId: String(finalContextId),
+          targetRole: "user",
         },
         priority: "high",
       });

@@ -27,6 +27,7 @@ const getListings = async (req, res) => {
     const {
       type = "all",
       status,
+      archived,
       search,
       eventType,
       venueType,
@@ -102,6 +103,11 @@ const getListings = async (req, res) => {
                       $cond: [{ $eq: ["$status", "COMPLETED"] }, 1, 0],
                     },
                   },
+                  cancelled: {
+                    $sum: {
+                      $cond: [{ $eq: ["$status", "CANCELLED"] }, 1, 0],
+                    },
+                  },
                   upcoming: {
                     $sum: {
                       $cond: [{ $gte: ["$schedule.to", new Date()] }, 1, 0],
@@ -144,6 +150,9 @@ const getListings = async (req, res) => {
       ])
       : Promise.resolve([]);
 
+    const isActiveVenueExpr = { $not: [{ $ifNull: ["$archivedAt", false] }] };
+    const isArchivedVenueExpr = { $ne: [{ $ifNull: ["$archivedAt", null] }, null] };
+
     const venueMetricsPromise = requestedTypes.includes("event-center")
       ? EventCenter.aggregate([
         ...geoMatch,
@@ -154,24 +163,30 @@ const getListings = async (req, res) => {
                 $group: {
                   _id: null,
                   total: { $sum: 1 },
+                  activeTotal: {
+                    $sum: { $cond: [isActiveVenueExpr, 1, 0] },
+                  },
+                  archived: {
+                    $sum: { $cond: [isArchivedVenueExpr, 1, 0] },
+                  },
                   listed: {
                     $sum: {
-                      $cond: [{ $eq: ["$status", "LISTED"] }, 1, 0],
+                      $cond: [{ $and: [{ $eq: ["$status", "LISTED"] }, isActiveVenueExpr] }, 1, 0],
                     },
                   },
                   actionRequired: {
                     $sum: {
-                      $cond: [{ $eq: ["$status", "ACTION_REQUIRED"] }, 1, 0],
+                      $cond: [{ $and: [{ $eq: ["$status", "ACTION_REQUIRED"] }, isActiveVenueExpr] }, 1, 0],
                     },
                   },
                   inProgress: {
                     $sum: {
-                      $cond: [{ $eq: ["$status", "IN_PROGRESS"] }, 1, 0],
+                      $cond: [{ $and: [{ $eq: ["$status", "IN_PROGRESS"] }, isActiveVenueExpr] }, 1, 0],
                     },
                   },
                   unlisted: {
                     $sum: {
-                      $cond: [{ $eq: ["$status", "UNLISTED"] }, 1, 0],
+                      $cond: [{ $and: [{ $eq: ["$status", "UNLISTED"] }, isActiveVenueExpr] }, 1, 0],
                     },
                   },
                   instantBooking: {
@@ -235,7 +250,16 @@ const getListings = async (req, res) => {
             const config = LISTING_MODELS[listingType];
             const query = { ...geoFilter };
 
-            if (status) query.status = status;
+            if (status && !(listingType === "event-center" && archived === "only")) {
+              query.status = status;
+            }
+            if (listingType === "event-center") {
+              if (archived === "only") {
+                query.archivedAt = { $ne: null };
+              } else if (archived === "active") {
+                query.archivedAt = null;
+              }
+            }
             if (searchExpression) {
               query.$or = [
                 { [config.titleField]: searchExpression },
@@ -261,6 +285,10 @@ const getListings = async (req, res) => {
             const sortOptions = {
               newest: { createdAt: -1 },
               oldest: { createdAt: 1 },
+              recently_archived:
+                listingType === "event-center"
+                  ? { archivedAt: -1, updatedAt: -1 }
+                  : { createdAt: -1 },
               start_soon:
                 listingType === "event"
                   ? { "schedule.from": 1 }
@@ -279,12 +307,16 @@ const getListings = async (req, res) => {
                   : { createdAt: -1 },
             };
 
+            let itemsQuery = config.model
+              .find(query)
+              .populate(config.populate, "firstName surname email");
+            if (listingType === "event-center") {
+              itemsQuery = itemsQuery.populate("archivedBy", "firstName surname email");
+            }
             const [items, total] = await Promise.all([
-              config.model
-                .find(query)
-                .populate(config.populate, "firstName surname email")
+              itemsQuery
                 .select(
-                  `${config.titleField} shortDescription status images eventType venueType schedule location capacity totalArea basePrice weekendPrice bookingSettings amenities supportedEvents safety availability entry performance createdBy createdAt updatedAt`,
+                  `${config.titleField} shortDescription status images eventType venueType schedule location capacity totalArea basePrice weekendPrice bookingSettings amenities supportedEvents safety availability entry performance archivedAt archivedBy archiveReasons legalHold createdBy createdAt updatedAt`,
                 )
                 .sort(sortOptions[sort] || sortOptions.newest)
                 .skip(type === "all" ? 0 : skip)
@@ -325,6 +357,9 @@ const getListings = async (req, res) => {
           item.createdBy.email = "[Restricted]";
           item.createdBy.phoneNumber = "[Restricted]";
         }
+        if (item.archivedBy && typeof item.archivedBy === "object") {
+          item.archivedBy.email = "[Restricted]";
+        }
       }
     }
     if (dataRestrictions.includes("financial_data")) {
@@ -355,6 +390,7 @@ const getListings = async (req, res) => {
             actionRequired: eventMetrics.actionRequired || 0,
             inProgress: eventMetrics.inProgress || 0,
             unlisted: eventMetrics.unlisted || 0,
+            cancelled: eventMetrics.cancelled || 0,
             completed: eventMetrics.completed || 0,
             upcoming: eventMetrics.upcoming || 0,
             past: eventMetrics.past || 0,
@@ -369,7 +405,9 @@ const getListings = async (req, res) => {
             categories: eventMetricFacet.categories || [],
           },
           eventCenters: {
-            total: venueMetrics.total || 0,
+            total: venueMetrics.activeTotal || 0,
+            allTotal: venueMetrics.total || 0,
+            archived: venueMetrics.archived || 0,
             listed: venueMetrics.listed || 0,
             actionRequired: venueMetrics.actionRequired || 0,
             inProgress: venueMetrics.inProgress || 0,
@@ -419,15 +457,18 @@ const getListingDetails = async (req, res) => {
         .json({ success: false, message: "Invalid listing ID" });
     }
 
-    const listing = await config.model
+    let detailsQuery = config.model
       .findById(id)
       .populate(
         "createdBy",
         "firstName surname email phoneNumber roles isActive",
       )
       .populate("coOrganisers", "firstName surname email")
-      .populate("staff", "firstName surname email")
-      .lean();
+      .populate("staff", "firstName surname email");
+    if (type === "event-center") {
+      detailsQuery = detailsQuery.populate("archivedBy", "firstName surname email");
+    }
+    const listing = await detailsQuery.lean();
 
     if (!listing) {
       return res
@@ -449,6 +490,51 @@ const getListingDetails = async (req, res) => {
       }
     }
 
+    const ActivityModel =
+      type === "event-center"
+        ? require("../../models/client/venueActivity.schema")
+        : require("../../models/client/eventActivity.schema");
+    const activityFilter =
+      type === "event-center"
+        ? {
+            eventCenter: id,
+            action: {
+              $in: [
+                "VENUE_CREATED",
+                "VENUE_UPDATED",
+                "VENUE_PUBLISHED",
+                "VENUE_STATUS_CHANGED",
+                "VENUE_ARCHIVED",
+                "VENUE_PRICE_UPDATED",
+                "VENUE_POLICY_UPDATED",
+                "OPERATIONAL_HOURS_UPDATED",
+              ],
+            },
+          }
+        : {
+            event: id,
+            action: {
+              $in: [
+                "EVENT_CREATED",
+                "EVENT_UPDATED",
+                "EVENT_PUBLISHED",
+                "EVENT_STATUS_CHANGED",
+                "EVENT_RESCHEDULED",
+                "EVENT_CANCELLED",
+                "TICKET_PRICE_UPDATED",
+                "TICKET_CAPACITY_UPDATED",
+              ],
+            },
+          };
+
+    const recentActivity = await ActivityModel.find(activityFilter)
+      .select(
+        "action actorRole actorSnapshot summary reason previousValue newValue createdAt",
+      )
+      .sort({ createdAt: -1 })
+      .limit(25)
+      .lean();
+
     const dataRestrictions = req.managementStaff?.dataRestrictions || [];
     if (
       dataRestrictions.includes("attendee_pii") ||
@@ -457,6 +543,9 @@ const getListingDetails = async (req, res) => {
       if (listing.createdBy && typeof listing.createdBy === "object") {
         listing.createdBy.email = "[Restricted]";
         listing.createdBy.phoneNumber = "[Restricted]";
+      }
+      if (listing.archivedBy && typeof listing.archivedBy === "object") {
+        listing.archivedBy.email = "[Restricted]";
       }
       if (Array.isArray(listing.coOrganisers)) {
         listing.coOrganisers.forEach((co) => {
@@ -468,12 +557,35 @@ const getListingDetails = async (req, res) => {
           if (st && typeof st === "object") st.email = "[Restricted]";
         });
       }
+      recentActivity.forEach((act) => {
+        if (act?.actorSnapshot?.email) {
+          act.actorSnapshot.email = "[Restricted]";
+        }
+      });
     }
     if (dataRestrictions.includes("financial_data")) {
       if (listing.performance) {
         listing.performance.revenue = 0;
         listing.performance.ticketSales = 0;
       }
+    }
+
+    let activeUpcomingBookingsCount = 0;
+    let historicalBookingsCount = 0;
+    let refundsCount = 0;
+    if (type === "event-center") {
+      const EventCenterBooking = require("../../models/client/eventCenterBooking.schema");
+      const EventCenterRefund = require("../../models/client/eventCenterRefund.schema");
+      [activeUpcomingBookingsCount, historicalBookingsCount, refundsCount] =
+        await Promise.all([
+          EventCenterBooking.countDocuments({
+            eventCenter: listing._id,
+            status: { $in: ["ACTIVE", "CONFIRMED", "PENDING_REVIEW"] },
+            "selectedDates.date": { $gte: new Date() },
+          }),
+          EventCenterBooking.countDocuments({ eventCenter: listing._id }),
+          EventCenterRefund.countDocuments({ eventCenterId: listing._id }),
+        ]);
     }
 
     res.status(200).json({
@@ -483,6 +595,14 @@ const getListingDetails = async (req, res) => {
           ...listing,
           listingType: type,
           displayName: listing[config.titleField],
+          recentActivity,
+          ...(type === "event-center"
+            ? {
+                activeUpcomingBookingsCount,
+                historicalBookingsCount,
+                refundsCount,
+              }
+            : {}),
         },
       },
     });
@@ -536,7 +656,141 @@ const updateListingStatus = async (req, res, next) => {
       }
     }
 
+    if (type === "event" && listing.status === "CANCELLED" && status !== "CANCELLED") {
+      return res.status(409).json({
+        success: false,
+        message: "A cancelled event cannot be transitioned to another status. Its buyer refund records must remain intact.",
+      });
+    }
+
+    if (listing.status === "COMPLETED" && status !== "COMPLETED" && status !== "UNLISTED") {
+      return res.status(409).json({
+        success: false,
+        message: "A completed listing cannot be reverted to an active or draft status.",
+      });
+    }
+
+    if (type === "event-center" && listing.archivedAt) {
+      return res.status(409).json({
+        success: false,
+        message: "This event center was removed by the organiser and is archived for record-keeping and dispute review. Its status cannot be changed.",
+      });
+    }
+
     if (status === "LISTED" || status === "UNLISTED") {
+      const isUnreviewedDraft =
+        listing.status === "IN_PROGRESS" && !listing.moderation?.reviewedAt;
+      if (isUnreviewedDraft && status === "LISTED") {
+        return res.status(409).json({
+          success: false,
+          message:
+            "Draft listings cannot be published directly. The organiser must submit the listing for review first.",
+        });
+      }
+      if (isUnreviewedDraft && status === "UNLISTED") {
+        const trimmedReason = typeof reason === "string" ? reason.trim() : "";
+        if (!trimmedReason) {
+          return res.status(400).json({
+            success: false,
+            message: "Provide a reason before unlisting a draft.",
+          });
+        }
+        const now = new Date();
+        const updated = await config.model.findOneAndUpdate(
+          { _id: listing._id, updatedAt: listing.updatedAt },
+          {
+            $set: {
+              status: "UNLISTED",
+              "moderation.status": "UNLISTED",
+              "moderation.reason": trimmedReason,
+              "moderation.reviewedAt": now,
+              "moderation.reviewedBy": req.user.id,
+            },
+            $push: {
+              "moderation.history": {
+                decision: "UNLISTED",
+                reason: trimmedReason,
+                previousStatus: listing.status,
+                listingStatus: "UNLISTED",
+                reviewer: req.user.id,
+                createdAt: now,
+              },
+            },
+          },
+          { new: true, runValidators: true },
+        );
+        if (!updated) {
+          return res.status(409).json({
+            success: false,
+            message: "This listing changed during review. Refresh it before deciding.",
+          });
+        }
+        await recordAdminAction({
+          req,
+          action: "LISTING_UNLISTED",
+          targetType: config.targetType,
+          targetId: updated._id,
+          previousValue: { status: listing.status, moderationStatus: listing.moderation?.status || "PENDING" },
+          newValue: { status: updated.status, moderationStatus: "UNLISTED" },
+          metadata: { reason: trimmedReason, listingType: type },
+        });
+        try {
+          const displayName = updated.title || updated.venueName || "your listing";
+          if (type === "event-center") {
+            const { recordVenueActivity } = require("../../services/recordAudit.service");
+            await recordVenueActivity({
+              eventCenter: updated,
+              organiser: updated.createdBy,
+              action: "VENUE_STATUS_CHANGED",
+              actorId: null,
+              actorRole: "ADMIN",
+              summary: `Moderator unlisted draft "${displayName}".`,
+              reason: trimmedReason,
+              previousValue: { status: listing.status },
+              newValue: { status: "UNLISTED" },
+              req,
+            });
+          } else if (type === "event") {
+            const { recordEventActivity } = require("../../services/recordAudit.service");
+            await recordEventActivity({
+              event: updated._id,
+              eventDoc: updated,
+              organiser: updated.createdBy,
+              action: "EVENT_STATUS_CHANGED",
+              actorId: null,
+              actorRole: "ADMIN",
+              summary: `Moderator unlisted draft "${displayName}".`,
+              reason: trimmedReason,
+              previousValue: { status: listing.status },
+              newValue: { status: "UNLISTED" },
+              req,
+            });
+          }
+          if (updated.createdBy) {
+            const { dispatchNotification, NOTIFICATION_TYPES } = require("../../services/notification");
+            await dispatchNotification({
+              recipientId: updated.createdBy,
+              type: NOTIFICATION_TYPES.SYSTEM,
+              title: `${type === "event-center" ? "Event center" : "Event"} unlisted by moderation`,
+              message: `"${displayName}" was unlisted by moderation: ${trimmedReason}`,
+              data: {
+                targetRole: "organiser",
+                listingType: type,
+                ...(type === "event-center"
+                  ? { eventCenterId: String(updated._id), venueId: String(updated._id) }
+                  : { eventId: String(updated._id), screen: "EventDetails" }),
+              },
+            });
+          }
+        } catch (notifyErr) {
+          console.error("[ADMIN UNLIST DRAFT NOTIFY ERROR]", notifyErr?.message || notifyErr);
+        }
+        return res.status(200).json({
+          success: true,
+          message: "Listing status updated",
+          data: { id: updated._id, status: updated.status },
+        });
+      }
       req.body = {
         decision: status === "LISTED" ? "APPROVED" : "UNLISTED",
         reason: reason || "",
@@ -563,6 +817,59 @@ const updateListingStatus = async (req, res, next) => {
       newValue: { status },
       metadata: { reason, listingType: type },
     });
+
+    try {
+      const displayName = updated.title || updated.venueName || "your listing";
+      if (type === "event-center") {
+        const { recordVenueActivity } = require("../../services/recordAudit.service");
+        await recordVenueActivity({
+          eventCenter: updated,
+          organiser: updated.createdBy,
+          action: "VENUE_STATUS_CHANGED",
+          actorId: null,
+          actorRole: "ADMIN",
+          summary: `Platform support updated status of "${displayName}" to ${status}.`,
+          reason: typeof reason === "string" ? reason.trim() : "",
+          previousValue,
+          newValue: { status },
+          req,
+        });
+      } else if (type === "event") {
+        const { recordEventActivity } = require("../../services/recordAudit.service");
+        await recordEventActivity({
+          event: updated._id,
+          eventDoc: updated,
+          organiser: updated.createdBy,
+          action: "EVENT_STATUS_CHANGED",
+          actorId: null,
+          actorRole: "ADMIN",
+          summary: `Platform support updated status of "${displayName}" to ${status}.`,
+          reason: typeof reason === "string" ? reason.trim() : "",
+          previousValue,
+          newValue: { status },
+          req,
+        });
+      }
+      if (updated.createdBy && previousValue.status !== status) {
+        const { dispatchNotification, NOTIFICATION_TYPES } = require("../../services/notification");
+        const trimmedReason = typeof reason === "string" ? reason.trim() : "";
+        await dispatchNotification({
+          recipientId: updated.createdBy,
+          type: NOTIFICATION_TYPES.SYSTEM,
+          title: `${type === "event-center" ? "Event center" : "Event"} status updated`,
+          message: `"${displayName}" status was updated to ${status} by platform support${trimmedReason ? `: ${trimmedReason}` : "."}`,
+          data: {
+            targetRole: "organiser",
+            listingType: type,
+            ...(type === "event-center"
+              ? { eventCenterId: String(updated._id), venueId: String(updated._id) }
+              : { eventId: String(updated._id), screen: "EventDetails" }),
+          },
+        });
+      }
+    } catch (notifyErr) {
+      console.error("[ADMIN STATUS UPDATE NOTIFY ERROR]", notifyErr?.message || notifyErr);
+    }
 
     res.status(200).json({
       success: true,
@@ -648,13 +955,13 @@ const updateListing = async (req, res) => {
 
     const allowedFields =
       type === "event" ? EVENT_ALLOWED_FIELDS : VENUE_ALLOWED_FIELDS;
+    const previousSnapshot = listing.toObject ? listing.toObject() : { ...listing };
     const previousValue = {};
     const newValue = {};
 
     for (const field of allowedFields) {
       if (req.body[field] !== undefined) {
-        previousValue[field] = listing[field];
-        listing[field] = req.body[field];
+        previousValue[field] = previousSnapshot[field];
         newValue[field] = req.body[field];
       }
     }
@@ -665,7 +972,234 @@ const updateListing = async (req, res) => {
         .json({ success: false, message: "No valid fields to update" });
     }
 
+    let activeVenueBookings = [];
+    let venueOperationalChanges = [];
+    let activeEventTickets = [];
+    let eventOperationalChanges = [];
+
+    if (type === "event") {
+      if (newValue.location) {
+        const prevLoc = previousSnapshot.location || {};
+        const nextLoc = newValue.location || {};
+        newValue.location = {
+          ...prevLoc,
+          ...nextLoc,
+          coordinates: {
+            latitude: nextLoc.coordinates?.latitude ?? prevLoc.coordinates?.latitude,
+            longitude: nextLoc.coordinates?.longitude ?? prevLoc.coordinates?.longitude,
+          },
+        };
+      }
+
+      const candidateEvent = { ...previousSnapshot, ...newValue };
+      const {
+        getEffectiveEventSettings,
+        validateEventPayload,
+      } = require("../../services/eventSettings.service");
+      const settings = await getEffectiveEventSettings(listing.managementLocation);
+      const validationErrors = validateEventPayload(candidateEvent, settings, {
+        publishing: listing.status === "LISTED",
+        existing: true,
+        changes: newValue,
+      });
+      if (validationErrors.length) {
+        return res.status(400).json({
+          success: false,
+          message: validationErrors.join("; "),
+          errors: validationErrors,
+        });
+      }
+
+      const {
+        findActiveEventTickets,
+        evaluateEventPostBookingEdit,
+      } = require("../../services/listingBookingGuard.service");
+      activeEventTickets = await findActiveEventTickets(listing._id, listing.occurrence || 0);
+      if (activeEventTickets.length > 0) {
+        const guard = evaluateEventPostBookingEdit(
+          previousSnapshot,
+          candidateEvent,
+          Object.keys(newValue),
+        );
+        if (guard.blockedReason) {
+          return res.status(409).json({
+            success: false,
+            code: guard.code || "ACTIVE_TICKETS_LOCK",
+            message: guard.blockedReason,
+          });
+        }
+        eventOperationalChanges = guard.operationalChanges || [];
+      }
+    } else if (type === "event-center") {
+      // Synchronize basePrice / weekendPrice units
+      if (newValue.basePrice?.unit) {
+        const targetUnit = newValue.basePrice.unit;
+        if (newValue.weekendPrice) {
+          newValue.weekendPrice = { ...newValue.weekendPrice, unit: targetUnit };
+        } else if (previousSnapshot.weekendPrice) {
+          newValue.weekendPrice = { ...previousSnapshot.weekendPrice, unit: targetUnit };
+        }
+      } else if (newValue.weekendPrice && previousSnapshot.basePrice?.unit) {
+        newValue.weekendPrice = {
+          ...newValue.weekendPrice,
+          unit: previousSnapshot.basePrice.unit,
+        };
+      }
+
+      if (newValue.location) {
+        const prevLoc = previousSnapshot.location || {};
+        const nextLoc = newValue.location || {};
+        newValue.location = {
+          ...prevLoc,
+          ...nextLoc,
+          coordinates: {
+            latitude: nextLoc.coordinates?.latitude ?? prevLoc.coordinates?.latitude,
+            longitude: nextLoc.coordinates?.longitude ?? prevLoc.coordinates?.longitude,
+          },
+        };
+      }
+
+      const candidateVenue = { ...previousSnapshot, ...newValue };
+      const {
+        getEventCenterSettings,
+        validateVenuePayload,
+      } = require("../../services/eventCenterSettings.service");
+      const settings = await getEventCenterSettings();
+      const validationErrors = validateVenuePayload(candidateVenue, settings, {
+        publishing: listing.status === "LISTED",
+        isListed: listing.status === "LISTED",
+        existing: true,
+        changes: newValue,
+      });
+      if (validationErrors.length) {
+        return res.status(400).json({
+          success: false,
+          message: validationErrors.join("; "),
+        });
+      }
+
+      const {
+        findActiveUpcomingVenueBookings,
+        evaluateVenuePostBookingEdit,
+      } = require("../../services/listingBookingGuard.service");
+      activeVenueBookings = await findActiveUpcomingVenueBookings(listing._id);
+      if (activeVenueBookings.length > 0) {
+        const guard = evaluateVenuePostBookingEdit(
+          previousSnapshot,
+          candidateVenue,
+          Object.keys(newValue),
+        );
+        if (guard.blockedReason) {
+          return res.status(409).json({
+            success: false,
+            code: guard.code || "ACTIVE_BOOKINGS_LOCK",
+            message: guard.blockedReason,
+          });
+        }
+        venueOperationalChanges = guard.operationalChanges || [];
+      }
+
+      // Preserve rate history on price edits
+      if (
+        listing.status !== "IN_PROGRESS" &&
+        (newValue.basePrice || newValue.weekendPrice)
+      ) {
+        const prevBase = previousSnapshot.basePrice?.amount;
+        const prevWeekend = previousSnapshot.weekendPrice?.amount;
+        const prevCurrency =
+          previousSnapshot.basePrice?.currency || previousSnapshot.weekendPrice?.currency;
+        const nextBase = newValue.basePrice?.amount ?? prevBase;
+        const nextWeekend = newValue.weekendPrice?.amount ?? prevWeekend;
+        const nextCurrency =
+          newValue.basePrice?.currency ??
+          newValue.weekendPrice?.currency ??
+          prevCurrency;
+        if (
+          (prevBase != null && nextBase !== prevBase) ||
+          (prevWeekend != null && nextWeekend !== prevWeekend) ||
+          (prevBase != null && prevWeekend == null && nextWeekend != null) ||
+          (prevCurrency && nextCurrency && nextCurrency !== prevCurrency)
+        ) {
+          const existingHistory = Array.isArray(previousSnapshot.priceHistory)
+            ? [...previousSnapshot.priceHistory]
+            : [];
+          listing.priceHistory = [
+            ...existingHistory,
+            {
+              effectiveUntil: new Date(),
+              basePrice: prevBase,
+              weekendPrice: prevWeekend,
+              currency: prevCurrency,
+              updatedBy: null,
+            },
+          ];
+        }
+      }
+    }
+
+    for (const [field, val] of Object.entries(newValue)) {
+      listing[field] = val;
+    }
+
     await listing.save();
+
+    if (type === "event-center") {
+      try {
+        const { recordVenueActivity } = require("../../services/recordAudit.service");
+        await recordVenueActivity({
+          eventCenter: listing,
+          organiser: listing.createdBy,
+          action:
+            newValue.basePrice || newValue.weekendPrice
+              ? "VENUE_PRICE_UPDATED"
+              : "VENUE_UPDATED",
+          actorId: null,
+          actorRole: "ADMIN",
+          summary: `Platform support updated venue fields (${Object.keys(newValue).join(", ")}).`,
+          previousValue,
+          newValue,
+          req,
+        });
+        if (activeVenueBookings.length > 0 && venueOperationalChanges.length > 0) {
+          const { notifyVenueBuyersOfListingUpdate } = require("../../services/listingBookingGuard.service");
+          await notifyVenueBuyersOfListingUpdate({
+            venue: listing,
+            bookings: activeVenueBookings,
+            changes: venueOperationalChanges,
+            actorId: null,
+          });
+        }
+      } catch (auditErr) {
+        console.error("[ADMIN UPDATE VENUE ACTIVITY/NOTIFY ERROR]", auditErr?.message || auditErr);
+      }
+    } else if (type === "event") {
+      try {
+        const { recordEventActivity } = require("../../services/recordAudit.service");
+        await recordEventActivity({
+          event: listing._id,
+          eventDoc: listing,
+          organiser: listing.createdBy,
+          action: "EVENT_UPDATED",
+          actorId: null,
+          actorRole: "ADMIN",
+          summary: `Platform support updated event fields (${Object.keys(newValue).join(", ")}).`,
+          previousValue,
+          newValue,
+          req,
+        });
+        if (activeEventTickets.length > 0 && eventOperationalChanges.length > 0) {
+          const { notifyEventHoldersOfDetailsUpdate } = require("../../services/listingBookingGuard.service");
+          await notifyEventHoldersOfDetailsUpdate({
+            event: listing,
+            tickets: activeEventTickets,
+            changes: eventOperationalChanges,
+            actorId: null,
+          });
+        }
+      } catch (auditErr) {
+        console.error("[ADMIN UPDATE EVENT ACTIVITY/NOTIFY ERROR]", auditErr?.message || auditErr);
+      }
+    }
 
     await recordAdminAction({
       req,

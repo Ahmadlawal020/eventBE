@@ -18,6 +18,22 @@ const getAdminOverview = async (req, res) => {
     const sixtyDaysAgo = new Date(now);
     sixtyDaysAgo.setDate(sixtyDaysAgo.getDate() - 60);
 
+    const workingLocation = req.query.location || req.headers["x-working-location"];
+    let listingGeoFilter = {};
+    if (workingLocation && req.managementStaff) {
+      try {
+        listingGeoFilter = await require("../../services/management/geography.service").recordFilter(
+          req.managementStaff,
+          workingLocation,
+          "records.read",
+        );
+      } catch {
+        listingGeoFilter = {};
+      }
+    }
+
+    const activeVenueGeoFilter = { ...listingGeoFilter, archivedAt: null };
+
     const [
       totalUsers,
       activeUsers,
@@ -58,12 +74,12 @@ const getAdminOverview = async (req, res) => {
       User.countDocuments({ isActive: true }),
       User.countDocuments({ roles: "organiser" }),
       User.countDocuments({ roles: "staff" }),
-      Event.countDocuments(),
-      EventCenter.countDocuments(),
-      Event.countDocuments({ status: "LISTED" }),
-      EventCenter.countDocuments({ status: "LISTED" }),
-      Event.countDocuments({ status: "ACTION_REQUIRED" }),
-      EventCenter.countDocuments({ status: "ACTION_REQUIRED" }),
+      Event.countDocuments(listingGeoFilter),
+      EventCenter.countDocuments(activeVenueGeoFilter),
+      Event.countDocuments({ ...listingGeoFilter, status: "LISTED" }),
+      EventCenter.countDocuments({ ...activeVenueGeoFilter, status: "LISTED" }),
+      Event.countDocuments({ ...listingGeoFilter, status: "ACTION_REQUIRED" }),
+      EventCenter.countDocuments({ ...activeVenueGeoFilter, status: "ACTION_REQUIRED" }),
       EventBooking.countDocuments(),
       EventCenterBooking.countDocuments(),
       UserEventTicket.countDocuments(),
@@ -71,15 +87,27 @@ const getAdminOverview = async (req, res) => {
       StaffInvitation.countDocuments({ status: "PENDING" }),
       CoOrganiserInvitation.countDocuments({ status: "PENDING" }),
       User.find().select("firstName surname email roles isActive createdAt").sort({ createdAt: -1 }).limit(5).lean(),
-      Event.find().select("title status createdAt createdBy").populate("createdBy", "firstName surname email").sort({ createdAt: -1 }).limit(5).lean(),
-      EventCenter.find().select("venueName status createdAt createdBy").populate("createdBy", "firstName surname email").sort({ createdAt: -1 }).limit(5).lean(),
+      Event.find(listingGeoFilter).select("title status createdAt createdBy").populate("createdBy", "firstName surname email").sort({ createdAt: -1 }).limit(5).lean(),
+      EventCenter.find(activeVenueGeoFilter).select("venueName status createdAt createdBy").populate("createdBy", "firstName surname email").sort({ createdAt: -1 }).limit(5).lean(),
       AdminAuditLog.find().populate("admin", "firstName surname email").sort({ createdAt: -1 }).limit(8).lean(),
       EventBooking.aggregate([
-        { $match: { paymentStatus: "COMPLETED" } },
+        {
+          $match: {
+            paymentStatus: "COMPLETED",
+            status: { $ne: "CANCELLED" },
+            paymentResolutionRequired: { $ne: true },
+          },
+        },
         { $group: { _id: "$currency", total: { $sum: "$totalAmount" }, count: { $sum: 1 } } },
       ]),
       EventCenterBooking.aggregate([
-        { $match: { paymentStatus: "COMPLETED" } },
+        {
+          $match: {
+            paymentStatus: "COMPLETED",
+            status: { $in: ["ACTIVE", "CONFIRMED", "COMPLETED"] },
+            paymentResolutionRequired: { $ne: true },
+          },
+        },
         { $group: { _id: "$totalPrice.currency", total: { $sum: "$totalPrice.amount" }, count: { $sum: 1 } } },
       ]),
       // Delta queries
@@ -232,7 +260,184 @@ const getAdminAnalytics = async (req, res) => {
   }
 };
 
+const getAdminNotifications = async (req, res) => {
+  try {
+    const IdentityVerification = require("../../models/client/identityVerification.schema");
+    const VenuePayout = require("../../models/client/venuePayout.schema");
+    const EventRefund = require("../../models/client/eventRefund.schema");
+    const EventCenterRefund = require("../../models/client/eventCenterRefund.schema");
+    const TicketVoidReview = require("../../models/client/ticketVoidReview.schema");
+    const OperationalAlert = require("../../models/client/operationalAlert.schema");
+    const Conversation = require("../../models/client/conversation.schema");
+    const geo = require("../../services/management/geography.service");
+
+    const staff = req.managementStaff;
+    const roles = (staff?.roles || req.user?.roles || []).map((r) => r.toLowerCase());
+    const isSuper = roles.some((r) => ["admin", "super_admin", "superadmin"].includes(r));
+    const isFinance = isSuper || roles.includes("finance_admin") || roles.includes("finance");
+    const isMod = isSuper || roles.includes("moderator");
+    const isScoped = !geo.isGlobal(staff) || Boolean(staff?.dataRestrictions?.length);
+
+    let listingGeoFilter = {};
+    if (isScoped) {
+      try {
+        listingGeoFilter = await geo.recordFilter(staff, undefined, "records.read");
+      } catch {
+        listingGeoFilter = { _id: null };
+      }
+    }
+
+    const items = [];
+
+    if (isMod || isScoped) {
+      const [pendingEvents, pendingVenues] = await Promise.all([
+        Event.countDocuments({
+          ...listingGeoFilter,
+          status: { $in: ["PENDING_REVIEW", "ACTION_REQUIRED"] },
+        }),
+        EventCenter.countDocuments({
+          ...listingGeoFilter,
+          status: { $in: ["PENDING_REVIEW", "ACTION_REQUIRED"] },
+        }),
+      ]);
+      const totalMod = pendingEvents + pendingVenues;
+      if (totalMod > 0) {
+        items.push({
+          id: "moderation-queue",
+          title: "Listings awaiting moderation",
+          message: `${totalMod} listing${totalMod === 1 ? "" : "s"} need review (${pendingEvents} events, ${pendingVenues} venues).`,
+          severity: "warning",
+          href: "/content-moderation",
+          count: totalMod,
+        });
+      }
+    }
+
+    if (!isScoped) {
+      const [
+        pendingKyc,
+        failedPayouts,
+        overdueEventRefunds,
+        overdueVenueRefunds,
+        pendingVoidReviews,
+        openAlerts,
+        pendingReschedules,
+        supportConvCount,
+      ] = await Promise.all([
+        isMod ? IdentityVerification.countDocuments({ status: "pending" }) : 0,
+        isFinance
+          ? VenuePayout.countDocuments({ status: { $in: ["FAILED", "NEEDS_ATTENTION"] } })
+          : 0,
+        isFinance
+          ? EventRefund.countDocuments({
+              $or: [{ status: "OVERDUE" }, { "supportRequest.status": "OPEN" }],
+            })
+          : 0,
+        isFinance
+          ? EventCenterRefund.countDocuments({
+              $or: [{ status: "OVERDUE" }, { "supportRequest.status": "OPEN" }],
+            })
+          : 0,
+        isFinance ? TicketVoidReview.countDocuments({ status: "PENDING" }) : 0,
+        isFinance ? OperationalAlert.countDocuments({ resolvedAt: null }) : 0,
+        EventCenterBooking.countDocuments({ "rescheduleRequest.status": "PENDING" }),
+        Conversation.countDocuments({ contextType: "Support" }),
+      ]);
+
+      if (openAlerts > 0) {
+        items.push({
+          id: "operational-alerts",
+          title: "Active payment & worker alerts",
+          message: `${openAlerts} unresolved operational alert${openAlerts === 1 ? "" : "s"} require attention.`,
+          severity: "critical",
+          href: "/ledgers-reports/event-operations",
+          count: openAlerts,
+        });
+      }
+      if (failedPayouts > 0) {
+        items.push({
+          id: "failed-payouts",
+          title: "Payouts needing intervention",
+          message: `${failedPayouts} organiser payout${failedPayouts === 1 ? "" : "s"} failed or need manual resolution.`,
+          severity: "critical",
+          href: "/payouts",
+          count: failedPayouts,
+        });
+      }
+      if (overdueEventRefunds > 0) {
+        items.push({
+          id: "event-refund-cases",
+          title: "Overdue or escalated event refunds",
+          message: `${overdueEventRefunds} direct event refund case${overdueEventRefunds === 1 ? "" : "s"} need follow-up.`,
+          severity: "warning",
+          href: "/refunds-chargebacks",
+          count: overdueEventRefunds,
+        });
+      }
+      if (overdueVenueRefunds > 0) {
+        items.push({
+          id: "venue-refund-cases",
+          title: "Overdue or escalated venue refunds",
+          message: `${overdueVenueRefunds} venue refund case${overdueVenueRefunds === 1 ? "" : "s"} need follow-up.`,
+          severity: "warning",
+          href: "/event-center-refunds",
+          count: overdueVenueRefunds,
+        });
+      }
+      if (pendingVoidReviews > 0) {
+        items.push({
+          id: "void-reviews",
+          title: "Paid-ticket void reviews",
+          message: `${pendingVoidReviews} held ticket order${pendingVoidReviews === 1 ? "" : "s"} awaiting review.`,
+          severity: "warning",
+          href: "/ledgers-reports/event-operations",
+          count: pendingVoidReviews,
+        });
+      }
+      if (pendingKyc > 0) {
+        items.push({
+          id: "pending-kyc",
+          title: "Pending KYC submissions",
+          message: `${pendingKyc} identity verification request${pendingKyc === 1 ? "" : "s"} awaiting review.`,
+          severity: "info",
+          href: "/kyc",
+          count: pendingKyc,
+        });
+      }
+      if (pendingReschedules > 0) {
+        items.push({
+          id: "pending-reschedules",
+          title: "Pending venue reschedules",
+          message: `${pendingReschedules} venue reschedule request${pendingReschedules === 1 ? "" : "s"} awaiting decision.`,
+          severity: "info",
+          href: "/event-center-reschedules",
+          count: pendingReschedules,
+        });
+      }
+      if (supportConvCount > 0 && (roles.includes("support_admin") || roles.includes("support"))) {
+        items.push({
+          id: "support-threads",
+          title: "Active support threads",
+          message: `${supportConvCount} customer support conversation${supportConvCount === 1 ? "" : "s"} in desk.`,
+          severity: "info",
+          href: "/customer-support-ticket",
+          count: supportConvCount,
+        });
+      }
+    }
+
+    res.status(200).json({
+      success: true,
+      data: { notifications: items },
+    });
+  } catch (error) {
+    console.error("[ADMIN NOTIFICATIONS ERROR]", error);
+    res.status(500).json({ success: false, message: "Server error fetching notifications" });
+  }
+};
+
 module.exports = {
   getAdminOverview,
   getAdminAnalytics,
+  getAdminNotifications,
 };

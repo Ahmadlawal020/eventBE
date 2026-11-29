@@ -116,14 +116,23 @@ const createTicketsForBooking = async (booking, session = null) => {
       },
       location: {
         addressString: event.location?.addressString || "",
+        street: event.location?.street || "",
+        building: event.location?.building || "",
+        area: event.location?.area || "",
         city: event.location?.city || "",
-        state: event.location?.state || "",
+        state: event.location?.state || event.location?.district || "",
+        postcode: event.location?.postcode || "",
         country: event.location?.country || "",
+        countryCode: event.location?.countryCode || "",
         coordinates: {
           latitude: event.location?.coordinates?.latitude,
           longitude: event.location?.coordinates?.longitude,
         },
       },
+      performers: (event.performers || []).map((p) => ({
+        name: p.name || "",
+        role: p.role || "",
+      })),
       schedule: {
         startDate: event.schedule?.from || event.schedule?.startDate || new Date(),
         endDate: event.schedule?.to || event.schedule?.endDate || new Date(),
@@ -260,26 +269,28 @@ const validateTicket = async (req, res) => {
 
     if (!ticket) {
       // Check why it failed — ticket doesn't exist, or already redeemed?
-      const existingTicket = await UserEventTicket.findOne({
+      const failedTicket = await UserEventTicket.findOne({
         ticketNumber: lookupTicketNumber,
-      }).select("status redeemedAt ticketName").lean();
+      }).select("eventId status redeemedAt ticketName").lean();
 
-      if (!existingTicket) {
+      if (!failedTicket) {
         return res.status(404).json({
           success: false,
           message: "Ticket not found. Please check the code and try again.",
         });
       }
 
-      if (existingTicket.status === "REDEEMED") {
+      const ticketEventId = failedTicket.eventId || existingTicket.eventId;
+
+      if (failedTicket.status === "REDEEMED") {
         const { recordEventActivity } = require("../../services/recordAudit.service");
         recordEventActivity({
-          event: existingTicket.eventId,
+          event: ticketEventId,
           action: "SCAN_REJECTED",
           actorId: staffId,
-          summary: `Rejected duplicate scan for ${lookupTicketNumber} (${existingTicket.ticketName})`,
+          summary: `Rejected duplicate scan for ${lookupTicketNumber} (${failedTicket.ticketName})`,
           ticketNumber: lookupTicketNumber,
-          tierName: existingTicket.ticketName,
+          tierName: failedTicket.ticketName,
           reason: "DUPLICATE_ENTRY",
           req,
         }).catch(() => { });
@@ -287,21 +298,21 @@ const validateTicket = async (req, res) => {
           success: false,
           message: "⚠️ DUPLICATE ENTRY — This ticket has already been used.",
           data: {
-            redeemedAt: existingTicket.redeemedAt,
-            ticketName: existingTicket.ticketName,
+            redeemedAt: failedTicket.redeemedAt,
+            ticketName: failedTicket.ticketName,
           },
         });
       }
 
-      if (existingTicket.status === "CANCELLED") {
+      if (failedTicket.status === "CANCELLED") {
         const { recordEventActivity } = require("../../services/recordAudit.service");
         recordEventActivity({
-          event: existingTicket.eventId,
+          event: ticketEventId,
           action: "SCAN_REJECTED",
           actorId: staffId,
           summary: `Rejected cancelled ticket scan for ${lookupTicketNumber}`,
           ticketNumber: lookupTicketNumber,
-          tierName: existingTicket.ticketName,
+          tierName: failedTicket.ticketName,
           reason: "TICKET_CANCELLED",
           req,
         }).catch(() => { });
@@ -313,7 +324,7 @@ const validateTicket = async (req, res) => {
 
       return res.status(400).json({
         success: false,
-        message: `Ticket status: ${existingTicket.status}`,
+        message: `Ticket status: ${failedTicket.status}`,
       });
     }
 
@@ -324,7 +335,9 @@ const validateTicket = async (req, res) => {
       message: "✅ Ticket validated — Welcome to the event!",
       data: {
         ticketNumber: ticket.ticketNumber,
-        ticketName: ticket.ticketName,
+        ticketName: ticket.ticketSnapshot?.name || ticket.ticketName,
+        ticketPerks: ticket.ticketSnapshot?.description || "",
+        additionalInstruction: ticket.ticketSnapshot?.additionalInstruction || "",
         ownerName:
           ticket.guestDetails?.fullName ||
           (ticket.owner ? `${ticket.owner.firstName} ${ticket.owner.surname}` : "Guest"),
@@ -592,18 +605,34 @@ const verifyTicket = async (req, res) => {
       return res.status(403).json({ success: false, message: auth.error });
     }
 
+    const isWalkIn = Boolean(ticket.walkInBuyer && ticket.guestDetails?.fullName);
+    const guestName = isWalkIn
+      ? ticket.guestDetails.fullName
+      : ticket.owner
+        ? `${ticket.owner.firstName || ""} ${ticket.owner.surname || ""}`.trim() || ticket.guestDetails?.fullName || "Guest"
+        : ticket.guestDetails?.fullName || "Guest";
+    const guestEmail = isWalkIn
+      ? ticket.guestDetails?.email
+      : ticket.owner?.email || ticket.guestDetails?.email;
+    const guestPhone = isWalkIn
+      ? ticket.guestDetails?.phoneNumber
+      : ticket.owner?.phoneNumber || ticket.guestDetails?.phoneNumber;
+
     res.status(200).json({
       success: true,
       data: {
         ticketNumber: ticket.ticketNumber,
-        ticketName: ticket.ticketName,
-        guestName: ticket.owner ? `${ticket.owner.firstName} ${ticket.owner.surname}` : "Guest",
-        guestEmail: ticket.owner?.email,
-        guestPhone: ticket.owner?.phoneNumber,
+        ticketName: ticket.ticketSnapshot?.name || ticket.ticketName,
+        ticketPerks: ticket.ticketSnapshot?.description || "",
+        additionalInstruction: ticket.ticketSnapshot?.additionalInstruction || "",
+        ticketType: ticket.ticketSnapshot?.ticketType || "",
+        guestName,
+        guestEmail,
+        guestPhone,
         eventTitle: ticket.eventSnapshot?.title || ticket.eventId?.title,
         status: ticket.status,
         eventStatus: ticket.eventId?.status,
-        eventDate: ticket.eventId?.schedule?.from,
+        eventDate: ticket.validSchedule?.from || ticket.eventSnapshot?.schedule?.startDate || ticket.eventId?.schedule?.from,
         ...require("../../services/eventEntry.service").ticketEntryPreview(ticket, ticket.eventId),
         isCheckedIn: ticket.checkIn?.isCheckedIn,
         checkedInAt: ticket.checkIn?.checkedInAt,

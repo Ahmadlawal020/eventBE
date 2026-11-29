@@ -61,7 +61,19 @@ function base(eventId, typeId) {
     {
       $set: {
         refund: { $arrayElemAt: ["$refund", 0] },
-        holderId: { $ifNull: ["$owner", "$_id"] },
+        holderId: {
+          $cond: [
+            { $eq: ["$walkInBuyer", true] },
+            { $ifNull: ["$bookingId", "$_id"] },
+            { $ifNull: ["$owner", "$_id"] },
+          ],
+        },
+        offlineWalkIn: {
+          $and: [
+            { $eq: ["$saleChannel", "MANUAL"] },
+            { $eq: ["$walkInBuyer", true] },
+          ],
+        },
       },
     },
     {
@@ -113,7 +125,7 @@ function base(eventId, typeId) {
               },
             ],
             default: { $cond: [
-              { $or: ["$free", { $in: ["$status", ["REDEEMED", "EXPIRED"]] }] },
+              { $or: ["$free", "$offlineWalkIn", { $in: ["$status", ["REDEEMED", "EXPIRED"]] }] },
               "none", "review",
             ] },
           },

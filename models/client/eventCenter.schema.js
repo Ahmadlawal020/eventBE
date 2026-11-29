@@ -79,6 +79,8 @@ const eventCenterSchema = new mongoose.Schema(
 
     bookingVersion: { type: Number, default: 0 },
     archivedAt: { type: Date, default: null },
+    archivedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+    archiveReasons: { type: [String], default: [] },
     venueType: {
       type: String,
       enum: VENUE_TYPES,

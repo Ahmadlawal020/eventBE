@@ -3,7 +3,7 @@ const Outbox = require("../models/client/eventCenterRefundOutbox.schema");
 const Notification = require("../models/client/notification.schema");
 const User = require("../models/client/user.schema");
 const { generalNotificationTemplate } = require("./notification/emailTemplates");
-const { TYPE_CONFIG, NOTIFICATION_CATEGORIES } = require("../constants/notificationTypes");
+const { TYPE_CONFIG, NOTIFICATION_CATEGORIES, resolveNotificationRole } = require("../constants/notificationTypes");
 
 async function queueNotices(notices, session) {
   if (!notices.length) return;
@@ -27,12 +27,19 @@ async function deliverNotice(notice, token) {
   }
   const user = await User.findById(notice.recipient).select("firstName email pushTokens notificationPreferences").lean();
   if (!user) throw Object.assign(new Error("Notification recipient no longer exists"), { permanent: true });
+  const targetRole = resolveNotificationRole({
+    type: notice.type,
+    title: notice.title,
+    data: notice.data,
+    targetRole: notice.targetRole,
+  });
   if (!notice.inAppSentAt) {
     await Notification.updateOne({ _id: notice._id }, { $setOnInsert: {
       recipient: notice.recipient, sender: notice.sender, type: notice.type,
       category: TYPE_CONFIG[notice.type]?.category || NOTIFICATION_CATEGORIES.SYSTEM,
+      targetRole,
       title: notice.title, message: notice.message, priority: TYPE_CONFIG[notice.type]?.priority || "urgent",
-      data: { ...notice.data, type: notice.type },
+      data: { ...notice.data, type: notice.type, ...(targetRole ? { targetRole } : {}) },
     } }, { upsert: true, runValidators: true });
     await Outbox.updateOne(filter, { $set: { inAppSentAt: new Date() } });
   }
@@ -44,7 +51,7 @@ async function deliverNotice(notice, token) {
       const tokenHash = require("crypto").createHash("sha256").update(tokenValue).digest("hex");
       if (notice.pushDelivered?.includes(tokenHash)) continue;
       const result = await require("./notification/push.service").sendPushNotifications({ tokens: [tokenValue], title: notice.title,
-        body: notice.message, data: { ...notice.data, type: notice.type, notificationId: String(notice._id) } });
+        body: notice.message, data: { ...notice.data, type: notice.type, ...(targetRole ? { targetRole } : {}), notificationId: String(notice._id) } });
       if (result.invalidTokens?.includes(tokenValue)) await User.updateOne({ _id: notice.recipient }, { $pull: { pushTokens: { token: tokenValue } } });
       if (result.successCount || result.invalidTokens?.includes(tokenValue)) await Outbox.updateOne(filter, { $addToSet: { pushDelivered: tokenHash } });
       else pushFailure = true;

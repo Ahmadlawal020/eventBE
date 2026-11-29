@@ -11,20 +11,22 @@ function assertFutureBooking(booking) {
     throw fail("Started bookings require support review and cannot be changed automatically.", 409);
 }
 async function history(booking, action, actor, session, extra = {}) {
+  const { explicitRole, ...historyFields } = extra;
   const { resolveActorContext } = require("./recordAudit.service");
   const actorCtx = await resolveActorContext({
     actorId: actor,
     listingType: "EventCenter",
     listingId: booking.eventCenter,
+    explicitRole: explicitRole || null,
     session,
   });
   await History.create([{ eventCenter: booking.eventCenter, ticket: booking._id,
     bookingId: String(booking._id), bookingType: "PLATFORM", bookingUnit: booking.bookingUnit,
-    action, performedBy: actor, actorRole: actorCtx.actorRole, actorSnapshot: actorCtx.actorSnapshot,
+    action, performedBy: actorCtx.performedBy, actorRole: actorCtx.actorRole, actorSnapshot: actorCtx.actorSnapshot,
     dates: booking.selectedDates, totalPrice: booking.totalPrice,
-    guestName: booking.guestDetails?.fullName, ...extra }], { session });
+    guestName: booking.guestDetails?.fullName, ...historyFields }], { session });
 }
-async function cancelVenueBooking(id, { actor = null, mode = "cancel", reason, expectedRefundMinor } = {}) {
+async function cancelVenueBooking(id, { actor = null, mode = "cancel", reason, expectedRefundMinor, adminOverride = false } = {}) {
   return mongoose.connection.transaction(async session => {
     const booking = await Booking.findById(id).session(session);
     if (!booking) throw fail("Booking not found.", 404);
@@ -33,11 +35,11 @@ async function cancelVenueBooking(id, { actor = null, mode = "cancel", reason, e
     if (booking.rescheduleCheckoutId) throw fail("Finish or check the pending reschedule payment before cancelling.", 409);
     if (mode === "cancel") {
       if (!["ACTIVE", "CONFIRMED"].includes(booking.status)) throw fail("Only active or confirmed bookings can be cancelled.", 409);
-      assertFutureBooking(booking);
+      if (!adminOverride) assertFutureBooking(booking);
     } else {
       if (booking.status !== "PENDING_REVIEW") throw fail("This booking is no longer awaiting review.", 409);
-      if (mode === "decline") require("./venueReviewPolicy.service").assertReviewOpen(booking);
-      if (mode === "expire" && require("./venueReviewPolicy.service").reviewDeadline(booking) > new Date()) throw fail("Review deadline has not passed.", 409);
+      if (mode === "decline" && !adminOverride) require("./venueReviewPolicy.service").assertReviewOpen(booking);
+      if (mode === "expire" && !adminOverride && require("./venueReviewPolicy.service").reviewDeadline(booking) > new Date()) throw fail("Review deadline has not passed.", 409);
     }
     const payout = await Payout.findOne({ booking: id }).session(session);
     if (payout && payout.status !== "CANCELLED") {
@@ -45,39 +47,49 @@ async function cancelVenueBooking(id, { actor = null, mode = "cancel", reason, e
       payout.status = "CANCELLED";
       await payout.save({ session });
     }
+    const userActor = adminOverride ? null : actor;
     const refundMinor = booking.paymentStatus === "COMPLETED" && booking.paymentReference ? Math.round(booking.totalPrice.amount * 100) : 0;
+    const canAutoRefundEscrow = refundMinor > 0 && !booking.checkoutSubaccount;
     if (expectedRefundMinor !== undefined && expectedRefundMinor !== refundMinor) throw fail("The refund amount changed. Review cancellation again.", 409);
     booking.status = "CANCELLED";
     booking.cancellation = {
       ...(booking.cancellation?.toObject ? booking.cancellation.toObject() : booking.cancellation || {}),
       at: new Date(),
-      ...(actor ? { actor } : {}),
+      ...(userActor ? { actor: userActor } : {}),
       mode,
       ...(reason ? { reason } : {}),
     };
-    require("./venueReschedulePolicy.service").closeCancelledBookingRequest(booking, actor);
+    require("./venueReschedulePolicy.service").closeCancelledBookingRequest(booking, userActor);
     booking.reviewedAt = new Date();
     if (refundMinor) booking.paymentResolutionRequired = true;
-    if (refundMinor) booking.refund = { state: "QUEUED", requestedAt: new Date(), amountMinor: refundMinor };
+    if (canAutoRefundEscrow) booking.refund = { state: "QUEUED", requestedAt: new Date(), amountMinor: refundMinor };
     await booking.save({ session });
     await Venue.updateOne({ _id: booking.eventCenter }, { $pull: {
       "availability.unavailableDates": { bookingId: String(id) },
       "availability.unavailableSlots": { bookingId: String(id) },
     } }, { session });
-    await history(booking, mode === "decline" ? "DECLINED" : mode === "expire" ? "EXPIRED" : "CANCELLED", actor, session, { reason });
+    await history(
+      booking,
+      mode === "decline" ? "DECLINED" : mode === "expire" ? "EXPIRED" : "CANCELLED",
+      userActor,
+      session,
+      { reason, ...(adminOverride ? { explicitRole: "ADMIN" } : {}) },
+    );
     const notices = [{
       key: "venue-cancelled:" + id, recipient: booking.buyer, type: "BOOKING_CANCELLED",
       title: mode === "decline" ? "Booking request declined" : mode === "expire" ? "Booking request expired" : "Booking cancelled",
       message: refundMinor
-        ? mode === "decline"
-          ? "Your booking request was declined. Your refund has been queued; completion will be confirmed separately."
-          : mode === "expire"
-            ? "Your booking request expired before approval. Your refund has been queued; completion will be confirmed separately."
-            : "Your booking was cancelled. Your refund has been queued; completion will be confirmed separately."
+        ? canAutoRefundEscrow
+          ? mode === "decline"
+            ? "Your booking request was declined. Your refund has been queued with Paystack; completion will be confirmed separately."
+            : mode === "expire"
+              ? "Your booking request expired before approval. Your refund has been queued with Paystack; completion will be confirmed separately."
+              : "Your booking was cancelled. Your refund has been queued; completion will be confirmed separately."
+          : "Your booking was cancelled. Submit your bank details in Payment History for manual refund processing."
         : "Your booking was cancelled.",
       data: { screen: "TicketDetails", ticketId: String(id), bookingId: String(id) },
     }];
-    if (mode === "withdraw" || mode === "expire") {
+    if (mode === "withdraw" || mode === "expire" || adminOverride) {
       const venueDoc = await Venue.findById(booking.eventCenter).select("venueName coOrganisers").session(session).lean();
       const guestLabel = booking.guestDetails?.fullName || "A guest";
       const venueLabel = venueDoc?.venueName || "your event center";
@@ -85,14 +97,20 @@ async function cancelVenueBooking(id, { actor = null, mode = "cancel", reason, e
         .filter(r => r !== String(booking.buyer));
       for (const recipient of hostRecipients) {
         notices.push({
-          key: `venue-${mode}:${id}:${recipient}`,
+          key: `venue-${adminOverride ? "admin-cancel" : mode}:${id}:${recipient}`,
           recipient,
           type: mode === "expire" ? "BOOKING_EXPIRED" : "BOOKING_CANCELLED",
           targetRole: "organiser",
-          title: mode === "withdraw" ? "Booking request withdrawn" : "Booking request expired",
-          message: mode === "withdraw"
-            ? `${guestLabel} withdrew their pending booking request for ${venueLabel}. The held dates have been released.`
-            : `${guestLabel}'s booking request for ${venueLabel} expired before approval. The held dates have been released.`,
+          title: adminOverride
+            ? "Booking request cancelled by support"
+            : mode === "withdraw"
+              ? "Booking request withdrawn"
+              : "Booking request expired",
+          message: adminOverride
+            ? `${guestLabel}'s booking request for ${venueLabel} was cancelled by platform support${reason ? `: ${reason}` : ""}. The held dates have been released.`
+            : mode === "withdraw"
+              ? `${guestLabel} withdrew their pending booking request for ${venueLabel}. The held dates have been released.`
+              : `${guestLabel}'s booking request for ${venueLabel} expired before approval. The held dates have been released.`,
           data: { screen: "VenueBookingOperations", bookingId: String(id), ticketId: String(id), venueId: String(booking.eventCenter), targetRole: "organiser" },
         });
       }
@@ -192,34 +210,237 @@ async function rescheduleVenueBooking(id, dates, actor, requestId, options = {})
     return booking;
   });
 }
-async function archiveVenue(id, actor) {
-  return mongoose.connection.transaction(async session => {
-    const venue = await Venue.findById(id).session(session);
-    if (!venue) throw fail("Venue not found.", 404);
-    if (String(venue.createdBy) !== String(actor)) throw fail("Only the owner can remove this listing.", 403);
-    if (venue.legalHold?.active) throw fail("This venue is under an active legal hold and cannot be archived.", 409);
-    if (await Booking.exists({ eventCenter: id, $or: [{ status: { $in: ["ACTIVE", "CONFIRMED", "PENDING_REVIEW"] } }, { paymentStatus: "FAILED_REFUND" }, { paymentResolutionRequired: true }, { "refund.state": { $in: ["QUEUED", "SUBMITTING", "PENDING", "NEEDS_ATTENTION"] } }] }).session(session)) throw fail("Resolve outstanding bookings and refunds before removing this venue.", 409);
-    if (await require("../models/client/eventCenterRefund.schema").exists({ eventCenterId: id, status: { $ne: "CONFIRMED_BY_BUYER" } }).session(session))
-      throw fail("Resolve outstanding direct refunds before removing this venue.", 409);
-    const records = await require("../models/client/bookingOperations.schema").find({ eventCenter: id }).session(session).lean();
-    if (records.some(r => (r.refunds || []).some(f => f.status !== "CONFIRMED"))) throw fail("Resolve outstanding manual refunds before removing this venue.", 409);
-    const manualHistory = await History.find({ eventCenter: id, bookingType: "MANUAL" }).session(session).lean();
-    const snapshots = records.filter(r => r.bookingSnapshot && !manualHistory.some(h => h.bookingId === r.bookingId && h.action === "CREATED"))
-      .map(r => ({ ...r.bookingSnapshot, eventCenter: id, bookingId: r.bookingId, bookingType: "MANUAL", action: "CREATED", createdAt: r.createdAt }));
-    const manual = require("./manualBookingRead.service").buildManualBookings([venue.toObject()], [...manualHistory, ...snapshots]);
-    for (const booking of manual) {
-      const record = records.find(r => r.bookingId === booking.bookingId);
-      const money = require("./venueMoney.service").manualMoney(booking, record);
-      const security = require("./bookingOperations.service").paymentSummary(booking, record).securityMinor;
-      if ((booking.status === "CANCELLED" && money.netCollectedMinor > 0) || security > 0) throw fail("Resolve manual refund balances and held security deposits before removing this venue.", 409);
+async function getVenueRemovalEligibility(id, actor, { session = null } = {}) {
+  if (!mongoose.isValidObjectId(id)) throw fail("Invalid event center ID.", 400);
+  const venue = await Venue.findById(id).session(session);
+  if (!venue) throw fail("Venue not found.", 404);
+  if (String(venue.createdBy) !== String(actor)) throw fail("Only the owner can remove this listing.", 403);
+  if (venue.archivedAt) throw fail("This venue has already been removed.", 409);
+
+  const blockers = [];
+  if (venue.legalHold?.active) {
+    blockers.push({
+      code: "LEGAL_HOLD",
+      label: "Active legal hold",
+      count: 1,
+      message: "This venue is under an active legal hold and cannot be archived.",
+      actionHint: "support",
+    });
+  }
+
+  const EventCenterRefund = require("../models/client/eventCenterRefund.schema");
+  const BookingOperations = require("../models/client/bookingOperations.schema");
+  const VenueRescheduleCheckout = require("../models/client/venueRescheduleCheckout.schema");
+  const TicketTransferRequest = require("../models/client/ticketTransferRequest.schema");
+
+  const [
+    activeBookingsCount,
+    pendingRescheduleBookingsCount,
+    activeRescheduleCheckoutsCount,
+    outstandingPlatformRefundsCount,
+    outstandingDirectRefundsCount,
+    records,
+    manualHistory,
+    bookingIdDocs,
+  ] = await Promise.all([
+    Booking.countDocuments({
+      eventCenter: id,
+      status: { $in: ["ACTIVE", "CONFIRMED", "PENDING_REVIEW"] },
+    }).session(session),
+    Booking.countDocuments({
+      eventCenter: id,
+      $or: [
+        { "rescheduleRequest.status": "PENDING" },
+        { rescheduleCheckoutId: { $ne: null } },
+      ],
+    }).session(session),
+    VenueRescheduleCheckout.countDocuments({
+      eventCenter: id,
+      $or: [
+        { status: "ACTIVE" },
+        { paymentStatus: "FAILED_REFUND" },
+        { paymentResolutionRequired: true },
+        { "refund.state": { $in: ["QUEUED", "SUBMITTING", "PENDING", "NEEDS_ATTENTION"] } },
+      ],
+    }).session(session),
+    Booking.countDocuments({
+      eventCenter: id,
+      $or: [
+        { paymentStatus: "FAILED_REFUND" },
+        { paymentResolutionRequired: true },
+        { "refund.state": { $in: ["QUEUED", "SUBMITTING", "PENDING", "NEEDS_ATTENTION"] } },
+      ],
+    }).session(session),
+    EventCenterRefund.countDocuments({
+      eventCenterId: id,
+      status: { $ne: "CONFIRMED_BY_BUYER" },
+    }).session(session),
+    BookingOperations.find({ eventCenter: id }).session(session).lean(),
+    History.find({ eventCenter: id, bookingType: "MANUAL" }).session(session).lean(),
+    Booking.find({ eventCenter: id }).select("_id").session(session).lean(),
+  ]);
+
+  if (activeBookingsCount > 0) {
+    blockers.push({
+      code: "ACTIVE_BOOKINGS",
+      label: "Active or pending bookings",
+      count: activeBookingsCount,
+      message: "Complete, decline, or cancel all active, confirmed, and pending-review bookings before removing this venue.",
+      actionHint: "bookings-refunds",
+    });
+  }
+
+  const pendingReschedulesCount = pendingRescheduleBookingsCount + activeRescheduleCheckoutsCount;
+  if (pendingReschedulesCount > 0) {
+    blockers.push({
+      code: "PENDING_RESCHEDULES",
+      label: "Pending reschedules",
+      count: pendingReschedulesCount,
+      message: "Resolve all pending reschedule requests and reschedule payments or refunds before removing this venue.",
+      actionHint: "bookings-refunds",
+    });
+  }
+
+  if (outstandingPlatformRefundsCount > 0) {
+    blockers.push({
+      code: "OUTSTANDING_PLATFORM_REFUNDS",
+      label: "Outstanding booking refunds",
+      count: outstandingPlatformRefundsCount,
+      message: "Resolve outstanding bookings and refunds before removing this venue.",
+      actionHint: "bookings-refunds",
+    });
+  }
+
+  if (outstandingDirectRefundsCount > 0) {
+    blockers.push({
+      code: "OUTSTANDING_DIRECT_REFUNDS",
+      label: "Pending direct refunds",
+      count: outstandingDirectRefundsCount,
+      message: "Resolve outstanding direct refunds before removing this venue.",
+      actionHint: "bookings-refunds",
+    });
+  }
+
+  const outstandingManualRefundsCount = records.reduce(
+    (sum, r) => sum + (r.refunds || []).filter((f) => f.status !== "CONFIRMED").length,
+    0,
+  );
+  if (outstandingManualRefundsCount > 0) {
+    blockers.push({
+      code: "OUTSTANDING_MANUAL_REFUNDS",
+      label: "Pending manual refunds",
+      count: outstandingManualRefundsCount,
+      message: "Resolve outstanding manual refunds before removing this venue.",
+      actionHint: "bookings-refunds",
+    });
+  }
+
+  const snapshots = records
+    .filter((r) => r.bookingSnapshot && !manualHistory.some((h) => h.bookingId === r.bookingId && h.action === "CREATED"))
+    .map((r) => ({ ...r.bookingSnapshot, eventCenter: id, bookingId: r.bookingId, bookingType: "MANUAL", action: "CREATED", createdAt: r.createdAt }));
+  const manual = require("./manualBookingRead.service").buildManualBookings([venue.toObject()], [...manualHistory, ...snapshots]);
+
+  let unsettledManualBalances = 0;
+  let heldSecurityDeposits = 0;
+  for (const booking of manual) {
+    const record = records.find((r) => r.bookingId === booking.bookingId);
+    const money = require("./venueMoney.service").manualMoney(booking, record);
+    const security = require("./bookingOperations.service").paymentSummary(booking, record).securityMinor;
+    if (booking.status === "CANCELLED" && money.netCollectedMinor > 0) unsettledManualBalances += 1;
+    if (security > 0) heldSecurityDeposits += 1;
+  }
+
+  if (unsettledManualBalances > 0) {
+    blockers.push({
+      code: "MANUAL_REFUND_BALANCES",
+      label: "Unrefunded manual balances",
+      count: unsettledManualBalances,
+      message: "Resolve manual refund balances before removing this venue.",
+      actionHint: "bookings-refunds",
+    });
+  }
+  if (heldSecurityDeposits > 0) {
+    blockers.push({
+      code: "HELD_SECURITY_DEPOSITS",
+      label: "Held security deposits",
+      count: heldSecurityDeposits,
+      message: "Return or settle held security deposits before removing this venue.",
+      actionHint: "bookings-refunds",
+    });
+  }
+
+  const now = new Date();
+  const entries = [...(venue.availability?.unavailableDates || []), ...(venue.availability?.unavailableSlots || [])];
+  const upcomingManualKeys = new Set();
+  entries.forEach((entry, idx) => {
+    if (
+      entry.type === "MANUAL" &&
+      !entry.holdId &&
+      bookingSessions({ selectedDates: [entry], bookingUnit: entry.startTime ? "hour" : "day" }).some((item) => new Date(item.endsAt) > now)
+    ) {
+      upcomingManualKeys.add(entry.bookingId || String(entry._id || idx));
     }
-    const now = new Date();
-    const entries = [...(venue.availability?.unavailableDates || []), ...(venue.availability?.unavailableSlots || [])];
-    if (entries.some(entry => (entry.type === "MANUAL" && !entry.holdId) && bookingSessions({ selectedDates: [entry], bookingUnit: entry.startTime ? "hour" : "day" }).some(item => new Date(item.endsAt) > now))) throw fail("Resolve upcoming manual bookings before removing this venue.", 409);
-    const ids = await Booking.find({ eventCenter: id }).select("_id").session(session).lean();
-    if (await Payout.exists({ booking: { $in: ids.map(b => b._id) }, status: { $in: ["READY", "PREPARING", "SUBMITTING", "PENDING", "NEEDS_ATTENTION"] } }).session(session)) throw fail("Resolve outstanding payouts before removing this venue.", 409);
+  });
+  if (upcomingManualKeys.size > 0) {
+    blockers.push({
+      code: "UPCOMING_MANUAL_BOOKINGS",
+      label: "Upcoming manual bookings",
+      count: upcomingManualKeys.size,
+      message: "Resolve upcoming manual bookings before removing this venue.",
+      actionHint: "bookings-refunds",
+    });
+  }
+
+  const bookingIds = bookingIdDocs.map((b) => b._id);
+  if (bookingIds.length > 0) {
+    const [outstandingPayoutsCount, pendingTransfersCount] = await Promise.all([
+      Payout.countDocuments({
+        booking: { $in: bookingIds },
+        status: { $in: ["READY", "PREPARING", "SUBMITTING", "PENDING", "NEEDS_ATTENTION"] },
+      }).session(session),
+      TicketTransferRequest.countDocuments({
+        ticketCategory: "EVENT_CENTER",
+        ticketId: { $in: bookingIds },
+        status: "PENDING",
+      }).session(session),
+    ]);
+
+    if (outstandingPayoutsCount > 0) {
+      blockers.push({
+        code: "OUTSTANDING_PAYOUTS",
+        label: "Pending payouts",
+        count: outstandingPayoutsCount,
+        message: "Resolve outstanding payouts before removing this venue.",
+        actionHint: "finance",
+      });
+    }
+    if (pendingTransfersCount > 0) {
+      blockers.push({
+        code: "PENDING_TICKET_TRANSFERS",
+        label: "Pending ticket transfers",
+        count: pendingTransfersCount,
+        message: "Wait for or resolve pending ticket transfer requests before removing this venue.",
+        actionHint: "bookings-refunds",
+      });
+    }
+  }
+
+  return { venue, canRemove: blockers.length === 0, blockers };
+}
+
+async function archiveVenue(id, actor, { reasons = [] } = {}) {
+  return mongoose.connection.transaction(async session => {
+    const { venue, canRemove, blockers } = await getVenueRemovalEligibility(id, actor, { session });
+    if (!canRemove) {
+      throw Object.assign(fail(blockers[0].message, 409), { blockers });
+    }
+    const cleanReasons = Array.isArray(reasons)
+      ? reasons.map((r) => String(r || "").trim().slice(0, 200)).filter(Boolean).slice(0, 10)
+      : [];
     venue.status = "UNLISTED";
     venue.archivedAt = new Date();
+    venue.archivedBy = actor;
+    venue.archiveReasons = cleanReasons;
     await venue.save({ session });
     const { recordVenueActivity } = require("./recordAudit.service");
     await recordVenueActivity({
@@ -228,10 +449,12 @@ async function archiveVenue(id, actor) {
       action: "VENUE_ARCHIVED",
       actorId: actor,
       actorRole: "ORGANISER",
-      summary: `Archived venue "${venue.venueName}"`,
+      summary: `Archived venue "${venue.venueName || "Untitled venue"}"`,
+      reason: cleanReasons.join("; ") || undefined,
+      newValue: { status: "UNLISTED", archivedAt: venue.archivedAt, archiveReasons: cleanReasons },
       session,
     });
     return venue;
   });
 }
-module.exports = { cancelVenueBooking, rescheduleVenueBooking, archiveVenue, assertFutureBooking, quoteReschedule };
+module.exports = { cancelVenueBooking, rescheduleVenueBooking, archiveVenue, getVenueRemovalEligibility, assertFutureBooking, quoteReschedule };

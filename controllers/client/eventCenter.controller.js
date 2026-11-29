@@ -13,29 +13,17 @@ const {
 
 // ===================== CREATE EVENT CENTER =====================
 const createEventCenter = async (req, res) => {
-  const {
-    venueType,
-    venueName,
-    shortDescription,
-    description,
-    supportedEvents,
-    amenities,
-    images,
-    availability,
-    capacity,
-    bookingSettings,
-    basePrice,
-    venueRules,
-    customVenueRules,
-    safety,
-    entry,
-    location,
-    isDraft,
-    yourSpace,
-    arrivalGuide,
-  } = req.body;
-
   try {
+    const sanitized = require("../../services/venueEditableFields.service").venueEditablePayload(req.body || {});
+    const {
+      isDraft,
+      status: _ignoredStatus,
+      expectedUpdatedAt: _ignoredExpectedUpdatedAt,
+      yourSpace: _ignoredYourSpace,
+      arrivalGuide: _ignoredArrivalGuide,
+      ...fields
+    } = sanitized;
+
     const settings = await getEventCenterSettings();
     const publishing = isDraft === false;
     const validationErrors = validateVenuePayload(req.body, settings, {
@@ -48,49 +36,73 @@ const createEventCenter = async (req, res) => {
       });
     }
     const owner = publishing ? await User.findById(req.user.id) : null;
-    const paymentTerms = { bookingSettings: bookingSettings || settings.booking.defaultBookingMode, basePrice };
+    const effectiveBookingSettings = fields.bookingSettings || settings.booking.defaultBookingMode;
+    const defaultCurrency = settings.general.defaultCurrency || "NGN";
+    const normalizedBasePrice = fields.basePrice
+      ? {
+          ...fields.basePrice,
+          currency: fields.basePrice.currency || defaultCurrency,
+        }
+      : fields.basePrice;
+    const normalizedWeekendPrice = fields.weekendPrice
+      ? {
+          ...fields.weekendPrice,
+          currency: fields.weekendPrice.currency || normalizedBasePrice?.currency || defaultCurrency,
+          ...(normalizedBasePrice?.unit ? { unit: normalizedBasePrice.unit } : {}),
+        }
+      : fields.weekendPrice;
+
+    const paymentTerms = { bookingSettings: effectiveBookingSettings, basePrice: normalizedBasePrice };
     const canAutoPublish =
       publishing &&
       settings.publishing.autoPublishVerifiedOwners &&
       ownerMeetsPublishingRequirements(owner, settings, paymentTerms);
 
+    const computedStatus = publishing
+      ? canAutoPublish
+        ? "LISTED"
+        : "ACTION_REQUIRED"
+      : "IN_PROGRESS";
+
     const newCenter = new EventCenter({
-      venueType,
-      venueName,
-      shortDescription,
-      description,
-      supportedEvents,
-      amenities,
-      images,
-      availability,
-      capacity,
-      cancellationPolicy: req.body.cancellationPolicy,
-      bookingSettings: bookingSettings || settings.booking.defaultBookingMode,
-      basePrice: basePrice
-        ? {
-            ...basePrice,
-            currency: basePrice.currency || settings.general.defaultCurrency,
-          }
-        : basePrice,
-      venueRules,
-      customVenueRules,
-      safety,
-      entry,
-      location,
-      status: publishing
-        ? canAutoPublish
-          ? "LISTED"
-          : "ACTION_REQUIRED"
-        : "IN_PROGRESS",
+      ...fields,
+      bookingSettings: effectiveBookingSettings,
+      basePrice: normalizedBasePrice,
+      ...(normalizedWeekendPrice ? { weekendPrice: normalizedWeekendPrice } : {}),
+      status: computedStatus,
       createdBy: req.user.id,
-      yourSpace,
-      arrivalGuide,
     });
 
     const savedCenter = await mongoose.connection.transaction(async session => {
-      await require("../../services/venueMedia.service").attachVenueMedia(images, null, newCenter._id, req.user.id, session);
-      if ((availability?.unavailableDates || []).length || (availability?.unavailableSlots || []).length) throw Object.assign(new Error("Save the venue draft before adding bookings."), { status: 400 });
-      return newCenter.save({ session });
+      await require("../../services/venueMedia.service").attachVenueMedia(fields.images, null, newCenter._id, req.user.id, session);
+      if ((fields.availability?.unavailableDates || []).length || (fields.availability?.unavailableSlots || []).length) throw Object.assign(new Error("Save the venue draft before adding bookings."), { status: 400 });
+      const created = await newCenter.save({ session });
+      const { recordVenueActivity } = require("../../services/recordAudit.service");
+      await recordVenueActivity({
+        eventCenter: created,
+        organiser: req.user.id,
+        action: "VENUE_CREATED",
+        actorId: req.user.id,
+        actorRole: "ORGANISER",
+        summary: `Created event center "${created.venueName || "Untitled venue"}" (${created.status}).`,
+        newValue: { status: created.status, bookingSettings: created.bookingSettings },
+        req,
+        session,
+      });
+      if (created.status === "LISTED") {
+        await recordVenueActivity({
+          eventCenter: created,
+          organiser: req.user.id,
+          action: "VENUE_PUBLISHED",
+          actorId: req.user.id,
+          actorRole: "ORGANISER",
+          summary: `Published event center "${created.venueName || "Untitled venue"}" live.`,
+          newValue: { status: "LISTED" },
+          req,
+          session,
+        });
+      }
+      return created;
     });
 
     res.status(201).json({
@@ -118,7 +130,7 @@ const getEventCenters = async (req, res) => {
     };
     const [centers, total] = await Promise.all([
       EventCenter.find(publicFilter)
-        .populate("createdBy", "firstName surname email")
+        .populate("createdBy", "firstName surname preferredFirstName email")
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limit)
@@ -146,10 +158,10 @@ const getEventCenterById = async (req, res) => {
     const center = await EventCenter.findById(id)
       .populate(
         "createdBy",
-        "firstName surname email profilePicture isIdentityVerified isPhoneVerified",
+        "firstName surname preferredFirstName email profilePicture isIdentityVerified isPhoneVerified",
       )
-      .populate("coOrganisers", "firstName surname email profilePicture")
-      .populate("staff", "firstName surname email profilePicture");
+      .populate("coOrganisers", "firstName surname preferredFirstName email profilePicture")
+      .populate("staff", "firstName surname preferredFirstName email profilePicture");
 
     if (!center)
       return res
@@ -158,10 +170,24 @@ const getEventCenterById = async (req, res) => {
 
     if (!require("../../services/listingVisibility").canViewListing(center, req.user)) return res.status(404).json({ success: false, message: "Listing is not available." });
 
+    const isPrivateReader = await canReadPrivateVenue(center, req.user);
+    let data;
+    if (isPrivateReader) {
+      const base = withoutRetiredVenueHolds(center);
+      const { getVenueBookingLockSummary } = require("../../services/listingBookingGuard.service");
+      const bookingLock =
+        typeof getVenueBookingLockSummary === "function"
+          ? await getVenueBookingLockSummary(center)
+          : undefined;
+      data = bookingLock ? { ...base, bookingLock } : base;
+    } else {
+      data = publicVenue(center);
+    }
+
     res.json({
       success: true,
       message: "Event Center fetched successfully",
-      data: await canReadPrivateVenue(center, req.user) ? withoutRetiredVenueHolds(center) : publicVenue(center),
+      data,
     });
   } catch (err) {
     console.error("[GET EVENT CENTER BY ID]", err);
@@ -176,7 +202,7 @@ const getMyDraftEventCenters = async (req, res) => {
       archivedAt: null,
       status: "IN_PROGRESS",
       $or: [{ createdBy: req.user.id }, { coOrganisers: req.user.id }],
-    }).populate("createdBy", "firstName surname email");
+    }).populate("createdBy", "firstName surname preferredFirstName email");
 
     res.json({
       success: true,
@@ -190,11 +216,45 @@ const getMyDraftEventCenters = async (req, res) => {
 };
 
 // ===================== DELETE EVENT CENTER =====================
+const getEventCenterRemovalEligibility = async (req, res) => {
+  try {
+    const result = await require("../../services/venueLifecycle.service").getVenueRemovalEligibility(
+      req.params.id,
+      req.user.id,
+    );
+    res.json({
+      success: true,
+      data: {
+        canRemove: result.canRemove,
+        blockers: result.blockers,
+      },
+    });
+  } catch (error) {
+    res.status(error.statusCode || 500).json({
+      success: false,
+      message: error.statusCode ? error.message : "Could not check removal eligibility.",
+    });
+  }
+};
+
 const deleteEventCenter = async (req, res) => {
   try {
-    await require("../../services/venueLifecycle.service").archiveVenue(req.params.id, req.user.id);
-    res.json({ success: true, message: "Venue archived. Booking history has been retained." });
-  } catch (error) { res.status(error.statusCode || 500).json({ success: false, message: error.statusCode ? error.message : "Could not remove venue." }); }
+    await require("../../services/venueLifecycle.service").archiveVenue(
+      req.params.id,
+      req.user.id,
+      { reasons: req.body?.reasons },
+    );
+    res.json({
+      success: true,
+      message: "Venue removed. Booking and financial records have been retained for compliance and disputes.",
+    });
+  } catch (error) {
+    res.status(error.statusCode || 500).json({
+      success: false,
+      message: error.statusCode ? error.message : "Could not remove venue.",
+      ...(error.blockers ? { blockers: error.blockers } : {}),
+    });
+  }
 };
 
 // ===================== UPDATE EVENT CENTER (PATCH) =====================
@@ -631,7 +691,12 @@ const updateEventCenter = async (req, res) => {
   } catch (err) {
     console.error(`[UPDATE EVENT CENTER CATCH]: status=${err.status} name=${err.name} message=${err.message}`, err);
     if (err.status || err.name === "ValidationError" || err.name === "CastError") {
-      return res.status(err.status || 400).json({ success: false, message: err.message, ...(err.code === "SCHEDULE_REVIEW_REQUIRED" ? { code: err.code, warnings: err.warnings, reviewToken: err.reviewToken } : {}) });
+      return res.status(err.status || 400).json({
+        success: false,
+        message: err.message,
+        ...(err.code ? { code: err.code } : {}),
+        ...(err.code === "SCHEDULE_REVIEW_REQUIRED" ? { warnings: err.warnings, reviewToken: err.reviewToken } : {}),
+      });
     }
     console.error("[UPDATE EVENT CENTER]", err);
     res.status(500).json({ success: false, message: "Server error" });
@@ -659,7 +724,7 @@ const getMyEventCenters = async (req, res) => {
       archivedAt: null,
       $or: [{ createdBy: req.user.id }, { coOrganisers: req.user.id }],
       status: { $in: ["LISTED", "ACTION_REQUIRED", "UNLISTED"] },
-    }).populate("createdBy", "firstName surname email");
+    }).populate("createdBy", "firstName surname preferredFirstName email");
 
     res.json({
       success: true,
@@ -734,7 +799,7 @@ const syncUserEventCenters = async (userId, { throwOnError = false } = {}) => {
     ]);
     if (!user) return;
 
-    const candidates = await EventCenter.find({ createdBy: userId, status: { $in: ["ACTION_REQUIRED", "LISTED"] } }).lean();
+    const candidates = await EventCenter.find({ createdBy: userId, archivedAt: null, status: { $in: ["ACTION_REQUIRED", "LISTED"] } }).lean();
     for (const venue of candidates) {
       const ready = ownerMeetsPublishingRequirements(user, settings, venue);
       if (!ready && venue.status === "LISTED") {
@@ -756,6 +821,7 @@ module.exports = {
   getEventCenterById,
   getMyDraftEventCenters,
   updateEventCenter,
+  getEventCenterRemovalEligibility,
   deleteEventCenter,
   deleteEventCenterImage,
   reorderEventCenterImages,

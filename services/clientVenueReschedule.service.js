@@ -17,7 +17,8 @@ async function prepare(id, dates, actor, session = null) {
  const approvalRequired = booking.cancellationPolicy?.rescheduleApprovalRequired !== false;
  const increase = Math.max(0, base.newPriceMinor - base.paidMinor);
  const fees = await require("./ticketFees.service").getPlatformFees();
- const pricing = require("./ticketFees.service").calculateEventCenterPricing({ subtotalAmount: increase / 100, currency: quote.currency, fees, feeCollectionMode: "PASS_TO_BUYER" });
+ const feeCollectionMode = booking.feeMode || (venue?.basePrice?.feeMode === "deduct" ? "ABSORB_BY_ORGANISER" : "PASS_TO_BUYER");
+ const pricing = require("./ticketFees.service").calculateEventCenterPricing({ subtotalAmount: increase / 100, currency: quote.currency, fees, feeCollectionMode });
  const additionalFeeMinor = approvalRequired ? 0 : minor(pricing.buyerFeeAmount);
  const finalNewPriceMinor = base.newPriceMinor + additionalFeeMinor;
  const review = { ...base, approvalRequired, additionalFeeMinor,
@@ -82,14 +83,15 @@ async function submit(id, dates, actor, { reviewToken, reason }) {
   }
   if (review.payNowMinor === 0) return apply(booking, venue, record, review, actor, reason, session);
   const owner = await require("../models/client/user.schema").findById(booking.organiser).select("vendorAccountCode").session(session);
-  if (!owner?.vendorAccountCode) throw fail(409, "The organiser must connect a payout account before accepting this reschedule payment.");
+  if (booking.bookingMode !== "REVIEW" && !owner?.vendorAccountCode) throw fail(409, "The organiser must connect a payout account before accepting this reschedule payment.");
   const first = require("./bookingAttendance.service").bookingSessions(booking)[0];
   const targetFirst = require("./bookingAttendance.service").bookingSessions({ selectedDates: review.dates, bookingUnit: booking.bookingUnit })[0];
   const expiry = new Date(Math.min(Date.now() + 30 * 60000, +new Date(first.startsAt), +new Date(booking.bookingUnit === "hour" ? targetFirst.startsAt : targetFirst.endsAt)));
   if (expiry <= new Date()) throw fail(409, "There is no longer enough time to complete this reschedule.");
   const [attempt] = await Attempt.create([{ booking: id, buyer: actor, organiser: booking.organiser, eventCenter: venue._id,
    paymentReference: `MNS-RS-${randomUUID()}`, totalPrice: { amount: review.payNowMinor / 100, currency: review.currency },
-   platformFeeAmount: review.additionalFeeMinor / 100, checkoutSubaccount: owner.vendorAccountCode,
+   platformFeeAmount: review.additionalFeeMinor / 100, bookingMode: booking.bookingMode || "INSTANT",
+   checkoutSubaccount: booking.bookingMode === "REVIEW" ? undefined : owner.vendorAccountCode,
    guestDetails: { email: booking.guestDetails?.email }, reservationExpiresAt: expiry,
    review, reason, originalCount: booking.rescheduleCount || 0, ledgerRevision: record.revision,
   }], { session });
@@ -115,7 +117,14 @@ async function complete(reference, transaction, actor) {
  return mongoose.connection.transaction(async session => {
   const attempt = await Attempt.findOne({ paymentReference: reference }).session(session);
   require("./checkoutSafety.service").validatePayment(attempt, transaction, "EVENT_CENTER", actor);
-  if (attempt.status === "COMPLETED" || attempt.refund?.state) return { completed: attempt.status === "COMPLETED", refundState: attempt.refund?.state, review: attempt.review };
+  if (attempt.status === "COMPLETED" || attempt.refund?.state || attempt.paymentResolutionRequired) {
+   return {
+    completed: attempt.status === "COMPLETED",
+    manualRefundRequired: Boolean(attempt.paymentResolutionRequired && attempt.paymentStatus !== "REFUNDED"),
+    refundState: attempt.refund?.state || (attempt.paymentResolutionRequired ? "MANUAL_REQUIRED" : undefined),
+    review: attempt.review,
+   };
+  }
   const booking = await Booking.findById(attempt.booking).session(session);
   const venue = await Venue.findById(attempt.eventCenter).session(session);
   const record = booking && await getRecord(attempt.eventCenter, booking, session);
@@ -136,10 +145,17 @@ async function complete(reference, transaction, actor) {
   if (!valid) {
    await release(attempt, session);
    attempt.status = "CANCELLED"; attempt.paymentStatus = "COMPLETED"; attempt.paymentResolutionRequired = true;
-   attempt.refund = { state: "QUEUED", amountMinor: minor(attempt.totalPrice.amount) };
+   attempt.refund = undefined;
    await attempt.save({ session });
-   await require("./eventCenterRefundNotifications.service").queueNotices([{ key: `reschedule-payment-return:${attempt._id}`, recipient: attempt.buyer, type: "SYSTEM", title: "Reschedule payment being returned", message: "The date change could not be completed. Your original booking remains unchanged; a full refund of this extra payment is queued with the payment provider.", data: { screen: "TicketDetails", ticketId: String(attempt.booking) } }], session);
-   return { completed: false, refundState: "QUEUED" };
+   await require("./eventCenterRefundNotifications.service").queueNotices([{
+    key: `reschedule-payment-return:${attempt._id}`,
+    recipient: attempt.buyer,
+    type: "SYSTEM",
+    title: "Manual refund required for reschedule payment",
+    message: "The date change could not be completed. Your original booking remains unchanged; submit your bank details in Payment History so Management can process your manual refund and upload the receipt.",
+    data: { screen: "TicketDetails", ticketId: String(attempt.booking) },
+   }], session);
+   return { completed: false, manualRefundRequired: true, refundState: "MANUAL_REQUIRED" };
   }
   const result = await apply(booking, venue, record, attempt.review, attempt.buyer, attempt.reason, session, attempt);
   attempt.status = "COMPLETED"; attempt.paymentStatus = "COMPLETED"; await attempt.save({ session });
@@ -149,7 +165,13 @@ async function complete(reference, transaction, actor) {
 async function verify(reference, actor) {
  const attempt = await Attempt.findOne({ paymentReference: reference, buyer: actor }).lean();
  if (!attempt) throw fail(404, "Reschedule payment not found.");
- if (attempt.status === "COMPLETED" || attempt.refund?.state) return { completed: attempt.status === "COMPLETED", refundState: attempt.refund?.state };
+ if (attempt.status === "COMPLETED" || attempt.refund?.state || attempt.paymentResolutionRequired) {
+  return {
+   completed: attempt.status === "COMPLETED",
+   manualRefundRequired: Boolean(attempt.paymentResolutionRequired && attempt.paymentStatus !== "REFUNDED"),
+   refundState: attempt.refund?.state || (attempt.paymentResolutionRequired ? "MANUAL_REQUIRED" : undefined),
+  };
+ }
  const transaction = await require("./payment").getPaymentGateway().verifyPayment(reference);
  if (transaction.status === "success") return complete(reference, transaction, actor);
  return { completed: false, pending: attempt.status === "ACTIVE", status: attempt.status };
@@ -158,13 +180,33 @@ async function state(id, actor) {
  const booking = await Booking.findOne({ _id: id, buyer: actor }).lean();
  if (!booking) throw fail(404, "Booking not found.");
  const attempt = await Attempt.findOne({ booking: id, buyer: actor }).sort({ createdAt: -1 }).lean();
- const outstandingReturns = await Attempt.find({ booking: id, buyer: actor, "refund.state": { $in: ["QUEUED", "SUBMITTING", "PENDING", "NEEDS_ATTENTION"] }, ...(attempt ? { _id: { $ne: attempt._id } } : {}) }).select("paymentReference refund.state totalPrice").lean();
- return { outstandingReturns: outstandingReturns.map(row => ({ reference: row.paymentReference, refundState: row.refund.state, amount: row.totalPrice.amount, currency: row.totalPrice.currency })), revision: `${booking.rescheduleCount || 0}:${attempt?._id || ""}:${attempt?.status || ""}:${attempt?.refund?.state || ""}`, approvalRequired: booking.cancellationPolicy?.rescheduleApprovalRequired !== false,
-  payment: attempt && (attempt.status === "ACTIVE" || attempt.refund?.state) ? { reference: attempt.paymentReference, status: attempt.status, refundState: attempt.refund?.state, expiresAt: attempt.reservationExpiresAt } : null };
+ const outstandingReturns = await Attempt.find({
+  booking: id,
+  buyer: actor,
+  $or: [
+   { paymentResolutionRequired: true, paymentStatus: { $ne: "REFUNDED" } },
+   { "refund.state": { $in: ["QUEUED", "SUBMITTING", "PENDING", "NEEDS_ATTENTION"] } },
+  ],
+  ...(attempt ? { _id: { $ne: attempt._id } } : {}),
+ }).select("paymentReference refund.state paymentResolutionRequired totalPrice").lean();
+ const attemptRefundState = attempt?.refund?.state || (attempt?.paymentResolutionRequired && attempt?.paymentStatus !== "REFUNDED" ? "MANUAL_REQUIRED" : "");
+ return {
+  outstandingReturns: outstandingReturns.map(row => ({
+   reference: row.paymentReference,
+   refundState: row.refund?.state || "MANUAL_REQUIRED",
+   amount: row.totalPrice.amount,
+   currency: row.totalPrice.currency,
+  })),
+  revision: `${booking.rescheduleCount || 0}:${attempt?._id || ""}:${attempt?.status || ""}:${attemptRefundState}`,
+  approvalRequired: booking.cancellationPolicy?.rescheduleApprovalRequired !== false,
+  payment: attempt && (attempt.status === "ACTIVE" || attemptRefundState)
+   ? { reference: attempt.paymentReference, status: attempt.status, refundState: attemptRefundState || undefined, expiresAt: attempt.reservationExpiresAt }
+   : null,
+ };
 }
 async function reconcile() {
  const due = await Attempt.find({ $or: [{ status: "ACTIVE" }, { status: "CANCELLED", paymentStatus: "FAILED", createdAt: { $gte: new Date(Date.now() - 7 * 86400000) } }], nextCheckAt: { $not: { $gt: new Date() } } }).sort({ nextCheckAt: 1, createdAt: 1 }).limit(100).lean();
- let deferred = 0, failed = 0;
+ let deferred = 0;
  for (const attempt of due) {
   try {
    let transaction;
@@ -179,9 +221,8 @@ async function reconcile() {
   } catch { deferred++; }
   await Attempt.updateOne({ _id: attempt._id }, { $set: { nextCheckAt: new Date(Date.now() + 60000) } });
  }
- const refunds = await Attempt.find({ "refund.state": { $in: ["QUEUED", "SUBMITTING", "PENDING", "NEEDS_ATTENTION"] }, $or: [{ "refund.leaseUntil": null }, { "refund.leaseUntil": { $lte: new Date() } }] }).limit(100).lean();
- for (const attempt of refunds) { try { await require("./venueRefund.service").processVenueRefund(attempt._id, Attempt); } catch { failed++; } }
- failed += await Attempt.countDocuments({ "refund.state": "NEEDS_ATTENTION" });
- return { processed: due.length, deferred, failed };
+ // Conflicted reschedule top-ups use Paystack split / post-acceptance flows and are settled manually by Management.
+ const awaitingManualRefund = await Attempt.countDocuments({ paymentResolutionRequired: true, paymentStatus: { $ne: "REFUNDED" } });
+ return { processed: due.length, deferred, failed: 0, awaitingManualRefund };
 }
 module.exports = { prepare, submit, complete, resume, verify, state, reconcile };

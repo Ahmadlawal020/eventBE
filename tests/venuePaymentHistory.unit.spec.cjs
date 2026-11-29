@@ -21,9 +21,17 @@ test("venue payment history scopes list and count to buyer and includes failed r
   let body;
   const response = { json: value => { body = value; }, status: () => response };
   await handler({ user: { id: "buyer-1" }, query: { needsAttention: "true", page: "2", limit: "10" } }, response);
-  assert.deepEqual(JSON.parse(JSON.stringify(calls.find)), { buyer: "buyer-1", $or: [{ paymentResolutionRequired: true }, { paymentStatus: "FAILED_REFUND" }] });
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.find)), {
+    buyer: "buyer-1",
+    $or: [
+      { paymentResolutionRequired: true },
+      { paymentStatus: "FAILED_REFUND" },
+      { "refund.state": { $in: ["QUEUED", "PENDING", "NEEDS_ATTENTION"] } },
+    ],
+  });
   assert.equal(calls.find, calls.count);
   assert.match(calls.select, /paymentResolutionRequired/);
+  assert.match(calls.select, /paymentResolution/);
   assert.equal(calls.skip, 10);
   assert.equal(body.pagination.total, 1);
   await handler({ user: { id: "buyer-2" }, query: {} }, response);

@@ -2,7 +2,7 @@ const Event = require("../models/client/event.schema");
 const Invitations = require("../models/client/coOrganiserInvitation.schema");
 async function financialEvents(userId) {
   const [events, invitations] = await Promise.all([
-    Event.find({ $or: [{ createdBy: userId }, { coOrganisers: userId }] }).select("_id title createdBy").lean(),
+    Event.find({ $or: [{ createdBy: userId }, { coOrganisers: userId }] }).select("_id title createdBy status").lean(),
     Invitations.find({ coOrganiser: userId, status: "ACCEPTED",
       permissions: { $in: ["VIEW_FINANCES", "ALL_ACCESS"] } }).select("host listings").lean(),
   ]);

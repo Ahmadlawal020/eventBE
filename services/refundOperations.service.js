@@ -80,7 +80,9 @@ async function getRefundOperations() {
         cleanupAfter: { $lte: now },
       }),
       Refund.countDocuments({ "supportRequest.status": "OPEN" }),
-      Health.find().select("-lockToken").lean(),
+      Health.find({
+        name: { $in: ["notifications", "overdue", "upload-cleanup", "refund-operations"] },
+      }).select("-lockToken").lean(),
       Refund.countDocuments({ ticketId: null }),
     ]);
   const oldestPendingSeconds = oldest

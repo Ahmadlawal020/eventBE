@@ -9,9 +9,11 @@ const requireRefundMutationAccess = requireAdminRoles(
 const {
   getRefunds,
   getRefundDetail,
+  getRefundReceipt,
   assignDirectRefundCase,
   addDirectRefundCaseNote,
   resolveDirectRefundCase,
+  recoverDirectRefundCase,
 } = require("../../controllers/management/eventCenterRefunds.controller");
 
 const operations = require("../../controllers/management/eventCenterRefundOperations.controller");
@@ -19,7 +21,8 @@ router.get("/operations", verifyAdmin, operations.operations);
 router.get("/operations/failed-notices", verifyAdmin, operations.failedNotices);
 router.post("/operations/failed-notices/:noticeId/retry", verifyAdmin, requireRefundMutationAccess, operations.retryNotice);
 router.get("/", verifyAdmin, getRefunds);
-router.patch("/:id/direct-case/recover", verifyAdmin, requireRefundMutationAccess, require("../../controllers/client/eventCenterRefundSupport.controller").recoverUnpaidRefund);
+router.patch("/:id/direct-case/recover", verifyAdmin, requireRefundMutationAccess, recoverDirectRefundCase);
+router.get("/:id/receipt", verifyAdmin, requireRefundMutationAccess, getRefundReceipt);
 router.get("/:id", verifyAdmin, getRefundDetail);
 router.patch("/:id/direct-case/assign", verifyAdmin, requireRefundMutationAccess, assignDirectRefundCase);
 router.post("/:id/direct-case/notes", verifyAdmin, requireRefundMutationAccess, addDirectRefundCaseNote);

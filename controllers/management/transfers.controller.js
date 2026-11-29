@@ -22,7 +22,7 @@ const enrichTransfer = async (transfer) => {
       .select(
         "ticketName ticketNumber status eventId eventSnapshot ticketSnapshot",
       )
-      .populate("eventId", "title coverImage category")
+      .populate("eventId", "title images eventType")
       .lean();
   } else if (transfer.ticketCategory === "EVENT_CENTER") {
     ticketDetails = await EventCenterBooking.findById(transfer.ticketId)
@@ -71,9 +71,10 @@ const getTransfers = async (req, res) => {
           ],
         })
           .select("_id")
+          .limit(500)
           .lean(),
-        Event.find({ title: expression }).select("_id").lean(),
-        EventCenter.find({ venueName: expression }).select("_id").lean(),
+        Event.find({ title: expression }).select("_id").limit(500).lean(),
+        EventCenter.find({ venueName: expression }).select("_id").limit(500).lean(),
       ]);
       const [eventTickets, venueTickets] = await Promise.all([
         UserEventTicket.find({
@@ -85,6 +86,7 @@ const getTransfers = async (req, res) => {
           ],
         })
           .select("_id")
+          .limit(500)
           .lean(),
         EventCenterBooking.find({
           $or: [
@@ -93,6 +95,7 @@ const getTransfers = async (req, res) => {
           ],
         })
           .select("_id")
+          .limit(500)
           .lean(),
       ]);
       const peopleIds = people.map((person) => person._id);
@@ -111,8 +114,10 @@ const getTransfers = async (req, res) => {
       if (mongoose.isValidObjectId(text))
         query.$or.push({ _id: new mongoose.Types.ObjectId(text) });
     }
-    // Apply search before pagination and use the same filter for totals.
-    const [records, groups] = await Promise.all([
+    // Apply search before pagination; compute KPI counts across all statuses for the active category/search.
+    const metricsQuery = { ...query };
+    delete metricsQuery.status;
+    const [records, total, groups] = await Promise.all([
       TicketTransferRequest.find(query)
         .populate("sender", personFields)
         .populate("recipient", personFields)
@@ -120,22 +125,23 @@ const getTransfers = async (req, res) => {
         .skip((page - 1) * limit)
         .limit(limit)
         .lean(),
+      TicketTransferRequest.countDocuments(query),
       TicketTransferRequest.aggregate([
-        { $match: query },
+        { $match: metricsQuery },
         { $group: { _id: "$status", count: { $sum: 1 } } },
       ]),
     ]);
     const counts = Object.fromEntries(
       groups.map((group) => [group._id, group.count]),
     );
-    const total = groups.reduce((sum, group) => sum + group.count, 0);
+    const totalAllStatuses = groups.reduce((sum, group) => sum + group.count, 0);
     const transfers = await Promise.all(records.map(enrichTransfer));
     return res.status(200).json({
       success: true,
       data: {
         transfers,
         metrics: {
-          totalTransfers: total,
+          totalTransfers: totalAllStatuses,
           pendingAcceptance: counts.PENDING || 0,
           completedTransfers: counts.ACCEPTED || 0,
           declinedOrCancelled: (counts.DECLINED || 0) + (counts.CANCELLED || 0),
@@ -181,4 +187,64 @@ const getTransferDetail = async (req, res) => {
       });
   }
 };
-module.exports = { getTransfers, getTransferDetail };
+const cancelTransfer = async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Invalid transfer ID" });
+    }
+    const reason = typeof req.body?.reason === "string" ? req.body.reason.trim().slice(0, 1000) : "";
+    const transfer = await TicketTransferRequest.findById(req.params.id);
+    if (!transfer) {
+      return res.status(404).json({ success: false, message: "Transfer not found" });
+    }
+    if (transfer.status !== "PENDING") {
+      return res.status(409).json({
+        success: false,
+        message: `Only PENDING transfers can be cancelled (current status: ${transfer.status}).`,
+      });
+    }
+    const previousValue = { status: transfer.status };
+    transfer.status = "CANCELLED";
+    transfer.respondedAt = new Date();
+    await transfer.save();
+    await require("../../services/management/adminAudit.service").recordAdminAction({
+      req,
+      action: "TRANSFER_CANCELLED_BY_ADMIN",
+      targetType: "TicketTransferRequest",
+      targetId: transfer._id,
+      previousValue,
+      newValue: { status: "CANCELLED" },
+      metadata: { reason, ticketCategory: transfer.ticketCategory, ticketId: transfer.ticketId },
+    });
+    try {
+      const { dispatchNotification, NOTIFICATION_TYPES } = require("../../services/notification");
+      const reasonText = reason ? `: ${reason}` : ".";
+      const recipients = [...new Set([transfer.sender, transfer.recipient].filter(Boolean).map(String))];
+      await Promise.allSettled(
+        recipients.map((recipientId) =>
+          dispatchNotification({
+            recipient: recipientId,
+            type: NOTIFICATION_TYPES.TICKET_TRANSFER_CANCELLED,
+            title: "Ticket transfer cancelled",
+            message: `A pending ticket transfer was cancelled by platform support${reasonText}`,
+            referenceId: transfer._id,
+            referenceType: "TicketTransferRequest",
+            data: { screen: "TransferDetails", requestId: String(transfer._id) },
+          }),
+        ),
+      );
+    } catch (notifyErr) {
+      console.error("[ADMIN CANCEL TRANSFER NOTIFY ERROR]", notifyErr?.message || notifyErr);
+    }
+    return res.status(200).json({
+      success: true,
+      message: "Pending transfer cancelled.",
+      data: { transfer: await enrichTransfer(transfer.toObject()) },
+    });
+  } catch (error) {
+    console.error("[ADMIN CANCEL TRANSFER ERROR]", error);
+    return res.status(500).json({ success: false, message: "Could not cancel transfer" });
+  }
+};
+
+module.exports = { getTransfers, getTransferDetail, cancelTransfer };

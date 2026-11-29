@@ -1,6 +1,7 @@
 const Event = require("../../models/client/event.schema");
 const EventCenter = require("../../models/client/eventCenter.schema");
 const CoOrganiserInvitation = require("../../models/client/coOrganiserInvitation.schema");
+const { occurrenceEnded } = require("../../services/eventOccurrence.service");
 
 /**
  * 📋 Get Aggregated Organiser Listings (My Events and My Event Centers)
@@ -17,6 +18,18 @@ const getOrganiserListings = async (req, res) => {
 
     const userId = req.user.id;
 
+    // Auto-sync compliance statuses (ACTION_REQUIRED <-> LISTED) before returning listings
+    try {
+      const { syncUserEvents } = require("./event.controller");
+      const { syncUserEventCenters } = require("./eventCenter.controller");
+      await Promise.allSettled([
+        syncUserEvents(userId),
+        syncUserEventCenters(userId),
+      ]);
+    } catch (syncErr) {
+      console.warn("[ORGANISER LISTINGS COMPLIANCE SYNC]", syncErr?.message || syncErr);
+    }
+
     // 1️⃣ Fetch Organiser's Events (Created or Co-organised, but NOT where user is staff)
     const events = await Event.find({
       $or: [{ createdBy: userId }, { coOrganisers: userId }],
@@ -26,6 +39,8 @@ const getOrganiserListings = async (req, res) => {
         title: 1,
         images: 1,
         status: 1,
+        schedule: 1,
+        occurrence: 1,
         eventType: 1,
         location: 1,
         createdAt: 1,
@@ -46,10 +61,14 @@ const getOrganiserListings = async (req, res) => {
       })
       .map((event) => {
         const obj = event.toJSON();
+        const effectiveStatus =
+          obj.status === "LISTED" && occurrenceEnded(obj)
+            ? "COMPLETED"
+            : obj.status || "IN_PROGRESS";
         return {
           _id: obj._id,
           title: obj.title,
-          status: obj.status,
+          status: effectiveStatus,
           eventTypeLabel: obj.eventTypeLabel,
           location: obj.location || null,
           images: obj.images || [],

@@ -6,6 +6,8 @@ const Staff = require("../../models/management/staff.schema");
 const { ADMIN_ROLES } = require("../../middleware/management/verifyAdmin");
 const { recordAdminAction } = require("../../services/management/adminAudit.service");
 const OTPService = require("../../services/otp.service");
+const { getPlatformSettings } = require("../../services/platformSettings.service");
+const { activeStaff } = require("../../services/management/geographicPolicy");
 
 const REFRESH_COOKIE_NAME = "munasaba_admin_refresh";
 const hashInviteToken = (token) => crypto.createHash("sha256").update(token).digest("hex");
@@ -21,13 +23,23 @@ const setRefreshCookie = (res, refreshToken) => {
   res.cookie(REFRESH_COOKIE_NAME, refreshToken, refreshCookieOptions);
 };
 
-const generateTokens = (user) => {
+const clearRefreshCookie = (res) => {
+  res.clearCookie(REFRESH_COOKIE_NAME, {
+    httpOnly: refreshCookieOptions.httpOnly,
+    secure: refreshCookieOptions.secure,
+    sameSite: refreshCookieOptions.sameSite,
+    path: refreshCookieOptions.path,
+  });
+};
+
+const generateTokens = (user, sessionTimeoutMinutes = 15) => {
   const { _id: id, email, roles } = user;
+  const clampedMinutes = Math.min(120, Math.max(5, Number(sessionTimeoutMinutes) || 15));
 
   const accessToken = jwt.sign(
     { accountType: "management", UserInfo: { id, email, roles, sessionVersion: user.sessionVersion || 0 } },
     process.env.ACCESS_TOKEN_SECRET,
-    { expiresIn: "15m" },
+    { expiresIn: `${clampedMinutes}m` },
   );
 
   const refreshToken = jwt.sign(
@@ -39,7 +51,7 @@ const generateTokens = (user) => {
   return { accessToken, refreshToken };
 };
 
-const getAdminUserPayload = (user) => ({
+const getAdminUserPayload = (user, sessionTimeoutMinutes = 15) => ({
   id: user._id,
   email: user.email,
   firstName: user.firstName,
@@ -49,6 +61,7 @@ const getAdminUserPayload = (user) => ({
   profilePicture: user.profilePicture,
   geographicAccess: require("../../services/management/geographicPolicy").accessFor(user),
   dataRestrictions: user.dataRestrictions,
+  sessionTimeoutMinutes: Math.min(120, Math.max(5, Number(sessionTimeoutMinutes) || 15)),
 });
 
 const handleAdminLogin = asyncHandler(async (req, res) => {
@@ -61,7 +74,7 @@ const handleAdminLogin = asyncHandler(async (req, res) => {
   email = email.trim().toLowerCase();
 
   const foundAdmin = await Staff.findOne({ email }).exec();
-  if (!foundAdmin || !foundAdmin.isActive) {
+  if (!foundAdmin || !foundAdmin.isActive || (foundAdmin.status && foundAdmin.status !== "active") || (foundAdmin.accountStatus && foundAdmin.accountStatus !== "Active")) {
     return res.status(401).json({ success: false, message: "Invalid admin credentials" });
   }
   const now = new Date();
@@ -85,6 +98,8 @@ const handleAdminLogin = asyncHandler(async (req, res) => {
       finance_admin: ["finance_admin", "finance", "super_admin", "admin"],
       modarator: ["moderator", "modarator", "super_admin", "admin"],
       moderator: ["moderator", "modarator", "super_admin", "admin"],
+      support: ["support_admin", "support", "moderator", "super_admin", "admin"],
+      support_admin: ["support_admin", "support", "moderator", "super_admin", "admin"],
       superadmin: ["super_admin", "superadmin", "admin"],
       super_admin: ["super_admin", "superadmin", "admin"],
       admin: ["super_admin", "superadmin", "admin"],
@@ -108,9 +123,14 @@ const handleAdminLogin = asyncHandler(async (req, res) => {
     return res.status(401).json({ success: false, message: "Invalid admin credentials" });
   }
 
-  const { accessToken, refreshToken } = generateTokens(foundAdmin);
+  const platformSettings = await getPlatformSettings();
+  const { accessToken, refreshToken } = generateTokens(
+    foundAdmin,
+    platformSettings.sessionTimeoutMinutes,
+  );
   foundAdmin.refreshToken = refreshToken;
   foundAdmin.lastLoginAt = new Date();
+  foundAdmin.lastActiveAt = new Date();
   foundAdmin.failedLoginAttempts = 0;
   foundAdmin.lockoutUntil = null;
   await foundAdmin.save();
@@ -127,9 +147,8 @@ const handleAdminLogin = asyncHandler(async (req, res) => {
     success: true,
     message: "Admin login successful",
     data: {
-      user: getAdminUserPayload(foundAdmin),
+      user: getAdminUserPayload(foundAdmin, platformSettings.sessionTimeoutMinutes),
       accessToken,
-      refreshToken,
     },
   });
 });
@@ -140,48 +159,79 @@ const handleAdminRefreshToken = asyncHandler(async (req, res) => {
     if (req.body?.restore === true) return res.status(200).json({ success: true, message: "No active session" });
     return res.status(400).json({ success: false, message: "Refresh token required" });
   }
-
-  const foundAdmin = await Staff.findOne({ refreshToken }).exec();
-  const refreshNow = new Date();
-  if (!foundAdmin || !foundAdmin.isActive || (foundAdmin.startDate && foundAdmin.startDate > refreshNow) || (foundAdmin.accessExpiresAt && foundAdmin.accessExpiresAt <= refreshNow)) {
+  const forbidden = () => {
+    clearRefreshCookie(res);
     return res.status(403).json({ success: false, message: "Forbidden" });
-  }
+  };
+  if (typeof refreshToken !== "string" || refreshToken.length > 8192) return forbidden();
+
+  const foundAdmin = await Staff.findOne({ refreshToken: { $eq: refreshToken } }).exec();
+  if (!activeStaff(foundAdmin)) return forbidden();
 
   const hasAdminRole = foundAdmin.roles?.some((role) => ADMIN_ROLES.includes(role));
   if (!hasAdminRole) {
+    clearRefreshCookie(res);
     return res.status(403).json({ success: false, message: "Admin access required" });
   }
 
-  jwt.verify(refreshToken, process.env.REFRESH_TOKEN_SECRET, async (err, decoded) => {
-    if (err || decoded.accountType !== "management" || foundAdmin.email !== decoded.email || (decoded.sessionVersion || 0) !== (foundAdmin.sessionVersion || 0)) {
-      return res.status(403).json({ success: false, message: "Forbidden" });
-    }
+  // Synchronous verification keeps every failure inside asyncHandler.
+  let decoded;
+  try {
+    decoded = jwt.verify(refreshToken, process.env.REFRESH_TOKEN_SECRET);
+  } catch {
+    return forbidden();
+  }
+  if (decoded.accountType !== "management" || foundAdmin.email !== decoded.email || (decoded.sessionVersion || 0) !== (foundAdmin.sessionVersion || 0)) {
+    return forbidden();
+  }
 
-    const { accessToken, refreshToken: newRefresh } = generateTokens(foundAdmin);
-    foundAdmin.refreshToken = newRefresh;
-    await foundAdmin.save();
-    setRefreshCookie(res, newRefresh);
+  const platformSettings = await getPlatformSettings();
+  const clampedTimeoutMinutes = Math.min(
+    120,
+    Math.max(5, Number(platformSettings.sessionTimeoutMinutes) || 15),
+  );
+  // Enforce true idle session timeout when lastActiveAt exceeds configured window.
+  if (
+    foundAdmin.lastActiveAt &&
+    Date.now() - new Date(foundAdmin.lastActiveAt).getTime() >
+      clampedTimeoutMinutes * 60 * 1000
+  ) {
+    await Staff.updateOne(
+      { _id: foundAdmin._id, refreshToken: { $eq: refreshToken } },
+      { $set: { refreshToken: "" } },
+    );
+    clearRefreshCookie(res);
+    return res
+      .status(403)
+      .json({ success: false, code: "IDLE_TIMEOUT", message: "Session expired due to inactivity" });
+  }
 
-    res.json({
-      success: true,
-      message: "Token refreshed",
-      data: {
-        user: getAdminUserPayload(foundAdmin),
-        accessToken,
-        refreshToken: newRefresh,
-      },
-    });
+  const { accessToken, refreshToken: newRefresh } = generateTokens(
+    foundAdmin,
+    clampedTimeoutMinutes,
+  );
+  // Rotate atomically so two concurrent refreshes cannot both succeed.
+  const rotated = await Staff.updateOne(
+    { _id: foundAdmin._id, refreshToken: { $eq: refreshToken } },
+    { $set: { refreshToken: newRefresh, lastActiveAt: new Date() } },
+  );
+  if (!rotated.modifiedCount) return forbidden();
+  setRefreshCookie(res, newRefresh);
+
+  // The refresh token lives only in the HttpOnly cookie, never in script-readable JSON.
+  res.json({
+    success: true,
+    message: "Token refreshed",
+    data: {
+      user: getAdminUserPayload(foundAdmin, clampedTimeoutMinutes),
+      accessToken,
+    },
   });
 });
 
 const handleAdminLogout = asyncHandler(async (req, res) => {
   const refreshToken = req.cookies?.[REFRESH_COOKIE_NAME] ?? req.body?.refreshToken;
-  res.clearCookie(REFRESH_COOKIE_NAME, {
-    httpOnly: refreshCookieOptions.httpOnly,
-    secure: refreshCookieOptions.secure,
-    sameSite: refreshCookieOptions.sameSite,
-    path: refreshCookieOptions.path,
-  });
+  clearRefreshCookie(res);
   if (refreshToken === undefined) return res.sendStatus(204);
   if (typeof refreshToken !== "string" || !refreshToken.trim() || refreshToken.length > 8192) {
     return res.status(400).json({ success: false, message: "Invalid logout token." });
@@ -193,7 +243,7 @@ const handleAdminLogout = asyncHandler(async (req, res) => {
 
 const registerAdmin = asyncHandler(async (req, res) => {
   const { firstName, surname, email, password, roles } = req.body;
-  const assignableRoles = ["super_admin", "finance_admin", "moderator"];
+  const assignableRoles = ["super_admin", "finance_admin", "moderator", "support_admin"];
 
   if (!firstName || !surname || !email || !password) {
     return res.status(400).json({ success: false, message: "First name, surname, email, and password are required" });
@@ -298,9 +348,14 @@ const acceptInvite = asyncHandler(async (req, res) => {
   await staff.save();
 
   // Generate tokens so they are logged in immediately
-  const { accessToken, refreshToken } = generateTokens(staff);
+  const platformSettings = await getPlatformSettings();
+  const { accessToken, refreshToken } = generateTokens(
+    staff,
+    platformSettings.sessionTimeoutMinutes,
+  );
   staff.refreshToken = refreshToken;
   staff.lastLoginAt = new Date();
+  staff.lastActiveAt = new Date();
   await staff.save();
   setRefreshCookie(res, refreshToken);
 
@@ -316,9 +371,8 @@ const acceptInvite = asyncHandler(async (req, res) => {
     success: true,
     message: "Account activated successfully",
     data: {
-      user: getAdminUserPayload(staff),
+      user: getAdminUserPayload(staff, platformSettings.sessionTimeoutMinutes),
       accessToken,
-      refreshToken,
     },
   });
 });
@@ -332,22 +386,20 @@ const requestPasswordReset = asyncHandler(async (req, res) => {
 
   email = email.trim().toLowerCase();
 
+  // Respond identically whether or not the account exists to prevent enumeration.
+  const genericResponse = {
+    success: true,
+    message: "If an admin account exists for that email, a reset code has been sent.",
+  };
   const foundAdmin = await Staff.findOne({ email }).exec();
-  if (!foundAdmin) {
-    return res.status(404).json({ success: false, message: "No admin account found with this email" });
-  }
-
-  const hasAdminRole = foundAdmin.roles?.some((role) => ADMIN_ROLES.includes(role));
-  if (!hasAdminRole) {
-    return res.status(403).json({ success: false, message: "Admin access required" });
+  const hasAdminRole = foundAdmin?.roles?.some((role) => ADMIN_ROLES.includes(role));
+  if (!foundAdmin || !hasAdminRole) {
+    return res.status(200).json(genericResponse);
   }
 
   await OTPService.requestOTP(email, "password_change");
 
-  res.status(200).json({
-    success: true,
-    message: "Password reset code sent to your email",
-  });
+  res.status(200).json(genericResponse);
 });
 
 const updatePassword = asyncHandler(async (req, res) => {
@@ -375,7 +427,7 @@ const updatePassword = asyncHandler(async (req, res) => {
 
   foundAdmin.password = newPassword;
   foundAdmin.refreshToken = "";
-  foundAdmin.$inc("sessionVersion", 1);
+  foundAdmin.sessionVersion = (foundAdmin.sessionVersion || 0) + 1;
   foundAdmin.failedLoginAttempts = 0;
   await foundAdmin.save();
 

@@ -45,13 +45,16 @@ async function preview(booking, guest = false) {
   const maxDays = terms.policy.refundDays || 7;
   const minDays = terms.policy.refundMinDays != null ? Math.min(terms.policy.refundMinDays, maxDays) : maxDays;
   const deadlineText = minDays < maxDays ? `${minDays}-${maxDays} days` : `${maxDays} ${maxDays === 1 ? "day" : "days"}`;
-  return { ...terms, payoutStatus: payout?.status || null, canCancel: (guest ? terms.canGuestCancel : terms.canOrganiserCancel) && amount !== null,
+  const payoutReady = booking.bookingMode !== "REVIEW" || payout?.status === "SUCCESS";
+  return { ...terms, payoutStatus: payout?.status || null, canCancel: (guest ? terms.canGuestCancel : terms.canOrganiserCancel) && amount !== null && payoutReady,
     refundMinor: amount, currency: booking.totalPrice.currency,
     terms: terms.hasStarted
       ? "This booking has already started. Any refund for the remaining cancelled time is handled manually by the organiser within " + deadlineText + ". Platform fees are excluded."
       : "The organiser refunds the booking price manually within " + deadlineText +
         ". Platform fees are excluded. Submit bank details from your ticket, then confirm only after receiving the money.",
-    unavailableReason: amount === null ? priceError || "This booking needs a price review by support." : "Cancellation is unavailable or its deadline has passed." };
+    unavailableReason: !payoutReady
+      ? "Organiser payout is still settling. Try again once settlement completes or contact support."
+      : amount === null ? priceError || "This booking needs a price review by support." : "Cancellation is unavailable or its deadline has passed." };
 }
 async function cancel(id, { actor, guest = false, reason = "", expectedRefundMinor, adminOverride = false } = {}) {
   if (typeof reason !== "string" || reason.length > 1000) throw fail("Keep the cancellation reason under 1000 characters.");
@@ -59,8 +62,21 @@ async function cancel(id, { actor, guest = false, reason = "", expectedRefundMin
     const booking = await Booking.findById(id).session(session);
     if (!booking) throw fail("Booking not found.", 404);
     const owner = guest ? booking.buyer : booking.organiser;
-    if (!adminOverride && String(owner) !== String(actor)) throw fail("You cannot cancel this booking.", 403);
+    if (!adminOverride && String(owner) !== String(actor)) {
+      let permitted = false;
+      if (!guest) {
+        const venueForAuth = await Venue.findById(booking.eventCenter).select("_id createdBy").session(session).lean();
+        permitted = await require("./venueAccess.service").hasVenuePermission(actor, venueForAuth, ["MANAGE_BOOKINGS"]);
+      }
+      if (!permitted) throw fail("You cannot cancel this booking.", 403);
+    }
     if (booking.status === "CANCELLED") return booking;
+    if (booking.bookingMode === "REVIEW") {
+      const payout = await Payout.findOne({ booking: booking._id }).session(session);
+      if (!payout || payout.status !== "SUCCESS") {
+        throw fail("Organiser payout must complete before a direct cancellation refund can be issued. Contact support if the payout is delayed.", 409);
+      }
+    }
     const terms = cancellationTerms(booking);
     if (!adminOverride && !(guest ? terms.canGuestCancel : terms.canOrganiserCancel))
       throw fail(guest ? "Cancellation is not allowed or the cancellation deadline has passed." : "Only paid bookings that have not started can be cancelled.", 409);

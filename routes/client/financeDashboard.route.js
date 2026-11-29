@@ -3,10 +3,6 @@ const router = express.Router();
 const financeDashboardController = require("../../controllers/client/financeDashboard.controller");
 const verifyJWT = require("../../middleware/verifyJWT");
 
-/**
- * 📅 Organiser Finance Dashboard Routes
- */
-
 router.get("/stats", verifyJWT, financeDashboardController.getFinanceStats);
 router.get("/ledger", verifyJWT, financeDashboardController.getFinanceLedger);
 router.get("/export.csv", verifyJWT, financeDashboardController.exportFinanceLedgerCSV);
@@ -18,5 +14,16 @@ router.post("/verify-account", verifyJWT, financeDashboardController.verifyAccou
 router.post("/verify-password", verifyJWT, financeDashboardController.verifyPassword);
 router.post("/setup-subaccount", verifyJWT, financeDashboardController.setupSubaccount);
 router.delete("/remove-subaccount", verifyJWT, financeDashboardController.removeSubaccount);
+router.get("/venue-payouts/:id/receipt", verifyJWT, financeDashboardController.getOrganiserVenuePayoutReceipt);
+router.post(
+  "/platform-refunds/:kind/:id/bank-details",
+  verifyJWT,
+  financeDashboardController.submitBuyerPlatformRefundBankDetails,
+);
+router.get(
+  "/platform-refunds/:kind/:id/receipt",
+  verifyJWT,
+  financeDashboardController.getBuyerPlatformRefundReceipt,
+);
 
 module.exports = router;

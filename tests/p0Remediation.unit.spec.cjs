@@ -163,11 +163,13 @@ test("P0 #5 & #7: clientVenueReschedule.complete honors on-time paid_at even whe
     { status: "success", reference: "MNS-RS-TEST", amount: 1150000, currency: "NGN", paid_at: onTimePaidAt },
   );
   assert.equal(transferredResult.completed, false);
-  assert.equal(transferredResult.refundState, "QUEUED");
+  assert.equal(transferredResult.manualRefundRequired, true);
+  assert.equal(transferredResult.refundState, "MANUAL_REQUIRED");
 
   // Case 2: Same buyer, on-time payment, webhook arrived after reservationExpiresAt -> must complete!
   attempt.status = "ACTIVE";
   attempt.refund = undefined;
+  attempt.paymentResolutionRequired = false;
   transferredBooking.buyer = id2;
   mock.method(BookingOperations, "updateOne", async () => ({ modifiedCount: 1 }));
   mock.method(require("../services/venueBookingEvents.service"), "recordVenueEvent", async () => {});
@@ -200,6 +202,12 @@ test("P0 #3: Direct confirmed cancellation creates an organiser refund for subto
     cancellationPolicy: { allowGuestCancellation: true, noticeHours: 24, refundDays: 7 },
     save: async function () { return this; },
   };
+  const settledPayout = {
+    _id: id3,
+    booking: id1,
+    status: "SUCCESS",
+    save: async function () { return this; },
+  };
   const failedPayout = {
     _id: id3,
     booking: id1,
@@ -207,8 +215,15 @@ test("P0 #3: Direct confirmed cancellation creates an organiser refund for subto
     save: async function () { return this; },
   };
 
-  mock.method(VenuePayout, "findOne", () => chainQuery(failedPayout));
   mock.method(BookingOperations, "findById", () => chainQuery(null));
+
+  // Unsettled review payout must block direct organiser refund so organiser is never billed before receiving funds
+  const unsettledPayoutMock = mock.method(VenuePayout, "findOne", () => chainQuery(failedPayout));
+  const blockedPreview = await venueCancellation.preview(confirmedBooking, true);
+  assert.equal(blockedPreview.canCancel, false);
+  unsettledPayoutMock.mock.restore();
+
+  mock.method(VenuePayout, "findOne", () => chainQuery(settledPayout));
 
   const preview = await venueCancellation.preview(confirmedBooking, true);
   assert.equal(preview.canCancel, true);

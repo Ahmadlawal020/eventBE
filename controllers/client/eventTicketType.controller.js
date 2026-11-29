@@ -216,7 +216,23 @@ const createTicket = async (req, res) => {
             await require("../../services/eventPublishing.service").keepUnreadyEventPending(locked, session);
             if (await Ticket.countDocuments({ eventId }).session(session) >= settings.ticketing.maxTicketTiers)
                 throw Object.assign(Error("The maximum number of ticket tiers has been reached."), { status: 409 });
-            return newTicket.save({ session });
+            const saved = await newTicket.save({ session });
+            const { recordEventActivity } = require("../../services/recordAudit.service");
+            await recordEventActivity({
+                event: event._id,
+                eventDoc: event,
+                action: "TICKET_CREATED",
+                actorId: req.user.id,
+                tierName: saved.name,
+                quantity: saved.totalQuantity,
+                amountMinor: saved.price?.amountCents ?? null,
+                currency: saved.currency?.code || "NGN",
+                summary: `Created ticket tier "${saved.name}" (${saved.ticketType})`,
+                newValue: { ticketType: saved.ticketType, totalQuantity: saved.totalQuantity, price: saved.price },
+                req,
+                session,
+            });
+            return saved;
         });
 
         res.status(201).json({
@@ -334,7 +350,24 @@ const updateTicket = async (req, res) => {
         }
 
         if (["CANCELLED", "COMPLETED"].includes(event.status)) return res.status(409).json({ success: false, message: "Tickets cannot be edited after cancellation or completion." });
-        const updatePayload = prepareListingPatch(req.body, EDITABLE_TICKET_FIELDS, prevTicket.toObject());
+        const prevPlain = typeof prevTicket.toObject === "function" ? prevTicket.toObject() : prevTicket;
+        const updatePayload = prepareListingPatch(req.body, EDITABLE_TICKET_FIELDS, prevPlain);
+
+        const hasSoldTickets = (prevTicket.soldQuantity || 0) > 0;
+        let instructionUpdatedAfterSales = false;
+        if (hasSoldTickets) {
+            const { evaluateTicketTierPostSaleEdit } = require("../../services/listingBookingGuard.service");
+            const tierGuard = evaluateTicketTierPostSaleEdit(prevPlain, updatePayload);
+            if (tierGuard.blockedReason) {
+                return res.status(409).json({
+                    success: false,
+                    message: tierGuard.blockedReason,
+                    code: tierGuard.code || "ACTIVE_TICKET_SALES_LOCK",
+                });
+            }
+            instructionUpdatedAfterSales = Boolean(tierGuard.instructionUpdated);
+        }
+
         const settings = await getEventSettings(event.managementLocation);
         const nextTicketType = updatePayload.ticketType || prevTicket.ticketType;
 
@@ -484,6 +517,18 @@ const updateTicket = async (req, res) => {
         });
 
         if (!updatedTicket) return res.status(409).json({ success: false, message: "Ticket sales or settings changed while editing. Refresh before trying again." });
+        if (hasSoldTickets && instructionUpdatedAfterSales && event.status === "LISTED") {
+            try {
+                const { notifyTierHoldersOfInstructionUpdate } = require("../../services/listingBookingGuard.service");
+                await notifyTierHoldersOfInstructionUpdate({
+                    event,
+                    tier: updatedTicket,
+                    actorId: req.user.id,
+                });
+            } catch (notifyErr) {
+                console.error("[UPDATE TICKET INSTRUCTION NOTIFY ERROR]", notifyErr);
+            }
+        }
         res.json({
             success: true,
             message: "Ticket updated successfully",
@@ -582,69 +627,10 @@ const deleteTicket = async (req, res) => {
     }
 };
 
-/* ================================
-   PURCHASE TICKET (INCREMENT SOLD)
-================================ */
-const purchaseTicket = async (req, res) => {
-    const { id } = req.params;
-    const { quantity } = req.body;
-
-    try {
-        const ticket = await Ticket.findById(id);
-        if (!ticket) {
-            return res.status(404).json({
-                success: false,
-                message: "Ticket not found",
-            });
-        }
-
-        // 🔒 Sold Out Check
-        const available = ticket.totalQuantity - ticket.soldQuantity;
-        if (available <= 0) {
-            return res.status(400).json({
-                success: false,
-                message: "This ticket is sold out",
-            });
-        }
-
-        // 🔒 Per Transaction Limit Check
-        if (quantity > ticket.perTransactionLimit.max) {
-            return res.status(400).json({
-                success: false,
-                message: `You can only purchase up to ${ticket.perTransactionLimit.max} tickets at once`,
-            });
-        }
-
-        // 🔒 Inventory Check
-        if (quantity > available) {
-            return res.status(400).json({
-                success: false,
-                message: `Only ${available} tickets left`,
-            });
-        }
-
-        ticket.soldQuantity += quantity;
-        await ticket.save();
-
-        res.json({
-            success: true,
-            message: "Ticket purchased successfully",
-            data: ticket,
-        });
-    } catch (err) {
-        console.error("[PURCHASE TICKET]", err);
-        res.status(err.status || (["ValidationError", "CastError"].includes(err.name) ? 400 : 500)).json({
-            success: false,
-            message: err.status || ["ValidationError", "CastError"].includes(err.name) ? err.message : "Server error",
-        });
-    }
-};
-
 module.exports = {
     createTicket,
     getTickets,
     getTicketById,
     updateTicket,
     deleteTicket,
-    purchaseTicket,
 };

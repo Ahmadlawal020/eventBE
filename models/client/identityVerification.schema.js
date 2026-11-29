@@ -8,6 +8,15 @@ const imageSchema = new mongoose.Schema(
   { _id: false }
 );
 
+const submittedIdentitySchema = new mongoose.Schema(
+  {
+    firstName: { type: String, trim: true, default: null },
+    surname: { type: String, trim: true, default: null },
+    dob: { type: Date, default: null },
+  },
+  { _id: false }
+);
+
 const identityVerificationSchema = new mongoose.Schema(
   {
     userId: {
@@ -15,6 +24,10 @@ const identityVerificationSchema = new mongoose.Schema(
       ref: "User",
       required: true,
       index: true,
+    },
+    submittedIdentity: {
+      type: submittedIdentitySchema,
+      default: null,
     },
     idType: {
       type: String,

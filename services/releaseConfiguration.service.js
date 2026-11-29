@@ -17,6 +17,9 @@ function checkReleaseConfiguration({ server = {}, mobile = {}, admin = {} }, tar
   for (const key of secrets) if (!server[key] || server[key].length < 32 || /your_|generate_|example/i.test(server[key])) errors.push(key + " must be a generated secret of at least 32 characters.");
   if (new Set(secrets.map(key => server[key])).size !== secrets.length) errors.push("Authentication and QR secrets must be distinct.");
   for (const key of ["DATABASE_URI", "CLOUDINARY_CLOUD_NAME", "CLOUDINARY_API_KEY", "CLOUDINARY_API_SECRET", "RESEND_API_KEY", "EMAIL_FROM"]) if (!server[key] || /your_|user:pass|example/i.test(server[key])) errors.push(key + " must be configured.");
+  const appleAudiences = (server.APPLE_CLIENT_IDS || server.APPLE_BUNDLE_ID || "").split(",").map(v => v.trim()).filter(Boolean);
+  if (!appleAudiences.length || appleAudiences.some(v => /your_|example/i.test(v) || !v.includes("."))) errors.push("APPLE_BUNDLE_ID (or APPLE_CLIENT_IDS) must be configured with valid reverse-DNS bundle/client IDs.");
+  if (/onboarding@resend\.dev/i.test(server.EMAIL_FROM || "")) errors.push("EMAIL_FROM cannot use Resend sandbox sender onboarding@resend.dev.");
   for (const [label, value] of [["EXPO_PUBLIC_API_URL", mobile.EXPO_PUBLIC_API_URL], ["VITE_API_URL", admin.VITE_API_URL], ["EVENT_ALERT_WEBHOOK_URL", server.EVENT_ALERT_WEBHOOK_URL]]) if (!stableHttps(value)) errors.push(label + " must use a stable public HTTPS URL.");
   const origins = (server.CORS_ALLOWED_ORIGINS || "").split(",").map(v => v.trim()).filter(Boolean);
   if (!origins.length || origins.some(origin => !stableHttps(origin) || new URL(origin).origin !== origin)) errors.push("CORS_ALLOWED_ORIGINS must list exact public HTTPS origins, separated by commas.");
