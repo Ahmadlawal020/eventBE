@@ -33,34 +33,50 @@ const getOrganiserBookingStats = async (req, res) => {
       StaffInvitation.find({ staff: organiserId, status: "ACCEPTED" }).lean(),
     ]);
 
-    const permissionsMap = {};
+    const coOrganiserPermsMap = {};
     coOrganiserInvites.forEach(invite => {
       if (invite.listings) {
         invite.listings.forEach(item => {
           if (item.listingType === "EventCenter" && item.listingId) {
-            permissionsMap[item.listingId.toString()] = invite.permissions || [];
+            const key = item.listingId.toString();
+            const existing = coOrganiserPermsMap[key] || [];
+            coOrganiserPermsMap[key] = Array.from(new Set([...existing, ...(invite.permissions || [])]));
           }
         });
       }
     });
+    const staffPermsMap = {};
     staffInvites.forEach(invite => {
       if (invite.listings) {
         invite.listings.forEach(item => {
           if (item.listingType === "EventCenter" && item.listingId) {
-            permissionsMap[item.listingId.toString()] = invite.permissions || [];
+            const key = item.listingId.toString();
+            const existing = staffPermsMap[key] || [];
+            staffPermsMap[key] = Array.from(new Set([...existing, ...(invite.permissions || [])]));
           }
         });
       }
     });
 
+    const isOrganiserRole = !Array.isArray(req.user?.roles) || req.user.roles.includes("organiser");
     const venues = venuesRaw.map(venue => {
+      const key = venue._id.toString();
       const isOwner = venue.createdBy && venue.createdBy.toString() === organiserId.toString();
-      const userPerms = permissionsMap[venue._id.toString()] || [];
+      const coPerms = coOrganiserPermsMap[key] || [];
+      const staffPerms = staffPermsMap[key] || [];
+      const userPerms = [...coPerms, ...staffPerms];
       const hasFinancePerm = isOwner || userPerms.includes("VIEW_FINANCES") || userPerms.includes("ALL_ACCESS");
+      const hasManageBookingsPerm =
+        isOrganiserRole &&
+        (isOwner ||
+          coPerms.includes("MANAGE_BOOKINGS") ||
+          coPerms.includes("ALL_ACCESS") ||
+          staffPerms.includes("MANAGE_BOOKINGS"));
 
       return {
         ...venue,
-        hasFinancePerm
+        hasFinancePerm,
+        hasManageBookingsPerm,
       };
     });
 
@@ -81,7 +97,17 @@ const getOrganiserBookingStats = async (req, res) => {
             staffEfficiency: [],
             venueAnalytics: { listed: 0, inProgress: 0, actionRequired: 0, unlisted: 0, byType: {}, byCity: {} },
             platformEngagement: { totalViews: 0, totalClicks: 0, totalWishlists: 0, totalReach: 0, totalMessages: 0, totalPendingInquiries: 0 },
-            hasGlobalFinancePerm: false
+            hasGlobalFinancePerm: false,
+            pendingAttendanceCount: 0,
+            pendingAttendanceActions: [],
+            pendingReviewCount: 0,
+            pendingRequests: [],
+            pendingRescheduleCount: 0,
+            pendingRescheduleRequests: [],
+            pendingRescheduleSettlementCount: 0,
+            pendingRescheduleSettlements: [],
+            pendingCancellationRefundCount: 0,
+            pendingCancellationRefunds: [],
           },
           venues: [],
         },
@@ -204,20 +230,25 @@ const getOrganiserBookingStats = async (req, res) => {
     agg.moneyBreakdownByCurrency = venueMoney.breakdown;
     facetData.revenueByCurrency = venueMoney.currencies.map(r => ({ _id: r.currency, revenue: r.netReceipts }));
     facetData.revenueByBookingUnit = venueMoney.byUnit;
+    const attendancePlatformQuery = EventCenterBooking.find({ eventCenter: { $in: venueIds } })
+      .select("_id eventCenter selectedDates bookingUnit status paymentStatus paymentResolutionRequired refund rescheduleCheckoutId checkIn guestDetails buyer");
+    if (typeof attendancePlatformQuery.populate === "function") {
+      attendancePlatformQuery.populate("buyer", "firstName surname email profilePicture profileImage");
+    }
     const attendanceBookings = await attendanceForBookings([
-      ...await EventCenterBooking.find({ eventCenter: { $in: venueIds } }).select("_id eventCenter selectedDates bookingUnit status checkIn").lean(),
+      ...(await attendancePlatformQuery.lean()),
       ...manualBookings,
     ]);
-    agg.totalCheckedIn = attendanceBookings.filter(b => b.attendance.summary.attended > 0).length;
-    const attendedByMethod = method => attendanceBookings.filter(b => b.attendance.sessions.some(session =>
-      session.status === "ATTENDED" && session.audit[session.audit.length - 1]?.method === method)).length;
+    agg.totalCheckedIn = attendanceBookings.filter(b => b.attendance?.summary?.attended > 0).length;
+    const attendedByMethod = method => attendanceBookings.filter(b => (b.attendance?.sessions || []).some(session =>
+      session.status === "ATTENDED" && session.audit?.[session.audit.length - 1]?.method === method)).length;
     agg.qrCheckIn = attendedByMethod("QR");
     agg.manualCheckIn = attendedByMethod("MANUAL");
 
     const attendanceActors = new Map();
     for (const booking of attendanceBookings) {
-      for (const session of booking.attendance.sessions) {
-        const audit = session.audit[session.audit.length - 1];
+      for (const session of (booking.attendance?.sessions || [])) {
+        const audit = session.audit?.[session.audit.length - 1];
         if (session.status === "ATTENDED" && audit?.actor) {
           const id = String(audit.actor._id || audit.actor);
           attendanceActors.set(id, (attendanceActors.get(id) || 0) + 1);
@@ -341,6 +372,7 @@ const getOrganiserBookingStats = async (req, res) => {
       const allowFin = financeSet.has(vId);
       return {
         bookingId: String(t._id),
+        bookingType: "PLATFORM",
         guestName: t.guestDetails?.fullName || (t.buyer ? `${t.buyer.firstName} ${t.buyer.surname}` : ""),
         guestEmail: t.guestDetails?.email || t.buyer?.email || "",
         guestImage: extractAvatar(t.buyer),
@@ -363,6 +395,7 @@ const getOrganiserBookingStats = async (req, res) => {
 
     const pendingRescheduleList = pendingReschedules.map((t) => ({
       bookingId: String(t._id),
+      bookingType: "PLATFORM",
       requestId: t.rescheduleRequest?.id || "",
       guestName: t.guestDetails?.fullName || (t.buyer ? `${t.buyer.firstName} ${t.buyer.surname}` : ""),
       guestEmail: t.guestDetails?.email || t.buyer?.email || "",
@@ -378,6 +411,8 @@ const getOrganiserBookingStats = async (req, res) => {
 
     const totalPendingReview = pendingRequestsList.length;
     const totalPendingReschedules = pendingRescheduleList.length;
+
+    const venueNameById = new Map(venues.map((v) => [String(v._id), v.venueName || ""]));
 
     // 5. Fetch outstanding reschedule refunds & balances across venues with finance permission
     let pendingRescheduleSettlements = [];
@@ -405,7 +440,6 @@ const getOrganiserBookingStats = async (req, res) => {
           ...platformBookings.map((b) => [String(b._id), b]),
           ...manualBookings.map((b) => [String(b._id), b]),
         ]);
-        const venueNameById = new Map(venues.map((v) => [String(v._id), v.venueName || ""]));
 
         for (const record of opsRecords) {
           const booking = bookingsById.get(String(record.bookingId));
@@ -432,7 +466,7 @@ const getOrganiserBookingStats = async (req, res) => {
     }
     const pendingRescheduleSettlementCount = pendingRescheduleSettlements.length;
 
-    // 6. Fetch pending direct cancellation refunds across venues with finance permission
+    // 6. Fetch pending direct cancellation refunds (platform + cancelled manual bookings) across venues with finance permission
     let pendingCancellationRefunds = [];
     if (financeVenueIds.length > 0) {
       const EventCenterRefund = require("../../models/client/eventCenterRefund.schema");
@@ -450,6 +484,7 @@ const getOrganiserBookingStats = async (req, res) => {
       pendingCancellationRefunds = rawRefunds.map((r) => ({
         refundId: String(r._id),
         bookingId: String(r.bookingId || r.ticketId),
+        bookingType: "PLATFORM",
         venueId: String(r.eventCenterId?._id || r.eventCenterId),
         venueName: r.eventCenterId?.venueName || r.resourceTitle || "",
         guestName: r.buyer ? `${r.buyer.firstName || ""} ${r.buyer.surname || ""}`.trim() || "Guest" : "Guest",
@@ -461,9 +496,159 @@ const getOrganiserBookingStats = async (req, res) => {
         hasBankDetails: Boolean(r.bankDetailsSubmittedAt),
         markedPaidAt: r.markedPaidAt || null,
         dueAt: r.dueAt || null,
+        updatedAt: r.updatedAt || r.createdAt || null,
       }));
+
+      const cancelledManualBookings = manualBookings.filter(
+        (b) => b.status === "CANCELLED" && financeIds.has(String(b.eventCenter?._id || b.eventCenter)),
+      );
+      if (cancelledManualBookings.length > 0) {
+        const BookingOperations = require("../../models/client/bookingOperations.schema");
+        const cancelledManualIds = cancelledManualBookings.map((b) => String(b.bookingId || b._id));
+        const cancelledOps = await BookingOperations.find({
+          eventCenter: { $in: financeVenueIds },
+          bookingId: { $in: cancelledManualIds },
+        }).lean();
+        const cancelledOpsByKey = new Map(
+          cancelledOps.map((r) => [`${String(r.eventCenter)}:${String(r.bookingId)}`, r]),
+        );
+
+        const computeManualFinance = (b, opsRecord) => {
+          if (b.manualFinance) return b.manualFinance;
+          const opening =
+            opsRecord?.openingPaidMinor ??
+            (b.paymentStatus === "COMPLETED"
+              ? Math.round(Number(b.totalPrice?.amount || 0) * 100)
+              : Math.round(Number(b.depositAmount || 0) * 100));
+          let gross = opening;
+          let refunded = 0;
+          for (const p of opsRecord?.payments || []) {
+            if (p.kind === "PAYMENT") gross += p.amountMinor || 0;
+            if (p.kind === "REFUND") refunded += p.amountMinor || 0;
+          }
+          const approvedRefundMinor = (opsRecord?.refunds || [])
+            .filter((r) => r.status === "APPROVED")
+            .reduce((sum, r) => sum + (r.amountMinor || 0), 0);
+          return {
+            grossCollectedMinor: gross,
+            refundedMinor: refunded,
+            approvedRefundMinor,
+            netCollectedMinor: gross - refunded,
+          };
+        };
+
+        for (const b of cancelledManualBookings) {
+          const vId = String(b.eventCenter?._id || b.eventCenter || "");
+          const bId = String(b.bookingId || b._id);
+          const opsRecord = cancelledOpsByKey.get(`${vId}:${bId}`);
+          const m = computeManualFinance(b, opsRecord);
+          const remainingMinor = Math.max(0, m.netCollectedMinor || 0, m.approvedRefundMinor || 0);
+          if (remainingMinor <= 0) continue;
+
+          const approvedRefunds = (opsRecord?.refunds || []).filter((r) => r.status === "APPROVED");
+          const manualStatus = approvedRefunds.some((r) => r.settlement?.id && r.receipt?.uploadedAt)
+            ? "READY_TO_SEND"
+            : approvedRefunds.some((r) => r.settlement?.id)
+              ? "PREPARED"
+              : approvedRefunds.length > 0
+                ? "APPROVED"
+                : "NEEDS_APPROVAL";
+
+          pendingCancellationRefunds.push({
+            refundId: `manual-cancel:${vId}:${bId}`,
+            bookingId: bId,
+            bookingType: "MANUAL",
+            venueId: vId,
+            venueName: b.eventCenter?.venueName || venueNameById.get(vId) || "",
+            guestName: b.guestName || b.guestDetails?.fullName || "Guest",
+            guestImage: null,
+            amountMinor: m.grossCollectedMinor || remainingMinor,
+            remainingMinor,
+            approvedMinor: m.approvedRefundMinor || 0,
+            currency: b.totalPrice?.currency || "NGN",
+            status: manualStatus,
+            hasBankDetails: Boolean(opsRecord?.refundAccount?.accountNumber),
+            refundAccount: opsRecord?.refundAccount?.accountNumber
+              ? {
+                  accountName: opsRecord.refundAccount.accountName || "",
+                  accountNumber: opsRecord.refundAccount.accountNumber || "",
+                  bankCode: opsRecord.refundAccount.bankCode || "",
+                  bankName: opsRecord.refundAccount.bankName || "",
+                }
+              : null,
+            markedPaidAt: null,
+            dueAt: null,
+            dates: b.selectedDates || b.dates || [],
+            updatedAt: opsRecord?.updatedAt || b.updatedAt || b.createdAt || null,
+          });
+        }
+      }
+
+      const refundUrgencyTier = (status) => {
+        if (status === "DISPUTED" || status === "OVERDUE") return 0;
+        if (["READY_TO_SEND", "PREPARED", "APPROVED", "DUE_FROM_ORGANISER", "NEEDS_APPROVAL"].includes(status)) return 1;
+        return 2;
+      };
+      pendingCancellationRefunds.sort((a, b) => {
+        const tierDiff = refundUrgencyTier(a.status) - refundUrgencyTier(b.status);
+        if (tierDiff !== 0) return tierDiff;
+        const dueA = a.dueAt ? new Date(a.dueAt).getTime() : Infinity;
+        const dueB = b.dueAt ? new Date(b.dueAt).getTime() : Infinity;
+        if (dueA !== dueB) return dueA - dueB;
+        const updA = a.updatedAt ? new Date(a.updatedAt).getTime() : 0;
+        const updB = b.updatedAt ? new Date(b.updatedAt).getTime() : 0;
+        return updB - updA;
+      });
     }
     const pendingCancellationRefundCount = pendingCancellationRefunds.length;
+
+    // 7. Compute actionable Check-in & Attendance items for venues where organiser can manage bookings
+    const manageableVenueById = new Map(
+      activeVenues.filter((v) => v.hasManageBookingsPerm).map((v) => [String(v._id), v]),
+    );
+    const compareActionableSessions = (a, b) => {
+      const aCheckIn = a.status === "AWAITING_CHECK_IN" ? 0 : 1;
+      const bCheckIn = b.status === "AWAITING_CHECK_IN" ? 0 : 1;
+      if (aCheckIn !== bCheckIn) return aCheckIn - bCheckIn;
+      if (aCheckIn === 0) {
+        return new Date(a.startsAt).getTime() - new Date(b.startsAt).getTime();
+      }
+      return new Date(b.endsAt).getTime() - new Date(a.endsAt).getTime();
+    };
+    const pendingAttendanceActions = [];
+    for (const booking of attendanceBookings) {
+      const venueId = String(booking.eventCenter?._id || booking.eventCenter || "");
+      const venue = manageableVenueById.get(venueId);
+      if (!venue) continue;
+      const actionable = (booking.attendance?.sessions || []).filter(
+        (session) =>
+          (session.status === "AWAITING_CHECK_IN" || session.status === "UNCONFIRMED") &&
+          (session.canMarkAttended || session.canMarkNoShow),
+      );
+      if (!actionable.length) continue;
+      actionable.sort(compareActionableSessions);
+      const bookingId = String(booking.bookingId || booking._id);
+      const buyerName = booking.buyer
+        ? `${booking.buyer.firstName || ""} ${booking.buyer.surname || ""}`.trim()
+        : "";
+      const guestName =
+        booking.guestName ||
+        booking.guestDetails?.fullName ||
+        buyerName ||
+        (bookingId.startsWith("manual-") ? "Manual booking" : "Guest booking");
+      pendingAttendanceActions.push({
+        bookingId,
+        bookingType: booking.bookingType === "MANUAL" || bookingId.startsWith("manual-") ? "MANUAL" : "PLATFORM",
+        venueId: String(venue._id),
+        venueName: venue.venueName || booking.eventCenter?.venueName || "Event center",
+        guestName,
+        guestImage: extractAvatar(booking.buyer) || undefined,
+        session: actionable[0],
+        actionCount: actionable.length,
+      });
+    }
+    pendingAttendanceActions.sort((a, b) => compareActionableSessions(a.session, b.session));
+    const pendingAttendanceCount = pendingAttendanceActions.length;
 
     res.status(200).json({
       success: true,
@@ -480,6 +665,8 @@ const getOrganiserBookingStats = async (req, res) => {
           venueAnalytics,
           platformEngagement,
           hasGlobalFinancePerm: financeVenueIds.length > 0,
+          pendingAttendanceCount,
+          pendingAttendanceActions,
           pendingReviewCount: totalPendingReview,
           pendingRequests: pendingRequestsList,
           pendingRescheduleCount: totalPendingReschedules,

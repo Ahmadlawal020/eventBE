@@ -34,6 +34,17 @@ test("cash refunds require a reason and cannot exceed money received", () => {
   approved.refunds[0].receipt = { publicId: "private-proof", settlementId: "prepared" };
   const updated = applyOperation(booking, approved, { ...payment, kind: "REFUND", refundId: "refund-one", amount: 100, reason: "Agreed reduction" }, "owner", now);
   assert.equal(paymentSummary(booking, updated).paidMinor, 10000);
+  assert.equal(updated.refunds[0].status, "CONFIRMED");
+
+  const platformBooking = { ...booking, _id: "507f1f77bcf86cd799439011", bookingType: "PLATFORM", depositAmount: 0, paymentStatus: "COMPLETED" };
+  const platformRecord = { ...record, openingPaidMinor: 100000, agreedPrice: { amount: 800, currency: "NGN" }, rescheduleAdjustment: true };
+  const platformApproved = applyOperation(platformBooking, platformRecord, { action: "REFUND_APPROVE", id: "refund-plat", amount: 100, reason: "Reschedule reduction" }, "owner", now);
+  platformApproved.refunds[0].settlement = { id: "prepared-p", method: "CASH" };
+  platformApproved.refunds[0].receipt = { publicId: "private-proof-p", settlementId: "prepared-p" };
+  const platformSent = applyOperation(platformBooking, platformApproved, { ...payment, id: "pay-plat", kind: "REFUND", refundId: "refund-plat", amount: 100, reason: "Reschedule reduction" }, "owner", now);
+  assert.equal(platformSent.refunds[0].status, "SENT");
+  const platformConfirmed = applyOperation(platformBooking, platformSent, { action: "REFUND_CONFIRM", refundId: "refund-plat", reason: "Guest signed receipt" }, "owner", now);
+  assert.equal(platformConfirmed.refunds[0].status, "CONFIRMED");
 });
 test("security deposits remain separate from booking revenue", () => {
   let updated = applyOperation(booking, record, { ...payment, kind: "SECURITY_DEPOSIT" }, "owner", now);

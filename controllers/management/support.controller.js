@@ -305,7 +305,7 @@ const sendReply = async (req, res) => {
           recipient,
           type: NOTIFICATION_TYPES.MESSAGE_RECEIVED,
           targetRole: "user",
-          title: `Munāsaba Support replied (${refCode})`,
+          title: `Munasaba Support replied (${refCode})`,
           message: snippet,
           referenceId: conversation._id,
           referenceType: "Conversation",

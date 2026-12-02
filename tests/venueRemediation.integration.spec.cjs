@@ -146,7 +146,7 @@ test("venue audit remediation enforces permissions and atomic booking invariants
     assert.equal((await Booking.findById(b._id)).status, "COMPLETED"); assert.equal(await History.countDocuments({ ticket: b._id, action: "COMPLETED" }), 1);
   });
 
-  await t.test("manual refunds require approval and keep sent and confirmed totals separate", async () => {
+  await t.test("manual refunds require approval and confirm immediately without client confirmation", async () => {
     const v = await fixture();
     await commitVenueUpdate(v._id,{ availability: { ...v.availability.toObject(), unavailableDates: [manual(day(20),{ paymentStatus: "paid", depositAmount: 100 })] } },v.updatedAt,v.createdBy);
     const b = await require("../services/bookingAttendance.service").loadBooking(v._id,"manual-test");
@@ -158,11 +158,10 @@ test("venue audit remediation enforces permissions and atomic booking invariants
     await Operations.updateOne({_id:record._id},{$set:{"refunds.0.settlement":{id:"test-prepared",method:"BANK_TRANSFER"},"refunds.0.receipt":{publicId:"test-private-proof",settlementId:"test-prepared"}}});
     record = await saveOperation(v._id,b,{ ...payload, refundId: "refund-approval-one", expectedRevision: record.revision },v.createdBy);
     const m = require("../services/venueMoney.service").manualMoney(b,record);
-    assert.equal(m.refundedMinor,4000); assert.equal(m.confirmedRefundMinor,0);
-    record = await saveOperation(v._id,b,{ action: "REFUND_CONFIRM", refundId: "refund-approval-one", reason: "Customer signed receipt 123", expectedRevision: record.revision },v.createdBy);
-    assert.equal(require("../services/venueMoney.service").manualMoney(b,record).confirmedRefundMinor,4000);
+    assert.equal(m.refundedMinor,4000); assert.equal(m.confirmedRefundMinor,4000);
+    assert.equal(record.refunds[0].status, "CONFIRMED");
   });
-  await t.test("manual refund settlement locks bank details, validates private proof, and requires the customer to confirm", async () => {
+  await t.test("manual refund settlement locks bank details, validates private proof, and completes directly for manual bookings", async () => {
     const service=require("../services/manualRefundSettlement.service"), cloud=require("../utils/cloudinary"), Upload=require("../models/client/manualRefundUpload.schema");
     await Upload.init();
     const v=await fixture(),buyer=oid();
@@ -180,8 +179,7 @@ test("venue audit remediation enforces permissions and atomic booking invariants
     assert.equal((await service.access(...args,staff)).manager,true);
     await assert.rejects(service.access(...args,calendarStaff),{status:403});
 
-    await assert.rejects(service.update(...args,v.createdBy,bank),{status:403});
-    let details=await service.update(...args,buyer,bank);assert.equal(details.account.accountNumber,"0123456789");
+    let details=await service.update(...args,v.createdBy,bank);assert.equal(details.account.accountNumber,"0123456789");
     await assert.rejects(service.update(...args,v.createdBy,{action:"PREPARE",refundId:"installment",method:"BANK_TRANSFER",expectedRevision:1}),{status:409});
     await assert.rejects(service.update(...args,buyer,{action:"PREPARE",refundId:"installment",method:"BANK_TRANSFER",expectedRevision:details.revision}),{status:403});
     details=await service.update(...args,v.createdBy,{action:"PREPARE",refundId:"installment",method:"BANK_TRANSFER",expectedRevision:details.revision});
@@ -207,11 +205,8 @@ test("venue audit remediation enforces permissions and atomic booking invariants
       assert.match((await service.receipt(...args,"installment",buyer)).url,/private-proof/);
       await assert.rejects(service.update(...args,v.createdBy,{action:"RELEASE_PREPARATION",refundId:"installment",expectedRevision:details.revision,confirmNoPayment:true,reason:"test"}),{status:409});
       await assert.rejects(require("../services/venueLifecycle.service").archiveVenue(v._id,v.createdBy),/manual refunds/);
-      let record=await saveOperation(v._id,b,{action:"PAYMENT",kind:"REFUND",id:"sent-payment",refundId:"installment",amount:100,method:"BANK_TRANSFER",reason:"Agreed cancellation",expectedRevision:details.revision},v.createdBy);
+      await saveOperation(v._id,b,{action:"PAYMENT",kind:"REFUND",id:"sent-payment",refundId:"installment",amount:100,method:"BANK_TRANSFER",reason:"Agreed cancellation",expectedRevision:details.revision},v.createdBy);
       await assert.rejects(service.prepareUpload(...args,"installment",v.createdBy,lock),{status:409});
-      await assert.rejects(saveOperation(v._id,b,{action:"REFUND_CONFIRM",refundId:"installment",reason:"owner claim",expectedRevision:record.revision},v.createdBy),{status:403});
-      const result=await invoke(require("../controllers/client/manualCustomerBooking.controller").confirmRefund,buyer,{venueId:String(v._id),bookingId:"manual-test"},{refundId:"installment"});
-      assert.equal(result.code,200,JSON.stringify(result.body));
       assert.equal((await Operations.findById(`${v._id}:manual-test`)).refunds[0].status,"CONFIRMED");
       const orphan=await Upload.create({publicId:"orphan-private-receipt",recordId:`${v._id}:manual-test`,refundId:"installment",owner:v.createdBy,settlementId:lock,expiresAt:new Date(0),cleanupAfter:new Date(0)});
       await Upload.updateOne({publicId:proof.publicId},{$set:{cleanupAfter:new Date(0)}});

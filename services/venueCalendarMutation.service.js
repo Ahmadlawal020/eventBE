@@ -129,6 +129,32 @@ async function syncManualBookings(previous, candidate, actor, session, options =
         listingId: previous._id,
         session,
       });
+      if (action === "CANCELLED" && record?.refunds?.some(r => r.status === "APPROVED" && !r.settlement?.id && !r.receipt?.uploadedAt)) {
+        const cancelAt = new Date();
+        const updatedRefunds = (record.refunds || []).map(r =>
+          r.status === "APPROVED" && !r.settlement?.id && !r.receipt?.uploadedAt
+            ? { ...r, status: "CANCELLED", cancelledAt: cancelAt, cancelledBy: actor, cancellationReason: "Superseded by booking cancellation" }
+            : r,
+        );
+        await Operations.updateOne(
+          { _id: `${previous._id}:${id}` },
+          {
+            $set: { refunds: updatedRefunds },
+            $inc: { revision: 1 },
+            $push: {
+              audit: {
+                action: "REFUND_CANCELLED",
+                actor,
+                actorRole: actorCtx.actorRole,
+                actorSnapshot: actorCtx.actorSnapshot,
+                at: cancelAt,
+                reason: "Superseded by booking cancellation",
+              },
+            },
+          },
+          { session },
+        );
+      }
       const [history] = await History.create([{ eventCenter: previous._id, bookingId: id, bookingType: "MANUAL", bookingUnit: unit,
         action, performedBy: actor, actorRole: actorCtx.actorRole, actorSnapshot: actorCtx.actorSnapshot,
         dates, previousDates: moved ? oldDates : [], guestName: first.clientName, guestDetails: bookingSnapshot.guestDetails,

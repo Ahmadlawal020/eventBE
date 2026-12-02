@@ -322,7 +322,13 @@ async function getVenueRemovalEligibility(id, actor, { session = null } = {}) {
   }
 
   const outstandingManualRefundsCount = records.reduce(
-    (sum, r) => sum + (r.refunds || []).filter((f) => f.status !== "CONFIRMED").length,
+    (sum, r) =>
+      sum +
+      (r.refunds || []).filter((f) =>
+        String(r.bookingId || "").startsWith("manual-")
+          ? f.status === "APPROVED"
+          : !["CONFIRMED", "CANCELLED"].includes(f.status),
+      ).length,
     0,
   );
   if (outstandingManualRefundsCount > 0) {

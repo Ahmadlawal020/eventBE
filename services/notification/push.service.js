@@ -92,12 +92,18 @@ const sendPushNotifications = async ({
 
   for (const chunk of chunks) {
     try {
+      const headers = {
+        Accept: "application/json",
+        "Accept-Encoding": "gzip, deflate",
+        "Content-Type": "application/json",
+      };
+      const expoAccessToken = process.env.EXPO_ACCESS_TOKEN?.trim();
+      if (expoAccessToken) {
+        headers.Authorization = `Bearer ${expoAccessToken}`;
+      }
+
       const response = await axios.post(EXPO_PUSH_URL, chunk, {
-        headers: {
-          Accept: "application/json",
-          "Accept-Encoding": "gzip, deflate",
-          "Content-Type": "application/json",
-        },
+        headers,
         timeout: 10000,
       });
 

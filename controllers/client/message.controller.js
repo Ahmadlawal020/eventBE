@@ -447,14 +447,22 @@ const getMessages = async (req, res) => {
       Message.countDocuments({ conversationId }),
     ]);
 
-    // Mark messages as read
+    // Mark messages as read (honoring readReceipts preference for 1:1 non-representative chats)
+    let sendReadReceipts = true;
+    if (!isReaderRepresentative && !isSupportConversation) {
+      const readerDoc = await User.findById(userId).select("privacyPreferences").lean();
+      if (readerDoc?.privacyPreferences?.readReceipts === false) {
+        sendReadReceipts = false;
+      }
+    }
+
     if (isReaderRepresentative || isSupportConversation) {
       // Mark all incoming messages not sent by this user as read
       await Message.updateMany(
         { conversationId, sender: { $ne: userId }, read: false },
         { $set: { read: true } }
       );
-    } else {
+    } else if (sendReadReceipts) {
       // Mark messages received by this user as read
       await Message.updateMany(
         { conversationId, receiver: userId, read: false },

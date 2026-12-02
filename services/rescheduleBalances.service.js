@@ -7,7 +7,8 @@ const { paymentSummary } = require("./bookingOperations.service");
 function outstanding(booking, record) {
   if (!record.rescheduleAdjustment || !["ACTIVE", "CONFIRMED", "COMPLETED"].includes(booking.status)) return null;
   const summary = paymentSummary(booking, record);
-  const awaitingConfirmationMinor = (record.refunds || []).filter(r => r.status === "SENT").reduce((sum, r) => sum + r.amountMinor, 0);
+  const isManual = booking.bookingType === "MANUAL" || String(booking._id || booking.bookingId || "").startsWith("manual-");
+  const awaitingConfirmationMinor = isManual ? 0 : (record.refunds || []).filter(r => r.status === "SENT").reduce((sum, r) => sum + r.amountMinor, 0);
   if (!summary.balanceMinor && !summary.refundDueMinor && !awaitingConfirmationMinor) return null;
   return { bookingId: String(booking._id), bookingType: booking.bookingType === "MANUAL" ? "MANUAL" : "PLATFORM",
     guestName: booking.guestDetails?.fullName || booking.guestName || "Guest", status: booking.status,

@@ -144,33 +144,25 @@ const generateTicketPDF = async (req, res) => {
       const rightX = 300;
       const maxFieldWidth = 200;
 
-      // Header
+      // Header (Event title is primary; Munasaba is shown as facilitating platform)
       doc
-        .fontSize(24)
+        .fontSize(22)
         .font("Helvetica-Bold")
         .fillColor("#222222")
-        .text("Munasaba", 50, 50, { align: "center" });
-
-      doc
-        .fontSize(10)
-        .font("Helvetica")
-        .fillColor("#666666")
-        .text(entryLabel === "SCAN FOR ENTRY" ? "Your Entry Ticket" : "Ticket Record", 50, 80, { align: "center" });
-
-      doc.moveDown(2);
-
-      // Event title (handles long text with wrapping)
-      doc
-        .fontSize(20)
-        .font("Helvetica-Bold")
-        .fillColor("#222222")
-        .text(eventTitle, 50, doc.y, {
+        .text(eventTitle, 50, 50, {
           align: "center",
           width: pageWidth,
           lineBreak: true,
         });
 
-      doc.moveDown(1);
+      doc.moveDown(0.3);
+      doc
+        .fontSize(10)
+        .font("Helvetica")
+        .fillColor("#666666")
+        .text(entryLabel === "SCAN FOR ENTRY" ? "Your Entry Ticket" : "Ticket Record", { align: "center", width: pageWidth });
+
+      doc.moveDown(1.5);
 
       // Ticket type badge
       if (ticketType) {
@@ -260,7 +252,7 @@ const generateTicketPDF = async (req, res) => {
         .fontSize(8)
         .font("Helvetica")
         .fillColor("#999999")
-        .text("Powered by Munasaba \u2022 Verified Ticket", 50, doc.page.height - 70, {
+        .text("Facilitated via Munasaba \u2022 Verified Ticket", 50, doc.page.height - 70, {
           align: "center",
           width: pageWidth,
         });

@@ -3,3 +3,5 @@ logs
 node_modules
 .test-artifacts/
 README.md
+*firebase-adminsdk*.json
+google-service-account*.json

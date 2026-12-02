@@ -299,7 +299,52 @@ const CATEGORY_TO_PREFERENCE_KEY = {
 const NOTIFICATION_ROLES = {
   USER: "user",
   ORGANISER: "organiser",
+  STAFF: "staff",
 };
+
+const ESSENTIAL_NOTIFICATION_TYPES = [
+  NOTIFICATION_TYPES.KYC_APPROVED,
+  NOTIFICATION_TYPES.KYC_REJECTED,
+  NOTIFICATION_TYPES.LEGAL_IDENTITY_UPDATED,
+  NOTIFICATION_TYPES.EVENT_CANCELLED,
+  NOTIFICATION_TYPES.ORGANISER_REFUND_DUE,
+  NOTIFICATION_TYPES.ORGANISER_REFUND_MARKED_PAID,
+];
+
+function isEssentialNotificationType(type) {
+  return Boolean(type && ESSENTIAL_NOTIFICATION_TYPES.includes(type));
+}
+
+/**
+ * Checks if a user has enabled a specific channel for a notification category.
+ * Essential security, legal identity, cancellation, and refund notices bypass optional toggles.
+ */
+function isChannelEnabled(preferences = {}, category, channel, type = null) {
+  if (!preferences) return true;
+
+  const channels = preferences.channels || {};
+  const categories = preferences.categories || {};
+
+  if (isEssentialNotificationType(type)) {
+    if (channel === "in_app" || channel === "email") {
+      return true;
+    }
+    if (channel === "push") {
+      return channels.push !== false;
+    }
+  }
+
+  if (channel === "push" && channels.push === false) return false;
+  if (channel === "email" && channels.email === false) return false;
+  if (channel === "sms" && channels.sms === false) return false;
+
+  const prefKey = CATEGORY_TO_PREFERENCE_KEY[category];
+  if (prefKey && categories[prefKey] === false) {
+    return false;
+  }
+
+  return true;
+}
 
 const ORGANISER_SCREENS = [
   "VenueBookingOperations",
@@ -376,7 +421,11 @@ const USER_ONLY_TYPES = [
  */
 function resolveNotificationRole({ type, title = "", data = {}, targetRole = null } = {}) {
   const explicit = targetRole || data?.targetRole || data?.recipientRole;
-  if (explicit === NOTIFICATION_ROLES.ORGANISER || explicit === NOTIFICATION_ROLES.USER) {
+  if (
+    explicit === NOTIFICATION_ROLES.ORGANISER ||
+    explicit === NOTIFICATION_ROLES.USER ||
+    explicit === NOTIFICATION_ROLES.STAFF
+  ) {
     return explicit;
   }
 
@@ -407,6 +456,10 @@ function resolveNotificationRole({ type, title = "", data = {}, targetRole = nul
     return NOTIFICATION_ROLES.ORGANISER;
   }
 
+  if (type === NOTIFICATION_TYPES.ANNOUNCEMENT && data?.targetGroup === "staff") {
+    return NOTIFICATION_ROLES.STAFF;
+  }
+
   if (type === NOTIFICATION_TYPES.MESSAGE_RECEIVED) {
     return null;
   }
@@ -418,11 +471,14 @@ module.exports = {
   NOTIFICATION_CATEGORIES,
   NOTIFICATION_TYPES,
   NOTIFICATION_ROLES,
+  ESSENTIAL_NOTIFICATION_TYPES,
   TYPE_CONFIG,
   CATEGORY_TO_PREFERENCE_KEY,
   ORGANISER_SCREENS,
   USER_SCREENS,
   ORGANISER_ONLY_TYPES,
   USER_ONLY_TYPES,
+  isEssentialNotificationType,
+  isChannelEnabled,
   resolveNotificationRole,
 };

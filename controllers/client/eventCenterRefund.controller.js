@@ -89,8 +89,8 @@ async function disputeRefund(req, res) {
     const recipients = await refundHostRecipients(refund, session);
     return recipients.map((recipient) => ({
       key: recipient === String(refund.organiser)
-        ? `refund-disputed:${refund._id}`
-        : `refund-disputed:${refund._id}:${recipient}`,
+        ? `refund-disputed:${refund._id}:${refund.paidSettlementId || "legacy"}`
+        : `refund-disputed:${refund._id}:${refund.paidSettlementId || "legacy"}:${recipient}`,
       recipient, sender: req.user.id,
       type: NOTIFICATION_TYPES.SYSTEM, title: "Buyer disputed a cancellation refund",
       message: "The buyer says they have not received the refund. Review the payment and contact support.",

@@ -24,7 +24,7 @@ function review(booking, venue, quote, record = {}, warnings = []) {
     previousPriceMinor: oldTotal, newPriceMinor: total, priceDifferenceMinor: total - oldTotal,
     paidMinor: summary.paidMinor, balanceMinor: Math.max(0, total - summary.paidMinor),
     refundMinor: Math.max(0, summary.paidMinor - total), platformFeeMinor: fee };
-  if ((record.refunds || []).some(r => r.status !== "CONFIRMED")) throw fail("Complete outstanding refunds before rescheduling.", 409);
+  if ((record.refunds || []).some(r => !["CONFIRMED", "CANCELLED"].includes(r.status))) throw fail("Complete outstanding refunds before rescheduling.", 409);
   data.reviewToken = createHash("sha256").update(JSON.stringify({ data, booking: String(booking._id),
     updatedAt: venue.updatedAt, revision: record.revision || 0, rescheduleCount: booking.rescheduleCount || 0 })).digest("hex");
   return data;

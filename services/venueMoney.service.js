@@ -6,7 +6,7 @@ function manualMoney(booking, record) {
     if (p.kind === "PAYMENT") gross += p.amountMinor;
     if (p.kind === "REFUND") refunded += p.amountMinor;
   }
-  return { grossCollectedMinor: gross, refundedMinor: refunded, confirmedRefundMinor: (record?.refunds || []).filter(r => r.status === "CONFIRMED").reduce((n,r) => n + r.amountMinor, 0), approvedRefundMinor: (record?.refunds || []).filter(r => r.status === "APPROVED").reduce((n,r) => n + r.amountMinor, 0), netCollectedMinor: gross - refunded, refundDueMinor: Math.max(0, gross - refunded - minor(record?.agreedPrice?.amount ?? booking.totalPrice?.amount)) };
+  return { grossCollectedMinor: gross, refundedMinor: refunded, confirmedRefundMinor: (record?.refunds || []).filter(r => r.status === "CONFIRMED" || r.status === "SENT").reduce((n,r) => n + r.amountMinor, 0), approvedRefundMinor: (record?.refunds || []).filter(r => r.status === "APPROVED").reduce((n,r) => n + r.amountMinor, 0), netCollectedMinor: gross - refunded, refundDueMinor: Math.max(0, gross - refunded - minor(record?.agreedPrice?.amount ?? booking.totalPrice?.amount)) };
 }
 function venueMoney(bookings, refunds = [], manualBookings = []) {
   const rows = new Map();
@@ -174,15 +174,21 @@ function venueMoneyBreakdown(bookings = [], refunds = [], manualBookings = [], o
     const record = opsByBookingId.get(String(b._id || b.bookingId));
     const m = b.manualFinance || manualMoney(b, record);
     r.manualBookingsReceived += m.grossCollectedMinor;
-    r.rescheduleRefundsSent += m.refundedMinor;
-    r.rescheduleRefundsConfirmed += m.confirmedRefundMinor || 0;
+    const isCancelOnly = b.status === "CANCELLED" && !record?.rescheduleAdjustment;
+    if (isCancelOnly) {
+      r.cancellationRefundsSent += m.refundedMinor;
+      r.cancellationRefundsConfirmed += m.confirmedRefundMinor || 0;
+    } else {
+      r.rescheduleRefundsSent += m.refundedMinor;
+      r.rescheduleRefundsConfirmed += m.confirmedRefundMinor || 0;
+    }
     if (b.status !== "CANCELLED") {
       const targetTotal = minor(record?.agreedPrice?.amount ?? b.totalPrice?.amount);
       const balanceDue = Math.max(0, targetTotal - m.netCollectedMinor);
       r.outstandingDirectBalance += balanceDue;
       r.rescheduleRefundsOwed += Math.max(m.approvedRefundMinor || 0, m.refundDueMinor || 0);
     } else {
-      r.rescheduleRefundsOwed += Math.max(0, m.netCollectedMinor);
+      r.cancellationRefundsOwed += Math.max(0, m.netCollectedMinor);
     }
   }
 

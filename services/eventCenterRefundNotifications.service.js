@@ -44,7 +44,7 @@ async function deliverNotice(notice, token) {
     await Outbox.updateOne(filter, { $set: { inAppSentAt: new Date() } });
   }
   const category = TYPE_CONFIG[notice.type]?.category || NOTIFICATION_CATEGORIES.SYSTEM;
-  const enabled = channel => (!notice.channels || notice.channels.includes(channel)) && require("./notification").isChannelEnabled(user.notificationPreferences, category, channel);
+  const enabled = channel => (!notice.channels || notice.channels.includes(channel)) && require("../constants/notificationTypes").isChannelEnabled(user.notificationPreferences, category, channel, notice.type);
   let pushFailure = false;
   if (!notice.pushSentAt) {
     if (enabled("push")) for (const tokenValue of [...new Set((user.pushTokens || []).map(t => t.token))]) {

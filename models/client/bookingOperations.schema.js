@@ -12,8 +12,9 @@ const schema = new mongoose.Schema({
     _id: false, id: String, amountMinor: Number, reason: String,
     settlement: { id: String, method: String, preparedAt: Date, bankDetails: { accountName: String, accountNumber: String, bankCode: String, bankName: String } },
     receipt: { publicId: String, format: String, uploadedAt: Date, settlementId: String },
-    status: { type: String, enum: ["APPROVED", "SENT", "CONFIRMED"] }, approvedAt: Date, sentAt: Date, confirmedAt: Date,
-    approvedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" }, confirmedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" }, confirmationEvidence: String
+    status: { type: String, enum: ["APPROVED", "SENT", "CONFIRMED", "CANCELLED"] }, approvedAt: Date, sentAt: Date, confirmedAt: Date,
+    approvedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" }, confirmedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" }, confirmationEvidence: String,
+    cancelledAt: Date, cancelledBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" }, cancellationReason: String
   }],
   bookingSnapshot: mongoose.Schema.Types.Mixed,
   openingPaidMinor: { type: Number, default: 0 },

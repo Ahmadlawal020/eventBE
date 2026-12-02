@@ -117,7 +117,7 @@ exports.public = handle(async (req, res) => {
   };
   const [reviews, totals] = await Promise.all([
     Review.find(filter)
-      .select("authorName rating reviewText createdAt")
+      .select("author authorName rating reviewText createdAt")
       .sort({ createdAt: -1 })
       .limit(50)
       .lean(),
@@ -132,9 +132,34 @@ exports.public = handle(async (req, res) => {
       },
     ]),
   ]);
+
+  const authorIds = [...new Set(reviews.map((r) => r.author).filter(Boolean))];
+  const authors = authorIds.length
+    ? await User.find({ _id: { $in: authorIds } })
+        .select("residentialAddress privacyPreferences")
+        .lean()
+    : [];
+  const authorMap = new Map(authors.map((u) => [String(u._id), u]));
+
+  const serializedReviews = reviews.map(({ author, ...rest }) => {
+    const authorDoc = author ? authorMap.get(String(author)) : null;
+    const showLoc = authorDoc?.privacyPreferences?.showLocationOnReviews !== false;
+    const showType = authorDoc?.privacyPreferences?.showEventTypeOnReviews !== false;
+    const locParts = showLoc
+      ? [authorDoc?.residentialAddress?.city, authorDoc?.residentialAddress?.country]
+          .map((v) => (typeof v === "string" ? v.trim() : ""))
+          .filter(Boolean)
+      : [];
+    return {
+      ...rest,
+      authorLocation: locParts.length > 0 ? locParts.join(", ") : null,
+      bookingContext: showType ? "Venue booking" : null,
+    };
+  });
+
   res.json({
     data: {
-      reviews,
+      reviews: serializedReviews,
       count: totals[0]?.count || 0,
       average: totals[0]?.average || null,
     },

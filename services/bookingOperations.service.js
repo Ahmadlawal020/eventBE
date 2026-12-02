@@ -36,6 +36,7 @@ function paymentSummary(booking, record = {}) {
 function applyOperation(booking, record, payload, actor, now = new Date()) {
   const next = JSON.parse(JSON.stringify(record));
   next.payments ||= []; next.refunds ||= []; next.handovers ||= []; next.audit ||= [];
+  const isManualBooking = booking.bookingType === "MANUAL" || String(booking._id || booking.bookingId || "").startsWith("manual-");
   const reason = typeof payload.reason === "string" ? payload.reason.trim().slice(0, 500) : "";
   if (payload.action === "DETAILS") {
     const fields = { eventPurpose: 200, seating: 500, clientRequests: 2000, privateNotes: 4000 };
@@ -62,10 +63,11 @@ function applyOperation(booking, record, payload, actor, now = new Date()) {
   } else if (payload.action === "REFUND_CONFIRM") {
     const refund = next.refunds.find(r => r.id === payload.refundId);
     if (!refund || refund.status === "APPROVED") fail(409, "Record the payment before confirming receipt.");
+    if (refund.status === "CANCELLED") fail(409, "This refund was cancelled.");
     if (refund.status === "CONFIRMED") return record;
-    if (record.customerId && String(record.customerId) !== String(actor)) fail(403, "The linked customer must confirm receipt in their account.");
-    if (!record.customerId && !reason) fail(400, "Record the customer's receipt acknowledgement or receipt reference.");
-    Object.assign(refund, { status: "CONFIRMED", confirmedAt: now, confirmedBy: actor, confirmationEvidence: reason || "Customer confirmed in their account" });
+    if (!isManualBooking && record.customerId && String(record.customerId) !== String(actor)) fail(403, "The linked customer must confirm receipt in their account.");
+    if (!isManualBooking && !record.customerId && !reason) fail(400, "Record the customer's receipt acknowledgement or receipt reference.");
+    Object.assign(refund, { status: "CONFIRMED", confirmedAt: now, confirmedBy: actor, confirmationEvidence: reason || (isManualBooking ? "Recorded directly for manual booking" : "Customer confirmed in their account") });
   } else if (payload.action === "PAYMENT") {
     const { kind, id, method } = payload;
     if (typeof id !== "string" || !/^[a-zA-Z0-9-]{8,100}$/.test(id)) fail(400, "A payment reference key is required.");
@@ -88,7 +90,17 @@ function applyOperation(booking, record, payload, actor, now = new Date()) {
       const refund = next.refunds.find(r => r.id === payload.refundId);
       if (!refund || refund.status !== "APPROVED" || refund.amountMinor !== amountMinor) fail(409, "Approve this refund installment before recording it as sent.");
       if (!refund.settlement?.id || refund.settlement.method !== resolvedMethod || !refund.receipt?.publicId || refund.receipt.settlementId !== refund.settlement.id) fail(409, "Prepare the refund account and upload proof of this payment before marking it sent.");
-      Object.assign(refund, { status: "SENT", sentAt: now });
+      if (isManualBooking) {
+        Object.assign(refund, {
+          status: "CONFIRMED",
+          sentAt: now,
+          confirmedAt: now,
+          confirmedBy: actor,
+          confirmationEvidence: "Recorded directly for manual booking",
+        });
+      } else {
+        Object.assign(refund, { status: "SENT", sentAt: now });
+      }
     }
     const cleanReceipt = payload.receipt && typeof payload.receipt === "object"
       ? {
@@ -253,15 +265,18 @@ async function saveOperation(venueId, booking, payload, actor) {
       const formattedAmount = payload.amount != null
         ? `${currency} ${Number(payload.amount).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
         : "";
-      const customerScreen = booking.bookingType === "MANUAL" ? "ManualVenueBooking" : "TicketDetails";
+      const isManualBooking = booking.bookingType === "MANUAL" || String(booking._id || booking.bookingId || "").startsWith("manual-");
+      const customerScreen = isManualBooking ? "ManualVenueBooking" : "TicketDetails";
       const notices = [];
       if (payload.action === "REFUND_APPROVE" && customerRecipient) {
         notices.push({
           key: `manual-finance:${record._id}:${saved.revision}:${customerRecipient}`,
           recipient: customerRecipient,
           type: "SYSTEM",
-          title: "Reschedule refund approved",
-          message: `${venueLabel}: a refund of ${formattedAmount} was approved. Open your ticket to share your bank details if you haven't already.`,
+          title: isManualBooking ? "Refund approved" : "Reschedule refund approved",
+          message: isManualBooking
+            ? `${venueLabel}: a refund of ${formattedAmount} has been approved for your booking.`
+            : `${venueLabel}: a refund of ${formattedAmount} was approved. Open your ticket to share your bank details if you haven't already.`,
           data: { screen: customerScreen, ticketId: String(booking._id), venueId: String(venueId), bookingId: String(booking._id) },
         });
       } else if (payload.action === "PAYMENT" && payload.kind === "REFUND" && customerRecipient) {
@@ -269,8 +284,10 @@ async function saveOperation(venueId, booking, payload, actor) {
           key: `manual-finance:${record._id}:${saved.revision}:${customerRecipient}`,
           recipient: customerRecipient,
           type: "SYSTEM",
-          title: "Refund marked as sent",
-          message: `${venueLabel}: your refund of ${formattedAmount} was marked as sent. Open your ticket to check payment proof and confirm receipt.`,
+          title: isManualBooking ? "Refund recorded" : "Refund marked as sent",
+          message: isManualBooking
+            ? `${venueLabel}: a refund of ${formattedAmount} has been recorded for your booking.`
+            : `${venueLabel}: your refund of ${formattedAmount} was marked as sent. Open your ticket to check payment proof and confirm receipt.`,
           data: { screen: customerScreen, ticketId: String(booking._id), venueId: String(venueId), bookingId: String(booking._id) },
         });
       } else if (payload.action === "PAYMENT" && payload.kind === "PAYMENT" && customerRecipient) {

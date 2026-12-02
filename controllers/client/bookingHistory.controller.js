@@ -539,8 +539,10 @@ const generateBookingInvoicePDF = async (req, res) => {
       },
       req,
     }).catch(() => {});
+    const primaryVenueName = booking?.venueSnapshot?.venueName || venueDoc?.venueName || booking?.eventCenter?.venueName || "venue";
+    const safeVenueSlug = String(primaryVenueName).toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40) || "venue";
     res.setHeader("Content-Type", "application/pdf");
-    res.setHeader("Content-Disposition", `attachment; filename="munasaba_invoice_${safeRef}.pdf"`);
+    res.setHeader("Content-Disposition", `attachment; filename="${safeVenueSlug}_invoice_${safeRef}.pdf"`);
     res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
     res.send(pdfBuffer);
   } catch (err) {

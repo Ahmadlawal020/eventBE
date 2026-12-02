@@ -32,7 +32,22 @@ async function adjustedRefund(booking, session = null) {
   if (booking.rescheduleCheckoutId) throw fail("Finish or check the pending reschedule payment before cancelling.", 409);
   const record = await require("../models/client/bookingOperations.schema").findById(`${booking.eventCenter}:${booking._id}`).session(session).lean();
   if (!record?.rescheduleAdjustment) return refundAmount(booking);
-  if ((record.refunds || []).some(r => r.status !== "CONFIRMED")) throw fail("Complete the outstanding reschedule refund before cancelling.", 409);
+  const blocking = (record.refunds || []).filter(
+    (r) =>
+      r.status === "SENT" ||
+      (r.status === "APPROVED" && (r.settlement?.id || r.receipt?.uploadedAt)),
+  );
+  if (blocking.length > 0) {
+    const hasSentOrProof = blocking.some(
+      (r) => r.status === "SENT" || r.receipt?.uploadedAt,
+    );
+    throw fail(
+      hasSentOrProof
+        ? "Complete the outstanding reschedule refund before cancelling."
+        : "Finish or cancel the prepared reschedule refund before cancelling.",
+      409,
+    );
+  }
   const adjustment = (record.payments || []).reduce((sum, p) => sum + (p.kind === "PAYMENT" ? p.amountMinor - (p.platformFeeMinor || 0) : p.kind === "REFUND" ? -p.amountMinor : 0), 0);
   return Math.max(0, refundAmount(booking) + adjustment);
 }
@@ -110,6 +125,31 @@ async function cancel(id, { actor, guest = false, reason = "", expectedRefundMin
       explicitRole: adminOverride ? "ADMIN" : guest ? "GUEST" : null,
       session,
     });
+    const opsRecord = await require("../models/client/bookingOperations.schema").findById(`${venue._id}:${booking._id}`).session(session);
+    if (opsRecord) {
+      const unprepared = (opsRecord.refunds || []).filter(
+        (r) => r.status === "APPROVED" && !r.settlement?.id && !r.receipt?.uploadedAt,
+      );
+      if (unprepared.length > 0) {
+        for (const r of unprepared) {
+          r.status = "CANCELLED";
+          r.cancelledAt = now;
+          r.cancelledBy = actor;
+          r.cancellationReason = "Superseded by booking cancellation";
+        }
+        opsRecord.revision = (opsRecord.revision || 0) + 1;
+        opsRecord.audit = opsRecord.audit || [];
+        opsRecord.audit.push({
+          action: "REFUND_CANCELLED",
+          actor,
+          actorRole: actorCtx.actorRole,
+          actorSnapshot: actorCtx.actorSnapshot,
+          at: now,
+          reason: "Superseded by booking cancellation",
+        });
+        await opsRecord.save({ session });
+      }
+    }
     await require("../models/client/bookingHistory.schema").create([{
       eventCenter: venue._id, ticket: id, bookingId: String(id), bookingType: "PLATFORM",
       bookingUnit: booking.bookingUnit, action: "CANCELLED", performedBy: actor,

@@ -47,12 +47,20 @@ async function resumeVenueCheckout(id, gateway, Booking = require("../models/cli
     // Older attempts lack an immutable split destination and cannot safely be initialized again.
     if (!booking.checkoutSnapshotVersion) return response(booking, true);
     await Booking.updateOne({ _id: id, checkoutToken: token }, { $set: { checkoutAttemptedAt: new Date() } });
+    const primaryVenueName = booking.venueSnapshot?.venueName || booking.eventCenter?.venueName || "";
     const payment = await gateway.initializePayment({ email: booking.guestDetails.email, amount: booking.totalPrice.amount,
       currency: booking.totalPrice.currency, reference: booking.paymentReference,
       subaccount: booking.bookingMode === "REVIEW" ? undefined : booking.checkoutSubaccount,
       transactionCharge: booking.bookingMode === "REVIEW" ? undefined : Math.round(booking.platformFeeAmount * 100),
       metadata: { type: "EVENT_CENTER", eventCenterId: String(booking.eventCenter), organiserId: String(booking.organiser),
-        buyerId: String(booking.buyer), bookingMode: booking.bookingMode },
+        buyerId: String(booking.buyer), bookingMode: booking.bookingMode,
+        ...(primaryVenueName ? {
+          venueName: primaryVenueName,
+          custom_fields: [
+            { display_name: "Event Center", variable_name: "event_center", value: primaryVenueName },
+            { display_name: "Platform", variable_name: "platform", value: "Munasaba" },
+          ],
+        } : {}) },
     });
     if (!payment.access_code || !payment.authorization_url) return response(booking, true);
     const saved = await Booking.findOneAndUpdate({ _id: id, checkoutToken: token, status: "ACTIVE", paymentStatus: "PENDING", reservationExpiresAt: { $gt: new Date() } },

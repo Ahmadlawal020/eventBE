@@ -31,6 +31,40 @@ async function runNotificationChecks() {
     for await (const ticket of cursor) { await queue(event._id, ticket.owner, "EVENT_REMINDER_24H", "Upcoming event", `${event.title} starts within 24 hours. Open your ticket for its schedule.`, { screen: "Tickets", eventId: String(event._id) }, event.occurrence || 0); processed++; }
   }
   await upcoming.commit();
+  const upcoming2h = await page(
+    "event-reminders-2h",
+    Event,
+    { status: "LISTED", "schedule.from": { $gt: now, $lte: new Date(+now + 2 * 3600000) } },
+    "title schedule venueName occurrence"
+  );
+  for (const event of upcoming2h.rows) {
+    const cursor = Ticket.find({
+      eventId: event._id,
+      status: "UNREDEEMED",
+      occurrence: event.occurrence || 0,
+      refundHold: { $ne: true },
+    }).select("owner").lean().cursor();
+    for await (const ticket of cursor) {
+      const had24h = await Notice.exists({
+        recipient: ticket.owner,
+        type: "EVENT_REMINDER_24H",
+        $or: [{ referenceId: event._id }, { "data.eventId": String(event._id) }],
+      });
+      if (had24h) {
+        await queue(
+          event._id,
+          ticket.owner,
+          "EVENT_REMINDER_2H",
+          "Event starting soon",
+          `${event.title} starts within 2 hours. Have your ticket ready for entry.`,
+          { screen: "Tickets", eventId: String(event._id) },
+          event.occurrence || 0
+        );
+        processed++;
+      }
+    }
+  }
+  await upcoming2h.commit();
   const review = await page("review-reminders", Booking, { status: "PENDING_REVIEW", reviewDeadline: { $gt: now, $lte: new Date(+now + 6 * 3600000) } }, "organiser eventCenter reviewDeadline", ["eventCenter", "coOrganisers"]);
   for (const booking of review.rows) {
     const deadlineText = new Intl.DateTimeFormat("en-GB", {

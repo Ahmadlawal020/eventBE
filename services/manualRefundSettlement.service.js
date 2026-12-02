@@ -19,6 +19,7 @@ async function access(venueId, bookingId, actor, session = null) {
 function publicDetails({record,customer,manager,booking}) {
   return { payments: record.rescheduleAdjustment ? (record.payments || []).filter(p => ["PAYMENT", "REFUND"].includes(p.kind)).map(p => ({ id: p.id, kind: p.kind, amountMinor: p.amountMinor, reference: p.reference, at: p.at })) : undefined, summary: booking && !(booking.status === "CANCELLED" && !String(record.bookingId).startsWith("manual-")) ? require("./bookingOperations.service").paymentSummary(booking, record.toObject ? record.toObject() : record) : undefined, revision: record.revision, customer, canManage: manager, linked: Boolean(record.customerId), account: record.refundAccount,
     refunds: record.refunds.map(f => ({ id:f.id, amountMinor:f.amountMinor, reason:f.reason, status:f.status, sentAt:f.sentAt, confirmedAt:f.confirmedAt,
+      cancelledAt:f.cancelledAt, cancellationReason:f.cancellationReason,
       settlement:f.settlement, receipt:f.receipt?.uploadedAt ? {uploadedAt:f.receipt.uploadedAt} : undefined })) };
 }
 function target(record,id) { const f=record.refunds.find(f=>f.id===id); if(!f)throw fail(404,"Refund installment not found.");return f; }
@@ -78,17 +79,21 @@ async function commit(context,action,actor,session,reason) {
 }
 async function update(venueId,bookingId,actor,payload) {
   return mongoose.connection.transaction(async session=>{
-    const context=await access(venueId,bookingId,actor,session),{record,manager,customer}=context;
+    const context=await access(venueId,bookingId,actor,session),{record,manager,customer,booking}=context;
+    const isCancelledPlatform = !String(bookingId).startsWith("manual-") && booking?.status === "CANCELLED";
     if(record.revision!==payload.expectedRevision)throw fail(409,"Refund details changed. Refresh and try again.");
+    let auditReason = String(payload.reason || "").slice(0,500);
     if(payload.action==="BANK_DETAILS") {
-      if(record.customerId && !customer)throw fail(403,"The linked customer must supply their own bank details.");
-      if(record.refunds.some(f=>f.settlement?.id && f.status!=="CONFIRMED"))throw fail(409,"Bank details are locked for an outstanding payment. Ask the organiser to release an unpaid preparation before correcting them.");
+      if(isCancelledPlatform && !record.refunds.some(f => f.status === "APPROVED" || f.status === "SENT")) throw fail(409, "This booking has been cancelled. Submit bank details in your cancellation refund instead.");
+      if(!String(bookingId).startsWith("manual-") && record.customerId && !customer)throw fail(403,"The linked customer must supply their own bank details.");
+      if(record.refunds.some(f=>f.settlement?.id && (String(bookingId).startsWith("manual-") ? f.status==="APPROVED" : !["CONFIRMED","CANCELLED"].includes(f.status))))throw fail(409,"Bank details are locked for an outstanding payment. Ask the organiser to release an unpaid preparation before correcting them.");
       record.refundAccount={...normalizeRefundBankDetails(payload),updatedBy:actor,updatedAt:new Date()};
     } else {
       if(!manager)throw fail(403,"Finance access is required to prepare a refund.");
       const f=target(record,payload.refundId);
-      if(f.status!=="APPROVED")throw fail(409,"This refund has already been sent.");
+      if(f.status!=="APPROVED")throw fail(409,f.status==="CANCELLED"?"This refund has already been cancelled.":"This refund has already been sent.");
       if(payload.action==="PREPARE") {
+        if(isCancelledPlatform) throw fail(409, "This booking has been cancelled. Use the cancellation refund workflow instead.");
         if(!["BANK_TRANSFER","CASH","POS","OTHER"].includes(payload.method))throw fail(400,"Choose the refund payment method.");
         if(f.settlement?.id)throw fail(409,"This refund is already prepared. Use its locked details.");
         const bankDetails=payload.method==="BANK_TRANSFER"?normalizeRefundBankDetails(record.refundAccount?.toObject() || {}):undefined;
@@ -96,9 +101,19 @@ async function update(venueId,bookingId,actor,payload) {
       } else if(payload.action==="RELEASE_PREPARATION") {
         if(!f.settlement?.id || f.receipt?.uploadedAt || payload.confirmNoPayment!==true || typeof payload.reason!=="string" || !payload.reason.trim())throw fail(409,"Only an unpaid preparation without proof can be released. Confirm no money was sent and record a reason.");
         f.settlement=undefined;
+      } else if(payload.action==="CANCEL_REFUND") {
+        if(f.receipt?.uploadedAt || payload.confirmNoPayment!==true)throw fail(409,"Only an unpaid refund without proof can be cancelled. Confirm no money was sent.");
+        if(f.settlement?.id && (typeof payload.reason!=="string" || !payload.reason.trim()))throw fail(409,"Record a reason confirming no money was sent before cancelling a prepared refund.");
+        const cancelReason=typeof payload.reason==="string" && payload.reason.trim() ? payload.reason.trim().slice(0,500) : "Unpaid refund approval cancelled";
+        f.status="CANCELLED";
+        f.settlement=undefined;
+        f.cancelledAt=new Date();
+        f.cancelledBy=actor;
+        f.cancellationReason=cancelReason;
+        auditReason=cancelReason;
       } else throw fail(400,"Unknown refund action.");
     }
-    await commit(context,payload.action,actor,session,String(payload.reason || "").slice(0,500));
+    await commit(context,payload.action,actor,session,auditReason);
     return publicDetails(context);
   });
 }

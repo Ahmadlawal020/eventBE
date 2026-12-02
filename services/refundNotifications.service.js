@@ -4,7 +4,7 @@ const Notification = require("../models/client/notification.schema");
 const User = require("../models/client/user.schema");
 const { sendEmail } = require("./email.service");
 const { generalNotificationTemplate } = require("./notification/emailTemplates");
-const { TYPE_CONFIG, NOTIFICATION_CATEGORIES, resolveNotificationRole } = require("../constants/notificationTypes");
+const { TYPE_CONFIG, NOTIFICATION_CATEGORIES, isChannelEnabled, resolveNotificationRole } = require("../constants/notificationTypes");
 
 async function queueNotices(notices, session) {
   if (!notices.length) return;
@@ -28,7 +28,7 @@ function cancellationNotices(event, recipients) {
 // Each channel is persisted separately. Retrying email cannot duplicate the in-app notice.
 async function deliverNotice(notice, token) {
   const filter = { _id: notice._id, lockToken: token };
-  const user = await User.findById(notice.recipient).select("firstName email").lean();
+  const user = await User.findById(notice.recipient).select("firstName email pushTokens notificationPreferences").lean();
   if (!user) throw Object.assign(new Error("Notification recipient no longer exists"), { permanent: true });
   const targetRole = resolveNotificationRole({
     type: notice.type,
@@ -36,17 +36,50 @@ async function deliverNotice(notice, token) {
     data: notice.data,
     targetRole: notice.targetRole,
   });
+  const category = TYPE_CONFIG[notice.type]?.category || NOTIFICATION_CATEGORIES.SYSTEM;
+  const priority = TYPE_CONFIG[notice.type]?.priority || "urgent";
+  const configuredChannels = notice.channels || TYPE_CONFIG[notice.type]?.defaultChannels || ["in_app", "push", "email"];
+  const enabled = channel => configuredChannels.includes(channel) && isChannelEnabled(user.notificationPreferences, category, channel, notice.type);
   if (!notice.inAppSentAt) {
     await Notification.updateOne({ _id: notice._id }, { $setOnInsert: {
       recipient: notice.recipient, sender: notice.sender, type: notice.type,
-      category: TYPE_CONFIG[notice.type]?.category || NOTIFICATION_CATEGORIES.SYSTEM,
+      category,
       targetRole,
-      title: notice.title, message: notice.message, priority: "urgent",
+      title: notice.title, message: notice.message, priority,
       data: { ...notice.data, type: notice.type, ...(targetRole ? { targetRole } : {}) },
     } }, { upsert: true, runValidators: true });
     await Outbox.updateOne(filter, { $set: { inAppSentAt: new Date() } });
   }
-  if (!notice.emailSentAt) {
+  let pushFailure = false;
+  if (!notice.pushSentAt) {
+    const uniqueTokens = [...new Set((user.pushTokens || []).map(t => t.token).filter(Boolean))];
+    if (enabled("push") && uniqueTokens.length > 0) {
+      const { sendPushNotifications } = require("./notification/push.service");
+      for (const tokenValue of uniqueTokens) {
+        const tokenHash = require("crypto").createHash("sha256").update(tokenValue).digest("hex");
+        if (notice.pushDelivered?.includes(tokenHash)) continue;
+        const result = await sendPushNotifications({
+          tokens: [tokenValue],
+          title: notice.title,
+          body: notice.message,
+          data: { ...notice.data, type: notice.type, ...(targetRole ? { targetRole } : {}), notificationId: String(notice._id) },
+        });
+        if (result.invalidTokens?.includes(tokenValue)) {
+          await User.updateOne({ _id: notice.recipient }, { $pull: { pushTokens: { token: tokenValue } } });
+        }
+        if (result.successCount || result.invalidTokens?.includes(tokenValue)) {
+          await Outbox.updateOne(filter, { $addToSet: { pushDelivered: tokenHash } });
+        } else {
+          pushFailure = true;
+        }
+      }
+    }
+    if (!pushFailure) await Outbox.updateOne(filter, { $set: { pushSentAt: new Date() } });
+  }
+  if (!notice.emailSentAt && !enabled("email")) {
+    await Outbox.updateOne(filter, { $set: { emailSentAt: new Date() } });
+  }
+  if (!notice.emailSentAt && enabled("email")) {
     if (!user.email) throw Object.assign(new Error("Notification recipient has no email address"), { permanent: true });
     const result = await sendEmail({
       to: user.email, subject: notice.title,
@@ -61,6 +94,7 @@ async function deliverNotice(notice, token) {
     if (!result?.id) throw new Error("Email provider is not configured or did not accept the email");
     await Outbox.updateOne(filter, { $set: { emailSentAt: new Date() } });
   }
+  if (pushFailure) throw new Error("Push delivery needs retry");
   await Outbox.updateOne(filter, { $set: { completedAt: new Date(), lastError: null, lockedUntil: new Date(0) } });
 }
 

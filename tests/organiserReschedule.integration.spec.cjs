@@ -100,7 +100,25 @@ test('organiser reschedules retain duration and reconcile new prices without rew
    const record = await operations.getRecord(f.venueId, b);
    assert.equal(operations.paymentSummary(b, record).refundDueMinor, 4000);
    await operations.saveOperation(f.venueId, b, { action: 'REFUND_APPROVE', id: 'refund-test-123', amount: 40, reason: 'Lower price after rescheduling', expectedRevision: record.revision }, f.actor);
-   if (!manual) await assert.rejects(require('../services/venueCancellation.service').adjustedRefund(b), /outstanding/);
+   if (!manual) {
+    const cancellationService = require('../services/venueCancellation.service');
+    assert.equal(await cancellationService.adjustedRefund(b), 10000);
+    await Operations.updateOne({ _id: record._id }, { $set: { 'refunds.0.settlement': { id: 'prep-1', method: 'CASH' } } });
+    await assert.rejects(cancellationService.adjustedRefund(b), /Finish or cancel the prepared reschedule refund/);
+    await Operations.updateOne({ _id: record._id }, { $set: { 'refunds.0.receipt': { publicId: 'proof-1', settlementId: 'prep-1', uploadedAt: new Date() } } });
+    await assert.rejects(cancellationService.adjustedRefund(b), /Complete the outstanding reschedule refund/);
+    await Operations.updateOne({ _id: record._id }, { $unset: { 'refunds.0.settlement': 1, 'refunds.0.receipt': 1 } });
+    await cancellationService.cancel(f.id, { actor: f.actor, expectedRefundMinor: 10000, reason: 'Guest cancelled before reschedule refund' });
+    const cancelRefund = await require('../models/client/eventCenterRefund.schema').findOne({ bookingId: f.id }).lean();
+    assert.equal(cancelRefund.amountMinor, 10000);
+    const updatedRecord = await Operations.findById(record._id).lean();
+    assert.equal(updatedRecord.refunds[0].status, 'CANCELLED');
+    assert.equal(updatedRecord.refunds[0].cancellationReason, 'Superseded by booking cancellation');
+    const cancelAudit = (updatedRecord.audit || []).find(a => a.action === 'REFUND_CANCELLED');
+    assert.ok(cancelAudit);
+    assert.ok(cancelAudit.actorRole);
+    assert.ok(cancelAudit.actorSnapshot);
+   }
   });
   await t.test('platform refund requires proof and customer acknowledgement, then cancellation refunds only what remains', async () => {
    const f = await fixture(); await Venue.updateOne({ _id: f.venueId }, { $set: { 'basePrice.amount': 60 } });

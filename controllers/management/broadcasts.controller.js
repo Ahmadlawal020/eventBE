@@ -84,7 +84,12 @@ const dispatchBroadcast = async (req, res) => {
     const users = await User.find(query).select("_id").lean();
     record.recipientCount = users.length;
     await record.save();
-    const targetRole = targetGroup === "organisers" ? "organiser" : "user";
+    const targetRole =
+      targetGroup === "organisers"
+        ? "organiser"
+        : targetGroup === "staff"
+          ? "staff"
+          : "user";
     const result = await notifications.dispatchBulkNotifications({
       recipients: users.map((user) => user._id),
       sender: req.user.id,

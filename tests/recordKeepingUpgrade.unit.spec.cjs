@@ -287,7 +287,26 @@ test("venue CSV export respects finance redaction and PDF invoice never leaks pr
     opsRecord: ops,
   });
   assert.equal(invoicePdf.subarray(0, 5).toString("ascii"), "%PDF-");
-  assert.equal(invoicePdf.toString("latin1").includes("TOP-SECRET-INTERNAL-HOST-NOTE"), false);
+  const zlib = require("node:zlib");
+  const rawPdf = invoicePdf.toString("latin1");
+  const streams = [...rawPdf.matchAll(/stream\r?\n([\s\S]*?)\r?\nendstream/g)]
+    .map((m) => {
+      try {
+        return zlib.inflateSync(Buffer.from(m[1], "latin1")).toString("latin1");
+      } catch {
+        return m[1];
+      }
+    })
+    .join("\n");
+  const renderedLines = [...streams.matchAll(/\[([^\]]+)\]\s*TJ/g)].map((m) =>
+    [...m[1].matchAll(/<([0-9a-fA-F]+)>/g)]
+      .map((h) => Buffer.from(h[1], "hex").toString("latin1"))
+      .join(""),
+  );
+  const renderedText = renderedLines.join("\n");
+  assert.equal(renderedText.includes("TOP-SECRET-INTERNAL-HOST-NOTE"), false);
+  assert.equal(renderedLines[0], "Emerald Hall");
+  assert.ok(renderedText.includes("Facilitated via Munasaba"), "Platform attribution should appear in generated invoice PDF");
 });
 
 test("EventActivity audit entries cannot be modified or deleted and summarizeExpenses groups cleanly", async () => {

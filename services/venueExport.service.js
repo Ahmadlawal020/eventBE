@@ -173,22 +173,29 @@ function generateVenueInvoicePDF({
     const effectiveVenueName =
       snap?.venueName || venueName || booking.eventCenter?.venueName || "Event Center";
     const liveVenueName = venueName || booking.eventCenter?.venueName || "";
-    const displayVenueHeading =
-      snap?.venueName && liveVenueName && snap.venueName !== liveVenueName
-        ? `${snap.venueName} (currently listed as ${liveVenueName})`
-        : effectiveVenueName;
     const effectiveVenueAddress = snapshotAddress || venueAddress || "";
 
-    // Header
-    doc.fontSize(22).font("Helvetica-Bold").fillColor("#111111").text("Munasaba", 50, 50);
-    doc
-      .fontSize(10)
-      .font("Helvetica")
-      .fillColor("#6B7280")
-      .text(displayVenueHeading, 50, 76, { width: 260 });
-    if (effectiveVenueAddress) {
-      doc.fontSize(8.5).fillColor("#6B7280").text(effectiveVenueAddress, 50, 92, { width: 260 });
+    // Header (Event Center is primary; Munasaba is shown as facilitating platform)
+    doc.fontSize(20).font("Helvetica-Bold").fillColor("#111111").text(effectiveVenueName, 50, 50, { width: 255 });
+    let leftHeaderY = doc.y + 3;
+    if (snap?.venueName && liveVenueName && snap.venueName !== liveVenueName) {
+      doc
+        .fontSize(8.5)
+        .font("Helvetica")
+        .fillColor("#6B7280")
+        .text(`Currently listed as ${liveVenueName}`, 50, leftHeaderY, { width: 255 });
+      leftHeaderY = doc.y + 2;
     }
+    if (effectiveVenueAddress) {
+      doc.fontSize(9).font("Helvetica").fillColor("#4B5563").text(effectiveVenueAddress, 50, leftHeaderY, { width: 255 });
+      leftHeaderY = doc.y + 3;
+    }
+    doc
+      .fontSize(8)
+      .font("Helvetica")
+      .fillColor("#9CA3AF")
+      .text("Facilitated via Munasaba", 50, leftHeaderY, { width: 255 });
+    leftHeaderY = doc.y;
 
     doc
       .fontSize(15)
@@ -225,16 +232,19 @@ function generateVenueInvoicePDF({
         { width: 225, align: "right" },
       );
 
-    doc.moveTo(50, 122).lineTo(50 + pageWidth, 122).strokeColor("#E5E7EB").lineWidth(1).stroke();
+    const headerDividerY = Math.max(leftHeaderY + 12, 122);
+    doc.moveTo(50, headerDividerY).lineTo(50 + pageWidth, headerDividerY).strokeColor("#E5E7EB").lineWidth(1).stroke();
 
     // Bill To + Event Details
+    const sectionHeaderY = headerDividerY + 16;
+    const sectionBodyStartY = sectionHeaderY + 14;
     const guestName = booking.guestName || booking.guestDetails?.fullName || "Client";
     const guestEmail = booking.guestEmail || booking.guestDetails?.email || "";
     const guestPhone = booking.guestPhone || booking.guestDetails?.phoneNumber || "";
 
-    doc.fontSize(8.5).font("Helvetica-Bold").fillColor("#6B7280").text("BILLED TO", 50, 138);
-    doc.fontSize(11).font("Helvetica-Bold").fillColor("#111111").text(guestName, 50, 152);
-    let leftY = 168;
+    doc.fontSize(8.5).font("Helvetica-Bold").fillColor("#6B7280").text("BILLED TO", 50, sectionHeaderY);
+    doc.fontSize(11).font("Helvetica-Bold").fillColor("#111111").text(guestName, 50, sectionBodyStartY);
+    let leftY = sectionBodyStartY + 16;
     if (guestEmail) {
       doc.fontSize(9).font("Helvetica").fillColor("#4B5563").text(guestEmail, 50, leftY);
       leftY += 14;
@@ -244,15 +254,15 @@ function generateVenueInvoicePDF({
       leftY += 14;
     }
 
-    doc.fontSize(8.5).font("Helvetica-Bold").fillColor("#6B7280").text("EVENT DETAILS", 310, 138);
-    let rightY = 152;
+    doc.fontSize(8.5).font("Helvetica-Bold").fillColor("#6B7280").text("EVENT DETAILS", 310, sectionHeaderY);
+    let rightY = sectionBodyStartY;
     const isManual =
       booking.bookingType === "MANUAL" || String(booking.bookingId || booking._id).startsWith("manual-");
     doc
       .fontSize(9.5)
       .font("Helvetica")
       .fillColor("#111111")
-      .text(`Channel: ${isManual ? "Direct / Manual Booking" : "Munasaba Online"}`, 310, rightY);
+      .text(`Channel: ${isManual ? "Direct / Walk-In Booking" : "Online Booking (via Munasaba)"}`, 310, rightY);
     rightY += 14;
     if (opsRecord?.eventPurpose) {
       doc.text(`Purpose: ${opsRecord.eventPurpose}`, 310, rightY, { width: 235 });
@@ -417,7 +427,7 @@ function generateVenueInvoicePDF({
       .font("Helvetica")
       .fillColor("#6B7280")
       .text(
-        "Powered by Munasaba • Official Venue Booking Statement. Contact the venue host for scheduling or refund inquiries.",
+        `Facilitated via Munasaba • Official Venue Booking Statement. Contact ${effectiveVenueName} for scheduling or refund inquiries.`,
         50,
         footerY,
         { width: pageWidth, align: "center" },

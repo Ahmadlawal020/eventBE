@@ -7,30 +7,9 @@ const {
   NOTIFICATION_CATEGORIES,
   NOTIFICATION_TYPES,
   TYPE_CONFIG,
-  CATEGORY_TO_PREFERENCE_KEY,
+  isChannelEnabled,
   resolveNotificationRole,
 } = require("../../constants/notificationTypes");
-
-/**
- * Checks if a user has enabled a specific channel for a notification category.
- */
-const isChannelEnabled = (preferences = {}, category, channel) => {
-  if (!preferences) return true;
-
-  const channels = preferences.channels || {};
-  const categories = preferences.categories || {};
-
-  if (channel === "push" && channels.push === false) return false;
-  if (channel === "email" && channels.email === false) return false;
-  if (channel === "sms" && channels.sms === false) return false;
-
-  const prefKey = CATEGORY_TO_PREFERENCE_KEY[category];
-  if (prefKey && categories[prefKey] === false) {
-    return false;
-  }
-
-  return true;
-};
 
 /**
  * Dispatches a notification across enabled channels (In-App, Push, Email).
@@ -126,7 +105,7 @@ const dispatchNotification = async ({
 
     // 3. Push Notification (Asynchronous / Non-blocking)
     if (configuredChannels.includes("push")) {
-      const pushEnabled = isChannelEnabled(prefs, category, "push");
+      const pushEnabled = isChannelEnabled(prefs, category, "push", type);
       const pushTokens = (recipientUser.pushTokens || []).map((t) => t.token);
 
       if (pushEnabled && pushTokens.length > 0) {
@@ -181,7 +160,7 @@ const dispatchNotification = async ({
 
     // 4. Email Notification
     if (configuredChannels.includes("email") && recipientUser.email) {
-      const emailEnabled = isChannelEnabled(prefs, category, "email");
+      const emailEnabled = isChannelEnabled(prefs, category, "email", type);
       if (emailEnabled) {
         try {
           const emailSubject = email?.subject || title;
@@ -282,12 +261,12 @@ const dispatchBulkNotifications = async ({
       });
     }
 
-    if (configuredChannels.includes("push") && isChannelEnabled(prefs, category, "push")) {
+    if (configuredChannels.includes("push") && isChannelEnabled(prefs, category, "push", type)) {
       const userTokens = (user.pushTokens || []).map((t) => t.token);
       pushTokensToSend.push(...userTokens);
     }
     if (configuredChannels.includes("email") && user.email &&
-      (type === NOTIFICATION_TYPES.EVENT_CANCELLED || isChannelEnabled(prefs, category, "email"))) {
+      isChannelEnabled(prefs, category, "email", type)) {
       emailRecipients.push(user);
     }
   }
@@ -316,8 +295,8 @@ const dispatchBulkNotifications = async ({
       pushCount = pushResult.successCount;
       if (pushResult.invalidTokens?.length > 0) {
         await User.updateMany(
-          { pushTokens: { $in: pushResult.invalidTokens } },
-          { $pull: { pushTokens: { $in: pushResult.invalidTokens } } },
+          { "pushTokens.token": { $in: pushResult.invalidTokens } },
+          { $pull: { pushTokens: { token: { $in: pushResult.invalidTokens } } } },
         ).catch(() => {});
       }
     } catch (pushErr) {

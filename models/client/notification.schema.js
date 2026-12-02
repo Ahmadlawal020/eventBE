@@ -94,7 +94,7 @@ const notificationSchema = new mongoose.Schema(
     },
     targetRole: {
       type: String,
-      enum: ["user", "organiser", null],
+      enum: ["user", "organiser", "staff", null],
       default: null,
       index: true,
     },

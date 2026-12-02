@@ -16,10 +16,63 @@ const {
 const normalizeRole = (role) => {
   if (typeof role !== "string") return null;
   const value = role.trim().toLowerCase();
-  if (value === NOTIFICATION_ROLES.USER || value === NOTIFICATION_ROLES.ORGANISER) {
+  if (
+    value === NOTIFICATION_ROLES.USER ||
+    value === NOTIFICATION_ROLES.ORGANISER ||
+    value === NOTIFICATION_ROLES.STAFF
+  ) {
     return value;
   }
   return null;
+};
+
+const DEFAULT_PREFERENCES = {
+  channels: {
+    push: true,
+    email: true,
+    sms: false,
+  },
+  categories: {
+    bookings: true,
+    tickets: true,
+    teamAndInvites: true,
+    messages: true,
+    reminders: true,
+    offersAndPromotions: true,
+    newsAndUpdates: true,
+  },
+};
+
+const ALLOWED_CHANNEL_KEYS = ["push", "email", "sms"];
+const ALLOWED_CATEGORY_KEYS = [
+  "bookings",
+  "tickets",
+  "teamAndInvites",
+  "messages",
+  "reminders",
+  "offersAndPromotions",
+  "newsAndUpdates",
+];
+
+const getStaffConversationIds = async (userId) => {
+  const staffInvites = await StaffInvitation.find({
+    staff: userId,
+    status: "ACCEPTED",
+    permissions: { $in: ["CUSTOMER_CARE", "MANAGE_CUSTOMER_CARE", "ALL_ACCESS"] },
+  }).select("listings.listingId").lean();
+
+  const listingIds = new Set();
+  staffInvites.forEach((inv) =>
+    (inv.listings || []).forEach((l) => l?.listingId && listingIds.add(String(l.listingId)))
+  );
+
+  if (listingIds.size === 0) return [];
+
+  const conversations = await Conversation.find({
+    contextId: { $in: Array.from(listingIds) },
+  }).select("_id").lean();
+
+  return conversations.map((c) => c._id);
 };
 
 /**
@@ -67,6 +120,33 @@ const buildRoleFilter = async (userId, rawRole) => {
   const role = normalizeRole(rawRole);
   if (!role) return null;
 
+  if (role === NOTIFICATION_ROLES.STAFF) {
+    const staffConvIds = await getStaffConversationIds(userId);
+    const staffBranches = [
+      { type: "ANNOUNCEMENT", "data.targetGroup": "staff" },
+    ];
+    if (staffConvIds.length > 0) {
+      staffBranches.push({
+        type: "MESSAGE_RECEIVED",
+        $or: [
+          { referenceId: { $in: staffConvIds } },
+          { "data.conversationId": { $in: staffConvIds.map(String) } },
+        ],
+      });
+    }
+    return {
+      $or: [
+        { targetRole: NOTIFICATION_ROLES.STAFF },
+        { "data.targetRole": NOTIFICATION_ROLES.STAFF },
+        {
+          targetRole: { $nin: [NOTIFICATION_ROLES.USER, NOTIFICATION_ROLES.ORGANISER] },
+          "data.targetRole": { $nin: [NOTIFICATION_ROLES.USER, NOTIFICATION_ROLES.ORGANISER] },
+          $or: staffBranches,
+        },
+      ],
+    };
+  }
+
   const organiserConvIds = await getOrganiserConversationIds(userId);
   const legacyOrganiserBranches = [
     { "data.screen": { $in: ORGANISER_SCREENS } },
@@ -97,8 +177,8 @@ const buildRoleFilter = async (userId, rawRole) => {
         { targetRole: NOTIFICATION_ROLES.ORGANISER },
         { "data.targetRole": NOTIFICATION_ROLES.ORGANISER },
         {
-          targetRole: { $ne: NOTIFICATION_ROLES.USER },
-          "data.targetRole": { $ne: NOTIFICATION_ROLES.USER },
+          targetRole: { $nin: [NOTIFICATION_ROLES.USER, NOTIFICATION_ROLES.STAFF] },
+          "data.targetRole": { $nin: [NOTIFICATION_ROLES.USER, NOTIFICATION_ROLES.STAFF] },
           $or: legacyOrganiserBranches,
         },
       ],
@@ -110,9 +190,12 @@ const buildRoleFilter = async (userId, rawRole) => {
       { targetRole: NOTIFICATION_ROLES.USER },
       { "data.targetRole": NOTIFICATION_ROLES.USER },
       {
-        targetRole: { $ne: NOTIFICATION_ROLES.ORGANISER },
-        "data.targetRole": { $ne: NOTIFICATION_ROLES.ORGANISER },
-        $nor: legacyOrganiserBranches,
+        targetRole: { $nin: [NOTIFICATION_ROLES.ORGANISER, NOTIFICATION_ROLES.STAFF] },
+        "data.targetRole": { $nin: [NOTIFICATION_ROLES.ORGANISER, NOTIFICATION_ROLES.STAFF] },
+        $nor: [
+          ...legacyOrganiserBranches,
+          { type: "ANNOUNCEMENT", "data.targetGroup": "staff" },
+        ],
       },
     ],
   };
@@ -392,30 +475,13 @@ const getPreferences = async (req, res) => {
       return res.status(404).json({ success: false, message: "User not found" });
     }
 
-    const defaultPreferences = {
-      channels: {
-        push: true,
-        email: true,
-        sms: false,
-      },
-      categories: {
-        bookings: true,
-        tickets: true,
-        teamAndInvites: true,
-        messages: true,
-        reminders: true,
-        offersAndPromotions: true,
-        newsAndUpdates: true,
-      },
-    };
-
     const preferences = {
       channels: {
-        ...defaultPreferences.channels,
+        ...DEFAULT_PREFERENCES.channels,
         ...(user.notificationPreferences?.channels || {}),
       },
       categories: {
-        ...defaultPreferences.categories,
+        ...DEFAULT_PREFERENCES.categories,
         ...(user.notificationPreferences?.categories || {}),
       },
     };
@@ -447,26 +513,51 @@ const updatePreferences = async (req, res) => {
       user.notificationPreferences = {};
     }
 
-    if (channels && typeof channels === "object") {
-      user.notificationPreferences.channels = {
-        ...user.notificationPreferences.channels?.toObject?.() || user.notificationPreferences.channels || {},
-        ...channels,
-      };
+    if (channels && typeof channels === "object" && !Array.isArray(channels)) {
+      const currentChannels =
+        user.notificationPreferences.channels?.toObject?.() ||
+        user.notificationPreferences.channels ||
+        {};
+      const sanitizedChannels = { ...DEFAULT_PREFERENCES.channels, ...currentChannels };
+      for (const key of ALLOWED_CHANNEL_KEYS) {
+        if (typeof channels[key] === "boolean") {
+          sanitizedChannels[key] = channels[key];
+        }
+      }
+      user.notificationPreferences.channels = sanitizedChannels;
     }
 
-    if (categories && typeof categories === "object") {
-      user.notificationPreferences.categories = {
-        ...user.notificationPreferences.categories?.toObject?.() || user.notificationPreferences.categories || {},
-        ...categories,
-      };
+    if (categories && typeof categories === "object" && !Array.isArray(categories)) {
+      const currentCategories =
+        user.notificationPreferences.categories?.toObject?.() ||
+        user.notificationPreferences.categories ||
+        {};
+      const sanitizedCategories = { ...DEFAULT_PREFERENCES.categories, ...currentCategories };
+      for (const key of ALLOWED_CATEGORY_KEYS) {
+        if (typeof categories[key] === "boolean") {
+          sanitizedCategories[key] = categories[key];
+        }
+      }
+      user.notificationPreferences.categories = sanitizedCategories;
     }
 
     await user.save();
 
+    const normalized = {
+      channels: {
+        ...DEFAULT_PREFERENCES.channels,
+        ...(user.notificationPreferences.channels?.toObject?.() || user.notificationPreferences.channels || {}),
+      },
+      categories: {
+        ...DEFAULT_PREFERENCES.categories,
+        ...(user.notificationPreferences.categories?.toObject?.() || user.notificationPreferences.categories || {}),
+      },
+    };
+
     res.json({
       success: true,
       message: "Notification preferences updated successfully",
-      data: user.notificationPreferences,
+      data: normalized,
     });
   } catch (error) {
     console.error("[UPDATE PREFERENCES] ERROR:", error);
