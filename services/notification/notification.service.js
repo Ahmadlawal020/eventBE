@@ -121,7 +121,7 @@ const dispatchNotification = async ({
               referenceId: referenceId ? String(referenceId) : undefined,
               notificationId: inAppDoc ? String(inAppDoc._id) : undefined,
             },
-            priority: finalPriority === "urgent" ? "high" : "default",
+            priority: finalPriority === "urgent" || finalPriority === "high" ? "high" : "default",
           };
 
           const pushResult = await sendPushNotifications(pushPayload);
@@ -290,7 +290,7 @@ const dispatchBulkNotifications = async ({
         title,
         body: message,
         data: { ...data, type },
-        priority: priority === "urgent" ? "high" : "default",
+        priority: priority === "urgent" || priority === "high" ? "high" : "default",
       });
       pushCount = pushResult.successCount;
       if (pushResult.invalidTokens?.length > 0) {

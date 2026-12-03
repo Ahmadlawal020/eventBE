@@ -406,6 +406,11 @@ const registerPushToken = async (req, res) => {
       return res.status(404).json({ success: false, message: "User not found" });
     }
 
+    await User.updateMany(
+      { _id: { $ne: userId }, "pushTokens.token": token },
+      { $pull: { pushTokens: { token } } }
+    );
+
     // Check if token already exists on user profile
     const existingIndex = user.pushTokens.findIndex((t) => t.token === token);
 

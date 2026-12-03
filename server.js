@@ -1,6 +1,7 @@
 const app = require("./app");
 const mongoose = require("mongoose");
 const { logEvents } = require("./middleware/logger");
+const { startEmbeddedWorker } = require("./services/embeddedWorker.service");
 const PORT = process.env.PORT || 5001;
 
 // Validate critical environment variables at startup (fail-closed)
@@ -12,14 +13,27 @@ if (!process.env.ACCESS_TOKEN_SECRET || !process.env.REFRESH_TOKEN_SECRET) {
 }
 
 let server;
+let embeddedScheduler = null;
 let closing = false;
 
 const startHttpServer = () => {
   if (server) return;
   console.log("connected to MongoDB");
-  // Background work runs separately via npm run worker.
+  // Runs embedded background scheduler on single-service deployments when enabled.
   server = app.listen(PORT, () => {
     console.log(`Server running on port ${PORT}`);
+    startEmbeddedWorker()
+      .then((scheduler) => {
+        if (!scheduler) return;
+        if (!closing) {
+          embeddedScheduler = scheduler;
+        } else if (typeof scheduler.stop === "function") {
+          void scheduler.stop();
+        }
+      })
+      .catch((err) => {
+        console.error("[EMBEDDED WORKER]", err?.message || err);
+      });
   });
 };
 
@@ -64,13 +78,25 @@ const gracefulShutdown = (signal, exitCode = 0) => {
         process.exit(1);
       });
 
+  const stopEmbeddedScheduler = async () => {
+    if (!embeddedScheduler || typeof embeddedScheduler.stop !== "function") return;
+    try {
+      await embeddedScheduler.stop();
+    } catch (err) {
+      console.error("Error stopping embedded worker scheduler:", err);
+    } finally {
+      embeddedScheduler = null;
+    }
+  };
+
   if (server) {
-    server.close(() => {
+    server.close(async () => {
       console.log("HTTP server closed.");
+      await stopEmbeddedScheduler();
       closeMongo();
     });
   } else {
-    closeMongo();
+    void stopEmbeddedScheduler().then(closeMongo);
   }
 };
 

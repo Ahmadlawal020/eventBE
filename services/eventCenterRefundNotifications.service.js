@@ -5,6 +5,32 @@ const User = require("../models/client/user.schema");
 const { generalNotificationTemplate } = require("./notification/emailTemplates");
 const { TYPE_CONFIG, NOTIFICATION_CATEGORIES, resolveNotificationRole } = require("../constants/notificationTypes");
 
+let drainTimer = null;
+let drainInFlight = false;
+
+function scheduleImmediateDrain(hasSession) {
+  if (
+    typeof process === "undefined" ||
+    process.env.NODE_ENV === "test" ||
+    process.env.DISABLE_IMMEDIATE_OUTBOX_DRAIN === "true"
+  ) {
+    return;
+  }
+  if (drainInFlight || drainTimer) return;
+  drainTimer = setTimeout(async () => {
+    drainTimer = null;
+    drainInFlight = true;
+    try {
+      await processRefundNotices({ limit: 25, delayMs: 200 });
+    } catch (err) {
+      console.error("[OUTBOX DRAIN]", err?.message || err);
+    } finally {
+      drainInFlight = false;
+    }
+  }, hasSession ? 1000 : 50);
+  if (typeof drainTimer?.unref === "function") drainTimer.unref();
+}
+
 async function queueNotices(notices, session) {
   if (!notices.length) return;
   await Outbox.bulkWrite(notices.map(notice => ({
@@ -12,6 +38,7 @@ async function queueNotices(notices, session) {
       ...notice, completedAt: null, attempts: 0, nextAttemptAt: new Date(), lockedUntil: new Date(0),
     } }, upsert: true },
   })), { session });
+  scheduleImmediateDrain(Boolean(session));
 }
 
 // Each channel is persisted separately. Retrying email cannot duplicate the in-app notice.
