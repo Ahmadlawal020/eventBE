@@ -7,9 +7,9 @@ const venueService = require("../services/eventCenterSettings.service");
 test("all event publication requires identity and payout setup", () => {
   const settings = { publishing: { requireIdentityVerification: true, requirePayoutAccount: false } };
   const owner = { isIdentityVerified: true, bankDetails: { accountNumber: "test", bankCode: "test" } };
-  assert.equal(eventService.organiserMeetsPublishingRequirements(owner, settings, true), false);
-  assert.equal(eventService.organiserMeetsPublishingRequirements(owner, settings, false), false);
-  assert.equal(eventService.organiserMeetsPublishingRequirements({ ...owner, vendorAccountCode: "test" }, settings, true), true);
+  assert.equal(eventService.organiserMeetsPublishingRequirements(owner, settings, true), true);
+  assert.equal(eventService.organiserMeetsPublishingRequirements({ isIdentityVerified: true }, settings, false), false);
+  assert.equal(eventService.organiserMeetsPublishingRequirements({ isIdentityVerified: true, vendorAccountCode: "test" }, settings, true), true);
   assert.equal(eventService.organiserMeetsPublishingRequirements({}, settings, false), false);
 });
 
@@ -24,7 +24,7 @@ function syncHarness({ fail = false, ready = true, listed = false } = {}) {
   assert.deepEqual(venueService.validateVenuePayload(valid, settings, { publishing: true, requireComplete: true }), []);
   const writes = [];
   const context = { module: { exports: {} }, console: { error() {} },
-    User: { findById: async () => ({ isIdentityVerified: ready, vendorAccountCode: "test" }) },
+    User: { findById: async () => ({ isIdentityVerified: ready, vendorAccountCode: "test", bankDetails: { accountName: "Host", accountNumber: "0123456789", bankCode: "057" } }) },
     EventCenter: { find: () => ({ lean: async () => [valid, { ...valid, _id: "incomplete", venueName: "" }] }), updateOne: async (filter, update) => { if (fail) throw Error("Database unavailable"); writes.push({ filter, update }); } },
     getEventCenterSettings: async () => settings,
     ownerMeetsPublishingRequirements: venueService.ownerMeetsPublishingRequirements,

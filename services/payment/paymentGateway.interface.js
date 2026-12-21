@@ -22,7 +22,7 @@ class PaymentGateway {
    * @param {string} [params.callbackUrl] - URL to redirect after payment
    * @returns {Promise<{authorization_url: string, access_code?: string, reference: string}>}
    */
-  async initializePayment({ email, amount, reference, metadata, subaccount, callbackUrl, transactionCharge, bearer, currency }) {
+  async initializePayment({ email, amount, reference, metadata, subaccount, callbackUrl, transactionCharge, bearer, channels, splitCode, split, currency }) {
     throw new Error("initializePayment() not implemented");
   }
 
@@ -49,16 +49,29 @@ class PaymentGateway {
   }
 
   /**
-   * Initiate a refund for a completed transaction.
+   * Initiate a full or partial refund for a completed transaction.
    *
    * @param {string} reference - Transaction reference to refund
-   * @returns {Promise<{status: string, refundId: string}>}
+   * @param {Object} [options]
+   * @param {number} [options.amountMinor] - Optional partial refund amount in smallest currency unit
+   * @param {string} [options.currency] - Currency code (e.g., 'NGN')
+   * @param {string} [options.customerNote] - Note visible to customer
+   * @param {string} [options.merchantNote] - Internal merchant note
+   * @returns {Promise<{status: string, refundId?: string, id?: number|string}>}
    */
   async verifyRefund(id) { throw new Error("verifyRefund() not implemented"); }
   async listRefunds(transactionId) { throw new Error("listRefunds() not implemented"); }
 
-  async refundPayment(reference) {
+  async refundPayment(reference, options) {
     throw new Error("refundPayment() not implemented");
+  }
+
+  async retryRefundWithCustomerDetails(refundId, customerAccount) {
+    throw new Error("retryRefundWithCustomerDetails() not implemented");
+  }
+
+  async getBalance() {
+    throw new Error("getBalance() not implemented");
   }
 
   /**

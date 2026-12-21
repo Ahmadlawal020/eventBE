@@ -6,7 +6,19 @@ function manualMoney(booking, record) {
     if (p.kind === "PAYMENT") gross += p.amountMinor;
     if (p.kind === "REFUND") refunded += p.amountMinor;
   }
-  return { grossCollectedMinor: gross, refundedMinor: refunded, confirmedRefundMinor: (record?.refunds || []).filter(r => r.status === "CONFIRMED" || r.status === "SENT").reduce((n,r) => n + r.amountMinor, 0), approvedRefundMinor: (record?.refunds || []).filter(r => r.status === "APPROVED").reduce((n,r) => n + r.amountMinor, 0), netCollectedMinor: gross - refunded, refundDueMinor: Math.max(0, gross - refunded - minor(record?.agreedPrice?.amount ?? booking.totalPrice?.amount)) };
+  const net = gross - refunded;
+  const retainedFeeMinor = booking.status === "CANCELLED"
+    ? Math.min(Math.max(0, net), Math.max(0, Number(record?.cancellationFeeMinor || 0)))
+    : 0;
+  return {
+    grossCollectedMinor: gross,
+    refundedMinor: refunded,
+    confirmedRefundMinor: (record?.refunds || []).filter(r => r.status === "CONFIRMED" || r.status === "SENT").reduce((n,r) => n + r.amountMinor, 0),
+    approvedRefundMinor: (record?.refunds || []).filter(r => r.status === "APPROVED").reduce((n,r) => n + r.amountMinor, 0),
+    netCollectedMinor: net,
+    ...(retainedFeeMinor > 0 ? { retainedFeeMinor } : {}),
+    refundDueMinor: Math.max(0, net - minor(record?.agreedPrice?.amount ?? booking.totalPrice?.amount)),
+  };
 }
 function venueMoney(bookings, refunds = [], manualBookings = []) {
   const rows = new Map();
@@ -49,7 +61,7 @@ function venueMoney(bookings, refunds = [], manualBookings = []) {
     r.grossCollections += m.grossCollectedMinor;
     r.refundsSent += m.refundedMinor; r.refundsConfirmed += m.confirmedRefundMinor || 0;
     if (b.status !== "CANCELLED") r.refundLiability += Math.max(m.approvedRefundMinor || 0, m.refundDueMinor || 0);
-    if (b.status === "CANCELLED") r.refundLiability += Math.max(0, m.netCollectedMinor);
+    if (b.status === "CANCELLED") r.refundLiability += Math.max(0, m.netCollectedMinor - (m.retainedFeeMinor || 0));
   }
   return [...rows.values()].map(r => {
     r.netReceipts = r.grossCollections - r.fees - r.refundsSent;
@@ -174,7 +186,7 @@ function venueMoneyBreakdown(bookings = [], refunds = [], manualBookings = [], o
     const record = opsByBookingId.get(String(b._id || b.bookingId));
     const m = b.manualFinance || manualMoney(b, record);
     r.manualBookingsReceived += m.grossCollectedMinor;
-    const isCancelOnly = b.status === "CANCELLED" && !record?.rescheduleAdjustment;
+    const isCancelOnly = (b.status === "CANCELLED" || Boolean(record?.partialCancellationAdjustment)) && !record?.rescheduleAdjustment;
     if (isCancelOnly) {
       r.cancellationRefundsSent += m.refundedMinor;
       r.cancellationRefundsConfirmed += m.confirmedRefundMinor || 0;
@@ -186,9 +198,14 @@ function venueMoneyBreakdown(bookings = [], refunds = [], manualBookings = [], o
       const targetTotal = minor(record?.agreedPrice?.amount ?? b.totalPrice?.amount);
       const balanceDue = Math.max(0, targetTotal - m.netCollectedMinor);
       r.outstandingDirectBalance += balanceDue;
-      r.rescheduleRefundsOwed += Math.max(m.approvedRefundMinor || 0, m.refundDueMinor || 0);
+      const refundOwed = Math.max(m.approvedRefundMinor || 0, m.refundDueMinor || 0);
+      if (isCancelOnly) {
+        r.cancellationRefundsOwed += refundOwed;
+      } else {
+        r.rescheduleRefundsOwed += refundOwed;
+      }
     } else {
-      r.cancellationRefundsOwed += Math.max(0, m.netCollectedMinor);
+      r.cancellationRefundsOwed += Math.max(0, m.netCollectedMinor - (m.retainedFeeMinor || 0));
     }
   }
 

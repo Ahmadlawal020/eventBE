@@ -168,3 +168,217 @@ test("platform booking lookup is scoped to the requested venue", async () => {
   await assert.rejects(sandbox.module.exports.loadBooking(venue, platformId), { status: 404 });
   assert.equal(filter._id, platformId); assert.equal(filter.eventCenter, venue);
 });
+
+test("attendanceFor includes manualPayment status and hides amounts unless includePaymentAmounts is true", () => {
+  const pending = attendanceFor(booking({ paymentStatus: "PENDING", totalPrice: { amount: 500, currency: "NGN" }, depositAmount: 0 }), [], now);
+  assert.deepEqual(pending.manualPayment, { status: "PENDING" });
+
+  const partial = attendanceFor(
+    booking({ paymentStatus: "PARTIALLY_PAID", totalPrice: { amount: 500, currency: "NGN" }, depositAmount: 200 }),
+    [],
+    now,
+    undefined,
+    { includePaymentAmounts: true },
+  );
+  assert.deepEqual(partial.manualPayment, {
+    status: "PARTIALLY_PAID",
+    currency: "NGN",
+    totalMinor: 50000,
+    paidMinor: 20000,
+    balanceMinor: 30000,
+  });
+
+  const revisedPaid = attendanceFor(
+    booking({
+      paymentStatus: "PENDING",
+      totalPrice: { amount: 500, currency: "USD" },
+      rescheduledPrice: { amount: 750, currency: "USD" },
+      manualFinance: { netCollectedMinor: 75000 },
+    }),
+    [],
+    now,
+    undefined,
+    { includePaymentAmounts: true },
+  );
+  assert.deepEqual(revisedPaid.manualPayment, {
+    status: "COMPLETED",
+    currency: "USD",
+    totalMinor: 75000,
+    paidMinor: 75000,
+    balanceMinor: 0,
+  });
+
+  const revisedIncreased = attendanceFor(
+    booking({
+      paymentStatus: "COMPLETED",
+      totalPrice: { amount: 500, currency: "USD" },
+      rescheduledPrice: { amount: 750, currency: "USD" },
+      manualFinance: { netCollectedMinor: 50000 },
+    }),
+    [],
+    now,
+    undefined,
+    { includePaymentAmounts: true },
+  );
+  assert.deepEqual(revisedIncreased.manualPayment, {
+    status: "PARTIALLY_PAID",
+    currency: "USD",
+    totalMinor: 75000,
+    paidMinor: 50000,
+    balanceMinor: 25000,
+  });
+
+  const zeroPricePending = attendanceFor(
+    booking({ paymentStatus: "pending", totalPrice: { amount: 0, currency: "NGN" }, depositAmount: 0 }),
+    [],
+    now,
+    undefined,
+    { includePaymentAmounts: true },
+  );
+  assert.deepEqual(zeroPricePending.manualPayment, {
+    status: "PENDING",
+    currency: "NGN",
+    totalMinor: 0,
+    paidMinor: 0,
+    balanceMinor: 0,
+  });
+
+  const platform = attendanceFor({ _id: "507f1f77bcf86cd799439013", bookingType: "PLATFORM", status: "CONFIRMED", bookingUnit: "day", selectedDates: [{ date: "2030-02-02" }] }, [], now, undefined, { includePaymentAmounts: true });
+  assert.equal(platform.manualPayment, undefined);
+});
+
+test("getVenueAttendance includes payment amounts for finance-permitted users and strips them for manage-bookings-only users", async () => {
+  const manualBooking = booking({
+    paymentStatus: "PARTIALLY_PAID",
+    totalPrice: { amount: 1000, currency: "NGN" },
+    depositAmount: 400,
+  });
+  const chain = value => ({
+    select() { return this; },
+    populate() { return this; },
+    lean: async () => value,
+  });
+  async function runGet({ userId, financePerm }) {
+    const mocks = {
+      mongoose: require("mongoose"),
+      "../../models/client/bookingAttendance.schema": { find: () => chain([]) },
+      "../../services/bookingAttendance.service": { saveAttendance: async () => ({}), attendanceFor },
+      "../../models/client/eventCenter.schema": { findById: () => chain({ _id: venue, createdBy: "owner-1" }) },
+      "../../models/client/eventCenterBooking.schema": { find: () => chain([]) },
+      "../../services/manualBookingRead.service": { getManualBookings: async () => [manualBooking] },
+      "../../models/client/coOrganiserInvitation.schema": { findOne: () => chain(financePerm ? { permissions: ["VIEW_FINANCES"] } : null) },
+      "../../models/client/staffInvitation.schema": { findOne: () => chain(null) },
+    };
+    const sandbox = { module: { exports: {} }, console, require: id => { assert.ok(id in mocks, id); return mocks[id]; } };
+    sandbox.exports = sandbox.module.exports;
+    vm.runInNewContext(fs.readFileSync(require.resolve("../controllers/client/bookingAttendance.controller"), "utf8"), sandbox);
+    const handler = sandbox.module.exports.handlers(async () => ({ authorized: true }));
+    const res = { status(code) { this.code = code; return this; }, json(body) { this.body = body; return this; } };
+    await handler.get({ user: { id: userId, roles: ["organiser"] }, params: { eventCenterId: venue } }, res);
+    return res.body.data.bookings["manual-one"].manualPayment;
+  }
+
+  const ownerPayment = await runGet({ userId: "owner-1", financePerm: false });
+  assert.deepEqual(ownerPayment, {
+    status: "PARTIALLY_PAID",
+    currency: "NGN",
+    totalMinor: 100000,
+    paidMinor: 40000,
+    balanceMinor: 60000,
+  });
+
+  const financeCoOrgPayment = await runGet({ userId: "coorg-fin", financePerm: true });
+  assert.deepEqual(financeCoOrgPayment, {
+    status: "PARTIALLY_PAID",
+    currency: "NGN",
+    totalMinor: 100000,
+    paidMinor: 40000,
+    balanceMinor: 60000,
+  });
+
+  const bookingsOnlyPayment = await runGet({ userId: "coorg-bookings", financePerm: false });
+  assert.deepEqual(bookingsOnlyPayment, { status: "PARTIALLY_PAID" });
+});
+
+test("attendanceFor requires ticket QR scan for platform bookings and allows manual check-in for manual bookings", () => {
+  const platformId = "507f1f77bcf86cd799439013";
+  const platformState = attendanceFor(
+    {
+      _id: platformId,
+      eventCenter: venue,
+      status: "CONFIRMED",
+      paymentStatus: "COMPLETED",
+      bookingUnit: "day",
+      selectedDates: [{ date: "2030-02-01" }, { date: "2030-02-02" }, { date: "2030-02-03" }],
+    },
+    [],
+    now,
+  );
+  assert.equal(platformState.requiresTicketScan, true);
+  assert.deepEqual(platformState.sessions.map((s) => s.canMarkAttended), [false, false, false]);
+  assert.deepEqual(platformState.sessions.map((s) => s.canScanCheckIn), [false, true, false]);
+  assert.equal(platformState.sessions[0].canMarkNoShow, true);
+
+  const manualState = attendanceFor(booking(), [], now);
+  assert.equal(manualState.requiresTicketScan, false);
+  assert.deepEqual(manualState.sessions.map((s) => s.canMarkAttended), [true, true, false]);
+  assert.deepEqual(manualState.sessions.map((s) => s.canScanCheckIn), [false, false, false]);
+});
+
+test("saveAttendance rejects manual check-in on platform bookings and allows QR scan on ongoing platform sessions", async () => {
+  const f = serviceFixture();
+  const platformBooking = {
+    _id: "507f1f77bcf86cd799439013",
+    eventCenter: venue,
+    status: "CONFIRMED",
+    paymentStatus: "COMPLETED",
+    bookingUnit: "day",
+    selectedDates: [{ date: "2030-02-01" }, { date: "2030-02-02" }, { date: "2030-02-03" }],
+  };
+
+  // Manual check-in on ongoing platform session must fail with 403
+  await assert.rejects(
+    f.save({
+      bookingId: platformBooking._id,
+      booking: platformBooking,
+      sessionId: f.sessions[1].sessionId,
+      status: "ATTENDED",
+      method: "MANUAL",
+    }),
+    { status: 403 },
+  );
+
+  // Manual check-in on ended platform session must fail with 403
+  await assert.rejects(
+    f.save({
+      bookingId: platformBooking._id,
+      booking: platformBooking,
+      sessionId: f.sessions[0].sessionId,
+      status: "ATTENDED",
+      reason: "Attempted manual override",
+    }),
+    { status: 403 },
+  );
+
+  // QR check-in on ongoing platform session succeeds
+  await f.save({
+    bookingId: platformBooking._id,
+    booking: platformBooking,
+    sessionId: f.sessions[1].sessionId,
+    status: "ATTENDED",
+    method: "QR",
+    proofVerified: true,
+  });
+
+  // No-show on ended platform session still succeeds
+  await f.save({
+    bookingId: platformBooking._id,
+    booking: platformBooking,
+    sessionId: f.sessions[0].sessionId,
+    status: "NO_SHOW",
+    reason: "Guest did not arrive",
+    proofVerified: false,
+  });
+
+  assert.equal(f.records.size, 2);
+});

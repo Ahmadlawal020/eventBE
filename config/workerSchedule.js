@@ -10,6 +10,8 @@ module.exports = [
     ["referral-reconciliation", "* * * * *", 60000, "referralReconciliation", "run"],
     ["venue-checkout", "* * * * *", 60000, "venueCheckout", "run"],
     ["venue-payout", "* * * * *", 60000, "venuePayout", "settleVenuePayouts"],
+    ["event-payout", "*/5 * * * *", 300000, "eventPayout", "settleEventPayouts"],
+    ["event-escrow-refund", "* * * * *", 60000, "eventEscrowRefund", "processEventEscrowRefunds"],
     ["venue-refund", "* * * * *", 60000, "venueRefund", "processVenueRefunds"],
     ["venue-review-expiry", "* * * * *", 60000, "reviewBookingExpiry", "expirePendingBookings"],
     ["venue-reminders", "*/5 * * * *", 300000, "venueReminder", "run"],

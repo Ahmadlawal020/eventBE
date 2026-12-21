@@ -2,14 +2,14 @@ const EVENT_FIELDS = new Set([
     "title", "shortDescription", "description", "images", "highlights", "amenities",
     "eventType", "ageRestriction", "schedule", "location", "capacity", "safety",
     "safetyConsiderations", "ticketGuide", "arrivalGuide", "performers", "entry",
-    "cancellationRefundProcess", "cancellationRefundTimeline", "cancellationRefundDays", "expectedUpdatedAt",
+    "cancellationRefundProcess", "cancellationRefundTimeline", "cancellationRefundMinDays", "cancellationRefundDays", "expectedUpdatedAt",
     "status", "isDraft", "previousTicketPolicy",
 ]);
 const VENUE_FIELDS = new Set([
     "venueType", "venueName", "shortDescription", "description", "supportedEvents",
     "amenities", "images", "availability", "capacity", "bookingSettings", "basePrice",
     "weekendPrice", "venueRules", "customVenueRules", "safety",
-    "safetyConsiderations", "location", "yearEstablished", "totalArea", "hallType",
+    "safetyConsiderations", "location", "timeZone", "yearEstablished", "totalArea", "hallType",
     "venueSetting", "guestAccessDescription", "interactionDescription",
     "neighborhoodDescription", "transitDescription", "otherDetailsDescription",
     "oneLiner", "theSpace", "yourProperty", "guestAccess", "interaction",

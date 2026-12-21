@@ -31,13 +31,13 @@ async function authorizeBookingAccess(userId, eventCenterId, allowCalendarView =
   });
   if (coOrganiserInvite) return { authorized: true };
 
-  // Staff with MANAGE_BOOKINGS
+  // Staff with MANAGE_BOOKINGS or ALL_ACCESS
   const staffInvite = await StaffInvitation.findOne({
     staff: userId,
     organiser: eventCenter.createdBy,
     status: "ACCEPTED",
     "listings.listingId": eventCenter._id,
-    permissions: "MANAGE_BOOKINGS"
+    permissions: { $in: ["MANAGE_BOOKINGS", "ALL_ACCESS"] }
   });
   if (staffInvite) return { authorized: true };
 
@@ -67,13 +67,15 @@ exports.getEventCenterBookings = async (req, res) => {
       query.status = status;
     }
 
-    // Filter based on Africa/Lagos calendar day so host timezone never drifts
-    const lagosTodayKey = require("../../services/bookingAttendance.service").dayOf(new Date());
-    const lagosTodayStart = new Date(`${lagosTodayKey}T00:00:00.000Z`);
+    // Filter based on the venue's local calendar day so host device timezone never drifts
+    const venueDoc = await EventCenter.findById(eventCenterId).select("timeZone location").lean();
+    const venueTz = require("../../services/locationTimeZone").resolveVenueTimeZone(venueDoc);
+    const venueTodayKey = require("../../services/bookingAttendance.service").dayOf(new Date(), venueTz);
+    const venueTodayStart = new Date(`${venueTodayKey}T00:00:00.000Z`);
     if (timeFilter === "upcoming") {
-      query["selectedDates.date"] = { $gte: lagosTodayStart };
+      query["selectedDates.date"] = { $gte: venueTodayStart };
     } else if (timeFilter === "past") {
-      query["selectedDates.date"] = { $lt: lagosTodayStart };
+      query["selectedDates.date"] = { $lt: venueTodayStart };
     }
 
     const skip = (page - 1) * limit;
@@ -209,12 +211,10 @@ exports.manualCheckIn = async (req, res) => {
       return res.status(403).json({ success: false, message: auth.error });
     }
 
-    const attendance = await require("../../services/bookingAttendance.service").checkInCurrentSession({
-      booking, eventCenterId: String(booking.eventCenter), actor: staffId,
-      proofVerified: true,
+    return res.status(403).json({
+      success: false,
+      message: "Platform bookings cannot be checked in manually. Scan the guest's ticket QR code to check in.",
     });
-    return res.status(200).json({ success: true, message: "Guest checked in for this session.",
-      data: { ...booking.toObject(), checkIn: { isCheckedIn: true, checkedInAt: attendance.recordedAt }, attendance } });
   } catch (error) {
     console.error("Error checking in guest manually:", error);
     res.status(error.status || 500).json({ success: false, message: error.status ? error.message : "Server error." });
@@ -280,7 +280,9 @@ exports.getBookingStats = async (req, res) => {
       return res.status(403).json({ success: false, message: auth.error });
     }
 
-    const today = require("../../services/bookingAttendance.service").dayOf(new Date());
+    const venueDoc = await EventCenter.findById(eventCenterId).select("timeZone location").lean();
+    const venueTz = require("../../services/locationTimeZone").resolveVenueTimeZone(venueDoc);
+    const today = require("../../services/bookingAttendance.service").dayOf(new Date(), venueTz);
     const startOfDay = new Date(`${today}T00:00:00.000Z`);
     const endOfDay = new Date(`${today}T23:59:59.999Z`);
 
@@ -322,14 +324,14 @@ exports.getBookingStats = async (req, res) => {
  */
 exports.previewReschedule = async (req, res) => {
   try {
-    const data = await require("../../services/organiserReschedule.service").prepare(req.params.bookingId, req.body.eventCenterId, req.body.newDates, req.user.id);
+    const data = await require("../../services/organiserReschedule.service").prepare(req.params.bookingId, req.body.eventCenterId, req.body.newDates, req.user.id, null, { keepOriginalPrice: req.body.keepOriginalPrice === true });
     res.json({ success: true, data: data.review });
   } catch (error) { res.status(error.status || error.statusCode || 500).json({ message: error.status || error.statusCode ? error.message : "Could not review rescheduling." }); }
 };
 exports.rescheduleBooking = async (req, res) => {
   try {
     if (typeof req.body.reviewToken !== "string") return res.status(409).json({ message: "Review the dates and price before confirming." });
-    const updated = await require("../../services/organiserReschedule.service").commit(req.params.bookingId, req.body.eventCenterId, req.body.newDates, req.user.id, { reviewToken: req.body.reviewToken, reason: req.body.reason });
+    const updated = await require("../../services/organiserReschedule.service").commit(req.params.bookingId, req.body.eventCenterId, req.body.newDates, req.user.id, { reviewToken: req.body.reviewToken, reason: req.body.reason, keepOriginalPrice: req.body.keepOriginalPrice === true });
     res.json({ success: true, message: "Booking rescheduled. Record any payment or refund separately.", data: updated });
   } catch (error) { res.status(error.status || error.statusCode || 500).json({ message: error.status || error.statusCode ? error.message : "Could not reschedule booking." }); }
 };

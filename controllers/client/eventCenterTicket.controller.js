@@ -119,7 +119,8 @@ const createTicket = async (req, res) => {
     if (selectedDates && selectedDates.length > 0) {
       const maxMonths = platformSettings.booking?.maximumBookingWindowMonths || 12;
       const maximumBookingDate = platformSettings.booking?.maximumBookingDate;
-      const horizon = maximumBookingDate || require("../../services/venueBookingRules.service").lastBookableDay(require("../../services/bookingAttendance.service").dayOf(new Date()), maxMonths);
+      const venueTz = require("../../services/locationTimeZone").resolveVenueTimeZone(eventCenter);
+      const horizon = maximumBookingDate || require("../../services/venueBookingRules.service").lastBookableDay(require("../../services/bookingAttendance.service").dayOf(new Date(), venueTz), maxMonths);
       const horizonDate = new Date(`${horizon}T23:59:59.999Z`);
 
       const exceedsWindow = selectedDates.some((d) => {
@@ -173,8 +174,12 @@ const createTicket = async (req, res) => {
 
       const isReviewMode = eventCenter.bookingSettings === "REVIEW";
       if (isReviewMode) require("../../services/venueReviewPolicy.service").assertReviewOpen({ selectedDates: quote.selectedDates, bookingUnit });
-      if(!isReviewMode && !owner?.vendorAccountCode)return res.status(409).json({success:false,message:"The organiser must connect a payout account before accepting online payments."});
-      if(isReviewMode && (!owner?.bankDetails?.accountNumber || !owner?.bankDetails?.bankCode || quote.currency!=="NGN"))return res.status(409).json({success:false,message:"Review bookings require a connected NGN payout bank account."});
+      const settlement = require("../../services/settlementRouting.service").resolveVenueCheckoutSettlement({
+        venue: eventCenter,
+        owner,
+        bookingMode: isReviewMode ? "REVIEW" : "INSTANT",
+        currency: quote.currency,
+      });
 
       // Sweep any expired pending reservations by this buyer on this venue before attempting a new hold,
       // and resume an active in-window pending reservation for the same dates if one already exists.
@@ -228,8 +233,12 @@ const createTicket = async (req, res) => {
           venueRules: Array.isArray(eventCenter.venueRules) ? [...eventCenter.venueRules] : [],
         },
         bookingUnit, duration: quote.duration, ...bookingPricing, paymentReference: reference, paymentStatus: "PENDING",
-        checkoutSnapshotVersion: 1, checkoutSubaccount: isReviewMode ? undefined : owner.vendorAccountCode,
-        bookingMode: isReviewMode ? "REVIEW" : "INSTANT", payoutDestination: isReviewMode ? owner.bankDetails : undefined,
+        checkoutSnapshotVersion: 1,
+        checkoutSubaccount: settlement.checkoutSubaccount,
+        settlementModel: settlement.settlementModel,
+        verificationTierSnapshot: settlement.verificationTierSnapshot,
+        bookingMode: isReviewMode ? "REVIEW" : "INSTANT",
+        payoutDestination: settlement.payoutDestination,
       });
       const result = await require("../../services/venueCheckoutAttempt.service").resumeVenueCheckout(pending._id, gateway);
       return res.status(result.data.checkoutPending ? 202 : 201).json(result);
@@ -280,8 +289,8 @@ const getMyTickets = async (req, res) => {
 
     const [tickets, total] = await Promise.all([
       EventCenterBooking.find(filter)
-        .populate("eventCenter", "venueName images location")
-        .select("buyer guestDetails eventCenter venueSnapshot selectedDates bookingUnit duration totalPrice rescheduledPrice paymentStatus status paymentReference paymentResolutionRequired paymentResolution.resolvedAt paymentResolution.settlementReference paymentResolution.refundBankDetails paymentResolution.receipt.uploadedAt refund.state refund.amountMinor ticketNumber bookingMode reviewDeadline createdAt")
+        .populate("eventCenter", "venueName images location timeZone")
+        .select("buyer guestDetails eventCenter venueSnapshot selectedDates bookingUnit bookingTimeZone duration totalPrice rescheduledPrice paymentStatus status paymentReference paymentResolutionRequired paymentResolution.resolvedAt paymentResolution.settlementReference paymentResolution.refundBankDetails paymentResolution.receipt.uploadedAt refund.state refund.amountMinor ticketNumber bookingMode reviewDeadline createdAt")
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limit)
@@ -359,9 +368,12 @@ const validateTicket = async (req, res) => {
       message: "✅ Booking pass validated — Welcome!",
       data: {
         ticketNumber: ticket.ticketNumber,
-        guestName: ticket.buyer
-          ? `${ticket.buyer.firstName} ${ticket.buyer.surname}`
-          : ticket.guestDetails?.fullName || "Guest",
+        guestName:
+          ticket.saleChannel === "MERCHANT"
+            ? ticket.guestDetails?.fullName || "Guest"
+            : ticket.buyer
+              ? `${ticket.buyer.firstName} ${ticket.buyer.surname}`
+              : ticket.guestDetails?.fullName || "Guest",
         venueName: ticket.venueSnapshot?.venueName || ticket.eventCenter?.venueName,
         checkedInAt: attendance.recordedAt,
       },
@@ -383,7 +395,13 @@ const getTicketById = async (req, res) => {
   const userId = req.user.id;
 
   try {
-    const ticket = await EventCenterBooking.findOne({ _id: id, buyer: userId })
+    const ticket = await EventCenterBooking.findOne({
+      _id: id,
+      $or: [
+        { buyer: userId, saleChannel: { $ne: "MERCHANT" } },
+        { recipientUser: userId },
+      ],
+    })
       .populate({
         path: "eventCenter",
         populate: {
@@ -444,7 +462,7 @@ const verifyTicket = async (req, res) => {
       ticketNumber: lookupTicketNumber,
     })
       .populate("buyer", "firstName surname email phoneNumber")
-      .populate("eventCenter", "venueName location totalPrice bookingUnit capacity checkIn checkOut");
+      .populate("eventCenter", "venueName timeZone location totalPrice bookingUnit capacity checkIn checkOut");
 
     if (!ticket) {
       return res
@@ -469,12 +487,20 @@ const verifyTicket = async (req, res) => {
         bookingId: String(ticket._id),
         venueId,
         ticketNumber: ticket.ticketNumber,
-        guestName: ticket.buyer
-          ? `${ticket.buyer.firstName} ${ticket.buyer.surname}`
-          : ticket.guestDetails?.fullName || "Guest",
-        guestEmail: ticket.buyer?.email || ticket.guestDetails?.email,
+        guestName:
+          ticket.saleChannel === "MERCHANT"
+            ? ticket.guestDetails?.fullName || "Guest"
+            : ticket.buyer
+              ? `${ticket.buyer.firstName} ${ticket.buyer.surname}`
+              : ticket.guestDetails?.fullName || "Guest",
+        guestEmail:
+          ticket.saleChannel === "MERCHANT"
+            ? ticket.guestDetails?.email || ""
+            : ticket.buyer?.email || ticket.guestDetails?.email,
         guestPhone:
-          ticket.buyer?.phoneNumber || ticket.guestDetails?.phoneNumber,
+          ticket.saleChannel === "MERCHANT"
+            ? ticket.guestDetails?.phoneNumber || ""
+            : ticket.buyer?.phoneNumber || ticket.guestDetails?.phoneNumber,
         venueName: ticket.venueSnapshot?.venueName || ticket.eventCenter?.venueName,
         liveVenueName: ticket.eventCenter?.venueName || "",
         bookedCapacity: ticket.venueSnapshot?.capacity?.max ?? ticket.eventCenter?.capacity?.max ?? null,

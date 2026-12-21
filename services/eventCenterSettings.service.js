@@ -34,6 +34,7 @@ const validateVenuePayload = (
       if (policy.refundMinDays !== undefined && (!Number.isInteger(policy.refundMinDays) || policy.refundMinDays < 1 || policy.refundMinDays > 90)) errors.push("Minimum refund deadline must be 1-90 whole days.");
       if (!Number.isInteger(policy.refundDays) || policy.refundDays < 1 || policy.refundDays > 90) errors.push("Refund deadline must be 1-90 whole days.");
       if (Number.isInteger(policy.refundMinDays) && Number.isInteger(policy.refundDays) && policy.refundMinDays > policy.refundDays) errors.push("Refund deadline minimum days cannot exceed maximum days.");
+      if (policy.cancellationFeePercentage !== undefined && (!Number.isInteger(policy.cancellationFeePercentage) || policy.cancellationFeePercentage < 0 || policy.cancellationFeePercentage > 100)) errors.push("Cancellation fee percentage must be a whole number from 0 to 100.");
       if (typeof policy.refundInstructions !== "string" || policy.refundInstructions.length > 2000) errors.push("Refund instructions must be at most 2000 characters.");
     }
   }
@@ -208,11 +209,27 @@ const validateVenuePayload = (
   return errors;
 };
 
+const { isListingMunasabaVerified } = require("./munasabaVerification.service");
+
 const payoutReadinessError = (user, venue) => {
-  if (venue.bookingSettings === "REVIEW") {
-    if ((venue.basePrice?.currency || "NGN") !== "NGN") return "Review bookings require NGN pricing. Change the currency or use instant booking.";
-    if (!user?.bankDetails?.accountNumber || !user?.bankDetails?.bankCode) return "Connect the venue owner's payout bank account before enabling review bookings.";
-  } else if (!user?.vendorAccountCode) return "Connect the venue owner's online payout account before enabling instant bookings.";
+  const isVerifiedSplit =
+    venue &&
+    venue.bookingSettings !== "REVIEW" &&
+    isListingMunasabaVerified(venue, "event-center");
+
+  if (isVerifiedSplit) {
+    if (!user?.vendorAccountCode) {
+      return "Connect the venue owner's Paystack subaccount before enabling split payments.";
+    }
+    return null;
+  }
+
+  if ((venue.basePrice?.currency || "NGN") !== "NGN") {
+    return "Escrow venue bookings currently require NGN pricing.";
+  }
+  if (!user?.bankDetails?.accountNumber || !user?.bankDetails?.bankCode) {
+    return "Connect the venue owner's payout bank account before publishing this venue.";
+  }
   return null;
 };
 const ownerMeetsPublishingRequirements = (user, settings, venue) => {
@@ -227,6 +244,7 @@ const publicEventCenterSettings = (settings) => ({
   contentLimits: settings.contentLimits,
   booking: settings.booking,
   pricing: settings.pricing,
+  escrow: settings.escrow,
   updatedAt: settings.updatedAt,
 });
 

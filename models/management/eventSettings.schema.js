@@ -66,6 +66,9 @@ const eventSettingsSchema = new Schema(
             autoCompletePastEvents: { type: Boolean, default: true },
             completionGraceHours: { type: Number, default: 0, min: 0, max: 168 },
         },
+        escrow: {
+            releaseDelayHours: { type: Number, default: 24, min: 0, max: 336 },
+        },
         guidance: {
             defaultRefundPolicy: { type: String, default: "", maxlength: 500 },
             defaultArrivalNotes: { type: String, default: "", maxlength: 1000 },

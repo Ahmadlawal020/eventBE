@@ -28,41 +28,60 @@ const minutes = (value, end = false) => {
   const [h,m] = value.split(":").map(Number);
   return h * 60 + m;
 };
-const venueQuote = (venue, input, { organiserOverride = false } = {}) => {
+const venueQuote = (venue, input, { organiserOverride = false, manualBooking = false } = {}) => {
   const base = venue.pricing?.basePrice || venue.basePrice;
   const unit = base?.unit || "day";
-  if (!["day", "hour"].includes(input.bookingUnit) || input.bookingUnit !== unit) throw fail("Booking unit does not match the venue price");
+  if (!["day", "hour"].includes(input.bookingUnit) || (!manualBooking && input.bookingUnit !== unit)) throw fail("Booking unit does not match the venue price");
+  const bookingUnit = manualBooking ? input.bookingUnit : unit;
   if (!Array.isArray(input.selectedDates) || !input.selectedDates.length || input.selectedDates.length > 1096) throw fail("Select valid booking dates");
-  const currency = currencyForCheckout(base?.currency);
-  if (input.totalPrice?.currency && input.totalPrice.currency !== currency) throw fail("Booking currency does not match the venue");
+  const currency = manualBooking
+    ? String(input.totalPrice?.currency || base?.currency || "NGN").toUpperCase()
+    : currencyForCheckout(base?.currency);
+  if (!manualBooking && input.totalPrice?.currency && input.totalPrice.currency !== currency) throw fail("Booking currency does not match the venue");
   const seen = new Set();
+  const seenDayRanges = new Map();
   let subtotalCents = 0, duration = 0;
-  const todayKey = require("./bookingAttendance.service").dayOf(new Date());
+  const venueTz = require("./locationTimeZone").resolveVenueTimeZone(venue);
+  const todayKey = require("./bookingAttendance.service").dayOf(new Date(), venueTz);
+  const fallbackPerUnit = manualBooking && organiserOverride && input.keepOriginalPrice && Number(input.totalPrice?.amount) > 0
+    ? Number(input.totalPrice.amount) / Math.max(1, bookingUnit === "hour"
+      ? input.selectedDates.reduce((s, r) => s + Math.max(1, (minutes(r.endTime, true) - minutes(r.startTime)) / 60), 0)
+      : input.selectedDates.length)
+    : null;
   const dates = input.selectedDates.map(slot => {
     const date = dayKey(slot?.date);
     if (date < todayKey) throw fail("Cannot book a past date");
-    if (seen.has(date)) throw fail("Duplicate booking dates are not allowed");
-    seen.add(date);
+    if (bookingUnit !== "hour" || !manualBooking) {
+      if (seen.has(date)) throw fail("Duplicate booking dates are not allowed");
+      seen.add(date);
+    }
     const weekday = new Date(`${date}T00:00:00Z`).getUTCDay();
     const weekend = venue.pricing?.weekendPrice || venue.weekendPrice;
     const hasWeekend = venue.weekendPricingEnabled !== false && Number(weekend?.amount) > 0;
     const customPrices = venue.availability?.customPrices || venue.pricing?.customPrices || [];
     const defaultDayAmount = Number([0,6].includes(weekday) && hasWeekend ? weekend.amount : base?.amount);
     const dayOverride = customPrices.find(p => typeof p.date === "string" && !p.date.includes("T") && dayKey(p.date) === date) ||
-      (unit === "day" ? customPrices.find(p => dayKey(p.date) === date) : null);
-    const amount = Number(dayOverride?.amount ?? dayOverride?.price ?? defaultDayAmount);
+      (bookingUnit === "day" ? customPrices.find(p => dayKey(p.date) === date) : null);
+    const rawAmount = Number(dayOverride?.amount ?? dayOverride?.price ?? defaultDayAmount);
+    const amount = Number.isFinite(rawAmount) && rawAmount > 0 ? rawAmount : (fallbackPerUnit ?? rawAmount);
     if (!Number.isFinite(amount) || amount <= 0) throw fail("Venue price must be a positive amount");
     let units = 1;
-    if (unit === "hour") {
+    if (bookingUnit === "hour") {
       const start = minutes(slot.startTime), end = minutes(slot.endTime, true);
-      if (end <= start || start % 60 || end % 60) throw fail("Select whole-hour slots with an end after the start");
+      if (end <= start || (!manualBooking && (start % 60 || end % 60))) throw fail("Select whole-hour slots with an end after the start");
+      if (manualBooking) {
+        const ranges = seenDayRanges.get(date) || [];
+        if (ranges.some(([rs, re]) => start < re && end > rs)) throw fail("Selected time slots overlap on the same date");
+        ranges.push([start, end]);
+        seenDayRanges.set(date, ranges);
+      }
       const open = minutes(venue.availability?.operationalHours?.open || "00:00");
       const close = minutes(venue.availability?.operationalHours?.close || "24:00", true);
       if (!organiserOverride && (start < open || end > close)) throw fail("Selected time is outside venue operating hours");
       units = (end - start) / 60;
       const required = require("./venuePricingRules.service").minimumDuration(venue, date);
       if (!organiserOverride && units < required) throw fail("Select at least " + required + " hours on " + date + ".");
-      const startHour = start / 60, endHour = end / 60;
+      const startHour = Math.floor(start / 60), endHour = Math.ceil(end / 60);
       for (let h = startHour; h < endHour; h++) {
         const hourOverride = customPrices.find(p => {
           if (dayKey(p.date) !== date) return false;
@@ -74,19 +93,21 @@ const venueQuote = (venue, input, { organiserOverride = false } = {}) => {
           }
           return false;
         });
-        const hourAmount = Number(hourOverride?.amount ?? hourOverride?.price ?? amount);
+        const rawHourAmount = Number(hourOverride?.amount ?? hourOverride?.price ?? amount);
+        const hourAmount = Number.isFinite(rawHourAmount) && rawHourAmount > 0 ? rawHourAmount : (fallbackPerUnit ?? rawHourAmount);
         if (!Number.isFinite(hourAmount) || hourAmount <= 0) throw fail("Venue price must be a positive amount");
-        subtotalCents += Math.round(hourAmount * 100);
+        const overlapFraction = (Math.min(end, (h + 1) * 60) - Math.max(start, h * 60)) / 60;
+        subtotalCents += Math.round(hourAmount * overlapFraction * 100);
       }
     } else {
       subtotalCents += Math.round(amount * 100) * units;
     }
     duration += units;
-    return {date, ...(unit === "hour" ? {startTime:slot.startTime, endTime:minutes(slot.endTime,true) === 1440 ? "24:00" : slot.endTime} : {})};
-  }).sort((a,b)=>a.date.localeCompare(b.date));
-  require("./venueBookingRules.service").assertVenueSchedule(organiserOverride ? { ...venue, availability: { ...venue.availability, preparationTime: 0 } } : venue, dates, unit, { checkTiming: !organiserOverride });
+    return {date, ...(bookingUnit === "hour" ? {startTime:slot.startTime, endTime:minutes(slot.endTime,true) === 1440 ? "24:00" : slot.endTime} : {})};
+  }).sort((a,b)=>a.date.localeCompare(b.date) || (a.startTime || "").localeCompare(b.startTime || ""));
+  require("./venueBookingRules.service").assertVenueSchedule(organiserOverride ? { ...venue, availability: { ...venue.availability, preparationTime: 0 } } : venue, dates, bookingUnit, { checkTiming: !organiserOverride });
   const min = venue.availability?.minDuration || 1, max = venue.availability?.maxDuration || 365;
-  if (!organiserOverride && (duration < min || duration > max)) throw fail(`Booking duration must be between ${min} and ${max} ${unit}s`);
+  if (!organiserOverride && (duration < min || duration > max)) throw fail(`Booking duration must be between ${min} and ${max} ${bookingUnit}s`);
   return {subtotalAmount:subtotalCents/100, currency, duration, selectedDates:dates};
 };
 
@@ -195,7 +216,8 @@ async function completePayment(reference, transaction, {buyerId, kind} = {}) {
           }
           const allocations = allocateTicketRefunds(booking, tickets, event, event.lifecycle?.refundDueAt || new Date(Date.now() + 7 * 86400000));
           for (const allocation of allocations) await Refund.updateOne({ ticketId: allocation.ticketId }, { $setOnInsert: allocation }, { upsert: true, runValidators: true, session });
-          await queueNotices([...cancellationNotices(event, [booking.buyer]), {
+          const recipientIds = [...new Set(allocations.map(a => String(a.buyer)).filter(Boolean))];
+          await queueNotices([...cancellationNotices(event, recipientIds.length ? recipientIds : [booking.buyer]), {
             key: `cancelled-payment:${booking._id}`, recipient: event.createdBy, sender: booking.buyer,
             type: "SYSTEM", title: "Payment received for a cancelled event",
             message: "A paid booking requires a cancellation refund. Review the buyer refund details.",
@@ -286,7 +308,15 @@ async function completePayment(reference, transaction, {buyerId, kind} = {}) {
         await createTicketsForBooking(booking, session);
       }
     }
-    if (type === "EVENT_CENTER" && changed) await require("./venueBookingEvents.service").recordVenueEvent(booking, "CREATED", booking.buyer, session);
+    if (type === "EVENT_CENTER" && changed) {
+      if (booking.bookingMode !== "REVIEW" && booking.settlementModel === "ESCROW") {
+        const bookingWithDest = booking.payoutDestination
+          ? booking
+          : await VenueBooking.findById(booking._id).select("+payoutDestination").session(session);
+        await require("./venuePayout.service").ensureInstantEscrowVenuePayout(bookingWithDest || booking, session);
+      }
+      await require("./venueBookingEvents.service").recordVenueEvent(booking, "CREATED", booking.buyer, session);
+    }
     if (type === "EVENT_TICKET" && changed) await require("./eventPurchaseNotices.service").queueEventPurchase(booking, session);
     return {booking,type,conflict:false,changed};
   });
@@ -297,7 +327,18 @@ async function expireEventReservation(id) {
     const booking=await EventBooking.findOne({_id:id,paymentStatus:"PENDING",status:"ACTIVE",reservationExpiresAt:{$lte:new Date()}}).session(session);
     if (!booking) return false;
     if (booking.inventoryReserved) {
-      for (const item of booking.items) await Ticket.updateOne({_id:item.ticketId},{$inc:{soldQuantity:-item.quantity}},{session});
+      const { occurrenceFilter } = require("./eventOccurrence.service");
+      for (const item of booking.items) {
+        await Ticket.updateOne(
+          {
+            _id: item.ticketId,
+            ...occurrenceFilter(booking.occurrence || 0),
+            soldQuantity: { $gte: item.quantity },
+          },
+          { $inc: { soldQuantity: -item.quantity } },
+          { session },
+        );
+      }
       booking.inventoryReserved=false;
     }
     booking.status="CANCELLED";booking.paymentStatus="FAILED";

@@ -15,6 +15,7 @@ router.post("/verify-password", verifyJWT, financeDashboardController.verifyPass
 router.post("/setup-subaccount", verifyJWT, financeDashboardController.setupSubaccount);
 router.delete("/remove-subaccount", verifyJWT, financeDashboardController.removeSubaccount);
 router.get("/venue-payouts/:id/receipt", verifyJWT, financeDashboardController.getOrganiserVenuePayoutReceipt);
+router.get("/event-payouts/:id/receipt", verifyJWT, financeDashboardController.getOrganiserEventPayoutReceipt);
 router.post(
   "/platform-refunds/:kind/:id/bank-details",
   verifyJWT,

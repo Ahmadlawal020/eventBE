@@ -64,7 +64,7 @@ const getUsers = async (req, res) => {
       newUsers,
     ] = await Promise.all([
       User.find(query)
-        .select("-password -refreshToken")
+        .select("-password -refreshToken -merchantRefreshToken")
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limitNumber)
@@ -117,7 +117,7 @@ const getUserDetails = async (req, res) => {
 
     // 1. Fetch user record
     const user = await User.findById(id)
-      .select("-password -refreshToken")
+      .select("-password -refreshToken -merchantRefreshToken")
       .populate("referredBy", "firstName surname email referralCode")
       .lean();
 
@@ -229,7 +229,10 @@ const getUserDetails = async (req, res) => {
       openVenueRefunds,
       allExpensesWithDeleted,
     ] = await Promise.all([
-      loadOrganiserFinanceContext(userObjectId, { populateCustomers: true }),
+      loadOrganiserFinanceContext(userObjectId, {
+        populateCustomers: true,
+        includeManualBookings: false,
+      }),
       ReferralEarning.aggregate([
         { $match: { referrer: userObjectId } },
         {
@@ -441,8 +444,8 @@ const getUserDetails = async (req, res) => {
       eventRefunds: financeCtx.populatedEventRefunds,
       venueBookings: financeCtx.populatedVenueBookings,
       venueRefunds: financeCtx.populatedVenueRefunds,
-      manualBookings: financeCtx.directBookings,
-      operations: financeCtx.venueMoneyData.allOperations || [],
+      manualBookings: [],
+      operations: [],
       payouts: financeCtx.payoutRecords,
       expenses: financeCtx.expenses,
       eventMap: financeCtx.eventMap,
@@ -722,7 +725,11 @@ const updateUserStatus = async (req, res) => {
 
     const previousValue = { isActive: user.isActive };
     user.isActive = isActive;
-    if (!isActive) { user.refreshToken = ""; user.$inc("sessionVersion", 1); }
+    if (!isActive) {
+      user.refreshToken = "";
+      user.merchantRefreshToken = "";
+      user.$inc("sessionVersion", 1);
+    }
     await user.save();
 
     await recordAdminAction({
@@ -745,6 +752,101 @@ const updateUserStatus = async (req, res) => {
     res
       .status(500)
       .json({ success: false, message: "Server error updating user status" });
+  }
+};
+
+const updateUserMerchantStatus = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { status, reason } = req.body;
+
+    if (!mongoose.isValidObjectId(id)) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid user ID" });
+    }
+
+    if (!["ACTIVE", "SUSPENDED"].includes(status)) {
+      return res
+        .status(400)
+        .json({ success: false, message: "status must be ACTIVE or SUSPENDED" });
+    }
+
+    if (status === "SUSPENDED" && !reason?.trim()) {
+      return res.status(400).json({
+        success: false,
+        message: "A suspension reason is required",
+      });
+    }
+
+    if (status === "SUSPENDED" && String(id) === String(req.user?.id)) {
+      return res.status(400).json({
+        success: false,
+        message: "You cannot suspend your own merchant access",
+      });
+    }
+
+    const user = await User.findById(id);
+    if (!user) {
+      return res
+        .status(404)
+        .json({ success: false, message: "User not found" });
+    }
+
+    if (!Array.isArray(user.roles) || !user.roles.includes("merchant")) {
+      return res.status(400).json({
+        success: false,
+        message: "This user does not have a merchant account",
+      });
+    }
+
+    const existingProfile =
+      typeof user.merchantProfile?.toObject === "function"
+        ? user.merchantProfile.toObject()
+        : { ...(user.merchantProfile || {}) };
+    const previousValue = {
+      merchantStatus: existingProfile.status || "ACTIVE",
+    };
+
+    user.merchantProfile = {
+      ...existingProfile,
+      status,
+    };
+    if (status === "SUSPENDED") {
+      user.merchantRefreshToken = "";
+    }
+    await user.save();
+
+    await recordAdminAction({
+      req,
+      action:
+        status === "SUSPENDED" ? "MERCHANT_SUSPENDED" : "MERCHANT_REACTIVATED",
+      targetType: "User",
+      targetId: user._id,
+      previousValue,
+      newValue: { merchantStatus: status },
+      metadata: { reason: reason?.trim() || null },
+    });
+
+    return res.status(200).json({
+      success: true,
+      message:
+        status === "SUSPENDED"
+          ? "Merchant access suspended"
+          : "Merchant access reactivated",
+      data: {
+        user: {
+          id: user._id,
+          merchantProfile: user.merchantProfile,
+        },
+      },
+    });
+  } catch (error) {
+    console.error("[ADMIN UPDATE MERCHANT STATUS ERROR]", error);
+    return res.status(500).json({
+      success: false,
+      message: "Server error updating merchant status",
+    });
   }
 };
 
@@ -1010,7 +1112,10 @@ const getAdminOrganiserFinanceLedger = async (req, res) => {
     if (!exists) {
       return res.status(404).json({ success: false, message: "User not found" });
     }
-    const ctx = await loadOrganiserFinanceContext(id, { populateCustomers: true });
+    const ctx = await loadOrganiserFinanceContext(id, {
+      populateCustomers: true,
+      includeManualBookings: false,
+    });
     const includePayouts =
       req.query.includePayouts !== "false" ||
       String(req.query.category || "").toUpperCase() === "PAYOUTS";
@@ -1021,8 +1126,8 @@ const getAdminOrganiserFinanceLedger = async (req, res) => {
       eventRefunds: ctx.populatedEventRefunds,
       venueBookings: ctx.populatedVenueBookings,
       venueRefunds: ctx.populatedVenueRefunds,
-      manualBookings: ctx.directBookings,
-      operations: ctx.venueMoneyData.allOperations || [],
+      manualBookings: [],
+      operations: [],
       payouts: ctx.payoutRecords,
       expenses: ctx.expenses,
       eventMap: ctx.eventMap,
@@ -1068,14 +1173,17 @@ const exportAdminOrganiserFinanceLedgerCsv = async (req, res) => {
     if (!exists) {
       return res.status(404).json({ success: false, message: "User not found" });
     }
-    const ctx = await loadOrganiserFinanceContext(id, { populateCustomers: true });
+    const ctx = await loadOrganiserFinanceContext(id, {
+      populateCustomers: true,
+      includeManualBookings: false,
+    });
     const allEntries = buildUnifiedLedgerEntries({
       eventBookings: ctx.populatedEventBookings,
       eventRefunds: ctx.populatedEventRefunds,
       venueBookings: ctx.populatedVenueBookings,
       venueRefunds: ctx.populatedVenueRefunds,
-      manualBookings: ctx.directBookings,
-      operations: ctx.venueMoneyData.allOperations || [],
+      manualBookings: [],
+      operations: [],
       payouts: ctx.payoutRecords,
       expenses: ctx.expenses,
       eventMap: ctx.eventMap,
@@ -1116,6 +1224,7 @@ module.exports = {
   getAdminOrganiserFinanceLedger,
   exportAdminOrganiserFinanceLedgerCsv,
   updateUserStatus,
+  updateUserMerchantStatus,
   updateUserVerification,
   updateUserLegalIdentity,
 };

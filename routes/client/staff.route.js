@@ -65,7 +65,7 @@ router.get("/bookings/details/:bookingId", requireRole("staff", "organiser"), ev
 router.get("/bookings/:eventCenterId", requireRole("staff", "organiser"), eventCenterBookingController.getEventCenterBookings);
 router.get("/bookings/venue/:eventCenterId/check-ins", requireRole("staff", "organiser"), eventCenterBookingController.getVenueCheckIns);
 router.get("/bookings/venue/:eventCenterId/attendance", requireRole("staff", "organiser"), eventCenterBookingController.getVenueAttendance);
-router.patch("/bookings/:bookingId/attendance", requireRole("organiser"), eventCenterBookingController.updateBookingAttendance);
+router.patch("/bookings/:bookingId/attendance", requireRole("staff", "organiser"), eventCenterBookingController.updateBookingAttendance);
 router.post("/bookings/:bookingId/organiser-check-in", requireRole("organiser"), eventCenterBookingController.organiserManualCheckIn);
 router.post("/bookings/:bookingId/check-in", requireRole("staff", "organiser"), eventCenterBookingController.manualCheckIn);
 router.get("/bookings/:bookingId/cancellation-preview", requireRole("staff", "organiser"), eventCenterBookingController.getCancellationPreview);

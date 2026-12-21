@@ -48,7 +48,7 @@ function buildUnifiedLedgerEntries({
           ? t.organiserFeeAmount
           : t.platformFeeAmount ?? 0) / 100;
     const labelPrefix =
-      isComp ? "Comp Ticket" : channel === "MANUAL" ? "Door / Manual Ticket" : "Ticket";
+      isComp ? "Comp Ticket" : channel === "MANUAL" ? "Door / Manual Ticket" : channel === "MERCHANT" ? "Merchant Ticket" : "Ticket";
     const settledBeforeEventCancel =
       t.status === "CANCELLED" &&
       t.paymentStatus === "COMPLETED" &&
@@ -62,7 +62,7 @@ function buildUnifiedLedgerEntries({
       listingTitle: eventTitle,
       category: "TICKET_SALE",
       subCategory:
-        isComp ? "COMP_TICKET" : channel === "MANUAL" ? "MANUAL_TICKET" : "ONLINE_TICKET",
+        isComp ? "COMP_TICKET" : channel === "MANUAL" ? "MANUAL_TICKET" : channel === "MERCHANT" ? "MERCHANT_TICKET" : "ONLINE_TICKET",
       date: t.referralPaymentAt || t.createdAt,
       amount: netAmount,
       grossAmount,
@@ -319,7 +319,9 @@ function buildUnifiedLedgerEntries({
         listingTitle: vName,
         category: isRefund ? "VENUE_REFUND" : "VENUE_BOOKING",
         subCategory: isRefund
-          ? "RESCHEDULE_REFUND"
+          ? op.rescheduleAdjustment
+            ? "RESCHEDULE_REFUND"
+            : "MANUAL_REFUND"
           : isForfeit
             ? "DIRECT_PAYMENT"
             : op.rescheduleAdjustment

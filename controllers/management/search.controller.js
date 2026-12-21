@@ -45,9 +45,11 @@ const globalSearch = async (req, res) => {
               { firstName: searchRegex },
               { surname: searchRegex },
               { email: searchRegex },
+              { "merchantProfile.merchantCode": searchRegex },
+              { "merchantProfile.businessName": searchRegex },
             ],
           })
-            .select("firstName surname email roles profilePicture")
+            .select("firstName surname email roles profilePicture merchantProfile")
             .limit(limit)
             .lean()
         : Promise.resolve([]),

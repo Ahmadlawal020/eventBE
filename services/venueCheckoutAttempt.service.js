@@ -48,12 +48,18 @@ async function resumeVenueCheckout(id, gateway, Booking = require("../models/cli
     if (!booking.checkoutSnapshotVersion) return response(booking, true);
     await Booking.updateOne({ _id: id, checkoutToken: token }, { $set: { checkoutAttemptedAt: new Date() } });
     const primaryVenueName = booking.venueSnapshot?.venueName || booking.eventCenter?.venueName || "";
-    const payment = await gateway.initializePayment({ email: booking.guestDetails.email, amount: booking.totalPrice.amount,
+    const isSplit = Boolean(booking.checkoutSubaccount) && booking.bookingMode !== "REVIEW" && booking.settlementModel !== "ESCROW";
+    const resolvedSettlementModel = booking.settlementModel || (isSplit ? "SPLIT" : "ESCROW");
+    const payment = await gateway.initializePayment({ email: booking.payerEmail || booking.guestDetails?.email, amount: booking.totalPrice.amount,
       currency: booking.totalPrice.currency, reference: booking.paymentReference,
-      subaccount: booking.bookingMode === "REVIEW" ? undefined : booking.checkoutSubaccount,
-      transactionCharge: booking.bookingMode === "REVIEW" ? undefined : Math.round(booking.platformFeeAmount * 100),
+      subaccount: isSplit ? booking.checkoutSubaccount : undefined,
+      transactionCharge: isSplit ? Math.round(booking.platformFeeAmount * 100) : undefined,
+      bearer: isSplit ? "subaccount" : undefined,
       metadata: { type: "EVENT_CENTER", eventCenterId: String(booking.eventCenter), organiserId: String(booking.organiser),
         buyerId: String(booking.buyer), bookingMode: booking.bookingMode,
+        saleChannel: booking.saleChannel || "ONLINE",
+        settlementModel: resolvedSettlementModel,
+        ...(booking.issuedBy ? { issuedBy: String(booking.issuedBy) } : {}),
         ...(primaryVenueName ? {
           venueName: primaryVenueName,
           custom_fields: [

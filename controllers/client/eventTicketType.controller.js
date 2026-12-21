@@ -190,6 +190,7 @@ const createTicket = async (req, res) => {
         const platformFees = await getPlatformFees();
         const newTicket = new Ticket({
             eventId,
+            occurrence: event.occurrence || 0,
             name,
             description,
             additionalInstruction,

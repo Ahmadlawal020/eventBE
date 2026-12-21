@@ -32,12 +32,18 @@ const userEventTicketSchema = new Schema(
     },
     saleChannel: {
       type: String,
-      enum: ["ONLINE", "MANUAL", "COMP"],
+      enum: ["ONLINE", "MANUAL", "COMP", "MERCHANT"],
       default: "ONLINE",
     },
     walkInBuyer: {
       type: Boolean,
       default: false,
+    },
+    issuedBy: {
+      type: Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+      index: true,
     },
     ticketName: { type: String, required: true }, // e.g. "Early Bird"
     ticketNumber: {

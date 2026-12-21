@@ -23,7 +23,7 @@ exports.handlers = authorize => ({
       const record = await getRecord(venueId, booking);
       const canFinance = await financeAccess(req.user.id, venue);
       const summary = canFinance ? paymentSummary(booking, record) : null;
-      const safe = canFinance ? { ...record, refunds: (record.refunds || []).map(f => ({ ...f, receipt: f.receipt?.uploadedAt ? { uploadedAt: f.receipt.uploadedAt } : undefined })) } : { ...record, refundAccount: undefined, agreedPrice: undefined, openingPaidMinor: undefined, bookingSnapshot: undefined, payments: [], refunds: [] };
+      const safe = canFinance ? { ...record, refunds: (record.refunds || []).map(f => ({ ...f, receipt: f.receipt?.uploadedAt ? { uploadedAt: f.receipt.uploadedAt } : undefined })) } : { ...record, refundAccount: undefined, agreedPrice: undefined, openingPaidMinor: undefined, cancellationFeeMinor: undefined, cancellationFeeReason: undefined, bookingSnapshot: undefined, payments: [], refunds: [] };
       return res.json({ success: true, data: { bookingStatus: booking.status, venueName: venue?.venueName || "", guestName: booking.guestDetails?.fullName || booking.guestName || "Guest", record: safe, summary, canFinance,
         confirmation: canFinance ? confirmationText(booking, record, venue.venueName) : null,
         sessions: (await attendanceForBookings([booking]))[0].attendance.sessions } });
@@ -36,7 +36,7 @@ exports.handlers = authorize => ({
       const access = await authorize(req.user.id, eventCenterId, false);
       if (!access.authorized) return res.status(403).json({ message: access.error });
       const venue = await Venue.findById(eventCenterId).lean();
-      if ((["PAYMENT", "REFUND_APPROVE", "REFUND_CONFIRM"].includes(req.body.action) || req.body.paymentDueDate !== undefined) && !await financeAccess(req.user.id, venue)) return res.status(403).json({ message: "Finance access is required." });
+      if ((["PAYMENT", "REFUND_APPROVE", "REFUND_CONFIRM", "RETAIN_CANCELLATION_FEE"].includes(req.body.action) || req.body.paymentDueDate !== undefined) && !await financeAccess(req.user.id, venue)) return res.status(403).json({ message: "Finance access is required." });
       const booking = await loadBooking(eventCenterId, req.params.bookingId);
       if (req.body.action === "HANDOVER") {
         const attendance = (await attendanceForBookings([booking]))[0].attendance;

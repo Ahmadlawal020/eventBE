@@ -3,6 +3,7 @@ const Booking = require("../../models/client/eventCenterBooking.schema");
 const Venue = require("../../models/client/eventCenter.schema");
 const Refund = require("../../models/client/eventCenterRefund.schema");
 const { hasVenuePermission } = require("../../services/venueAccess.service");
+const { resolveVenueTimeZone } = require("../../services/locationTimeZone");
 const filters = {
   ALL: {}, ACTIVE: { status: { $in: ["ACTIVE", "CONFIRMED", "PENDING_REVIEW"] } },
   CANCELLED: { status: "CANCELLED" },
@@ -14,7 +15,7 @@ const filters = {
 exports.list = async (req, res) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ message: "Invalid venue ID." });
-    const venue = await Venue.findById(req.params.id).select("createdBy venueName availability basePrice images location createdAt updatedAt").lean();
+    const venue = await Venue.findById(req.params.id).select("createdBy venueName timeZone availability basePrice images location createdAt updatedAt").lean();
     if (!venue) return res.status(404).json({ message: "Venue not found." });
     const canView =
       String(venue.createdBy) === String(req.user.id) ||
@@ -68,7 +69,7 @@ exports.list = async (req, res) => {
     const rows = [...result.rows.map(b => ({ ...b, bookingType: "PLATFORM" })), ...selectedManual]
       .sort((a, b) => +new Date(b.updatedAt || 0) - +new Date(a.updatedAt || 0) || String(b._id).localeCompare(String(a._id)))
       .slice((page - 1) * limit, page * limit);
-    res.json({ success: true, data: { venue: { _id: venue._id, venueName: venue.venueName }, rows, summary,
+    res.json({ success: true, data: { venue: { _id: venue._id, venueName: venue.venueName, timeZone: resolveVenueTimeZone(venue) }, rows, summary,
       pagination: { total, page, limit, pages: Math.ceil(total / limit) } } });
   } catch (error) { console.error("[VENUE REFUND WORKSPACE]", error); res.status(500).json({ message: "Could not load venue tickets and refunds." }); }
 };
@@ -76,8 +77,8 @@ exports.details = async (req, res) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ message: "Invalid booking ID." });
     const booking = await Booking.findById(req.params.id)
-      .select("organiser ticketNumber guestDetails selectedDates bookingUnit status paymentStatus totalPrice rescheduledPrice subtotalPrice cancellation cancellationPolicy checkIn paymentResolutionRequired refund bookingMode reviewDeadline eventCenter")
-      .populate("eventCenter", "venueName createdBy coOrganisers").lean();
+      .select("organiser ticketNumber guestDetails selectedDates bookingUnit bookingTimeZone venueSnapshot status paymentStatus totalPrice rescheduledPrice subtotalPrice cancellation cancellationPolicy checkIn paymentResolutionRequired refund bookingMode reviewDeadline eventCenter")
+      .populate("eventCenter", "venueName timeZone location createdBy coOrganisers").lean();
     if (!booking) return res.status(404).json({ message: "Booking not found." });
     const isOwner = String(booking.organiser) === String(req.user.id) || String(booking.eventCenter?.createdBy) === String(req.user.id);
     let canAccess = isOwner;
@@ -95,6 +96,7 @@ exports.details = async (req, res) => {
       }
     }
     if (!canAccess) return res.status(404).json({ message: "Booking not found." });
+    booking.bookingTimeZone = resolveVenueTimeZone(booking);
     const preview = booking.status === "CANCELLED" ? null : await require("../../services/venueCancellation.service").preview(booking);
     res.json({ success: true, data: { booking, preview } });
   } catch { res.status(500).json({ message: "Could not load booking." }); }

@@ -476,6 +476,18 @@ const getListingDetails = async (req, res) => {
         .json({ success: false, message: "Listing not found" });
     }
 
+    // Management must never see organiser manual/off-platform booking entries embedded in venue availability.
+    if (type === "event-center" && listing.availability) {
+      if (Array.isArray(listing.availability.unavailableDates)) {
+        listing.availability.unavailableDates =
+          listing.availability.unavailableDates.filter((entry) => entry?.type !== "MANUAL");
+      }
+      if (Array.isArray(listing.availability.unavailableSlots)) {
+        listing.availability.unavailableSlots =
+          listing.availability.unavailableSlots.filter((entry) => entry?.type !== "MANUAL");
+      }
+    }
+
     if (!geo.isGlobal(req.managementStaff)) {
       const allowed = await geo.locationsFor(req.managementStaff, "records.read");
       const allowedIds = new Set(allowed.map((l) => String(l._id)));
@@ -640,6 +652,18 @@ const updateListingStatus = async (req, res, next) => {
       return res
         .status(404)
         .json({ success: false, message: "Listing not found" });
+    }
+
+    // Management must never see organiser manual/off-platform booking entries embedded in venue availability.
+    if (type === "event-center" && listing.availability) {
+      if (Array.isArray(listing.availability.unavailableDates)) {
+        listing.availability.unavailableDates =
+          listing.availability.unavailableDates.filter((entry) => entry?.type !== "MANUAL");
+      }
+      if (Array.isArray(listing.availability.unavailableSlots)) {
+        listing.availability.unavailableSlots =
+          listing.availability.unavailableSlots.filter((entry) => entry?.type !== "MANUAL");
+      }
     }
 
     if (!geo.isGlobal(req.managementStaff)) {
@@ -937,6 +961,18 @@ const updateListing = async (req, res) => {
       return res
         .status(404)
         .json({ success: false, message: "Listing not found" });
+    }
+
+    // Management must never see organiser manual/off-platform booking entries embedded in venue availability.
+    if (type === "event-center" && listing.availability) {
+      if (Array.isArray(listing.availability.unavailableDates)) {
+        listing.availability.unavailableDates =
+          listing.availability.unavailableDates.filter((entry) => entry?.type !== "MANUAL");
+      }
+      if (Array.isArray(listing.availability.unavailableSlots)) {
+        listing.availability.unavailableSlots =
+          listing.availability.unavailableSlots.filter((entry) => entry?.type !== "MANUAL");
+      }
     }
 
     if (!geo.isGlobal(req.managementStaff)) {

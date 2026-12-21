@@ -9,6 +9,7 @@ const UserEventTicket = require("../../models/client/userEventTicket.schema");
 const StaffInvitation = require("../../models/client/staffInvitation.schema");
 const CoOrganiserInvitation = require("../../models/client/coOrganiserInvitation.schema");
 const AdminAuditLog = require("../../models/management/adminAuditLog.schema");
+const ListingReport = require("../../models/client/listingReport.schema");
 
 const getAdminOverview = async (req, res) => {
   try {
@@ -69,6 +70,8 @@ const getAdminOverview = async (req, res) => {
       // Revenue trend: daily revenue for last 30 days
       dailyEventRevenue,
       dailyVenueRevenue,
+      openListingReports,
+      criticalListingReports,
     ] = await Promise.all([
       User.countDocuments(),
       User.countDocuments({ isActive: true }),
@@ -138,6 +141,15 @@ const getAdminOverview = async (req, res) => {
         }},
         { $sort: { _id: 1 } },
       ]),
+      ListingReport.countDocuments({
+        ...listingGeoFilter,
+        status: { $in: ["OPEN", "INVESTIGATING"] },
+      }),
+      ListingReport.countDocuments({
+        ...listingGeoFilter,
+        status: { $in: ["OPEN", "INVESTIGATING"] },
+        severity: "CRITICAL",
+      }),
     ]);
 
     const actionRequiredListings = actionRequiredEvents + actionRequiredEventCenters;
@@ -187,6 +199,8 @@ const getAdminOverview = async (req, res) => {
           soldEventTickets,
           ticketTypes,
           pendingInvites,
+          openListingReports,
+          criticalListingReports,
         },
         deltas: {
           users: { current: newUsersThisPeriod, previous: newUsersLastPeriod, delta: calcDelta(newUsersThisPeriod, newUsersLastPeriod) },
@@ -290,7 +304,7 @@ const getAdminNotifications = async (req, res) => {
     const items = [];
 
     if (isMod || isScoped) {
-      const [pendingEvents, pendingVenues] = await Promise.all([
+      const [pendingEvents, pendingVenues, openReports, criticalReports] = await Promise.all([
         Event.countDocuments({
           ...listingGeoFilter,
           status: { $in: ["PENDING_REVIEW", "ACTION_REQUIRED"] },
@@ -298,6 +312,15 @@ const getAdminNotifications = async (req, res) => {
         EventCenter.countDocuments({
           ...listingGeoFilter,
           status: { $in: ["PENDING_REVIEW", "ACTION_REQUIRED"] },
+        }),
+        ListingReport.countDocuments({
+          ...listingGeoFilter,
+          status: { $in: ["OPEN", "INVESTIGATING"] },
+        }),
+        ListingReport.countDocuments({
+          ...listingGeoFilter,
+          status: { $in: ["OPEN", "INVESTIGATING"] },
+          severity: "CRITICAL",
         }),
       ]);
       const totalMod = pendingEvents + pendingVenues;
@@ -309,6 +332,19 @@ const getAdminNotifications = async (req, res) => {
           severity: "warning",
           href: "/content-moderation",
           count: totalMod,
+        });
+      }
+      if (openReports > 0) {
+        items.push({
+          id: "listing-reports",
+          title:
+            criticalReports > 0
+              ? "Critical safety reports pending"
+              : "Listing reports awaiting review",
+          message: `${openReports} open report${openReports === 1 ? "" : "s"}${criticalReports > 0 ? ` (${criticalReports} critical)` : ""} need moderation review.`,
+          severity: criticalReports > 0 ? "critical" : "warning",
+          href: "/incident-reports",
+          count: openReports,
         });
       }
     }

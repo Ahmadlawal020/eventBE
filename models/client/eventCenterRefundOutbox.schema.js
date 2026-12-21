@@ -1,14 +1,30 @@
 const mongoose = require("mongoose");
 const schema = new mongoose.Schema({
   key: { type: String, required: true, unique: true },
-  recipient: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: function () { return !this.manualBookingClaim?.email; } },
+  recipient: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "User",
+    required: function () {
+      return !this.manualBookingClaim?.email && !this.manualBookingEmail?.email;
+    },
+  },
   sender: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
   type: { type: String, required: true },
   title: { type: String, required: true },
   message: { type: String, required: true },
   data: mongoose.Schema.Types.Mixed,
   receipt: mongoose.Schema.Types.Mixed,
-  manualBookingClaim: { email: String, name: String, venueName: String, bookingId: String, operationsId: String, token: String, expiresAt: Date },
+  manualBookingClaim: {
+    email: String,
+    name: String,
+    venueName: String,
+    bookingId: String,
+    operationsId: String,
+    token: String,
+    expiresAt: Date,
+    bookingDetails: mongoose.Schema.Types.Mixed,
+  },
+  manualBookingEmail: mongoose.Schema.Types.Mixed,
   channels: { type: [String], default: undefined },
   inAppSentAt: Date,
   emailSentAt: Date,

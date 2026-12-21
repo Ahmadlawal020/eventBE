@@ -69,6 +69,7 @@ function controllerFixture(owner = true) {
     mongoose: {},
   };
   mocks["../../services/venueMoney.service"] = require("../services/venueMoney.service");
+  mocks["../../services/locationTimeZone"] = require("../services/locationTimeZone");
   mocks["../../models/client/eventCenterRefund.schema"] = { find: () => ({ select: () => ({ lean: async () => [] }) }) };
   mocks["../../models/client/organiserExpense.schema"] = { find: () => ({ select: () => ({ lean: async () => [] }) }) };
   const sandbox = { require: id => { assert.ok(id in mocks, id); return mocks[id]; }, module: { exports: {} }, console };

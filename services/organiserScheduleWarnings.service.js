@@ -1,10 +1,12 @@
 const { createHash } = require("crypto");
 const { bookingSessions, dayOf, instant } = require("./bookingAttendance.service");
+const { resolveVenueTimeZone } = require("./locationTimeZone");
 const { assertVenueSchedule, lastBookableDay } = require("./venueBookingRules.service");
 const { fail } = require("./venueAccess.service");
 function scheduleWarnings(venue, dates, unit, { bookingId, platformLast, now = new Date() } = {}) {
-  const a = venue.availability || {}, sessions = bookingSessions({ selectedDates: dates, bookingUnit: unit });
-  const today = dayOf(now), warnings = [];
+  const venueTz = resolveVenueTimeZone(venue);
+  const a = venue.availability || {}, sessions = bookingSessions({ selectedDates: dates, bookingUnit: unit }, venueTz);
+  const today = dayOf(now, venueTz), warnings = [];
   const add = (code, date, message) => { if (!warnings.some(w => w.code === code && w.date === date && w.message === message)) warnings.push({ code, date, message }); };
   // Overrides never allow an occupied session or a date/time already in the past.
   assertVenueSchedule({ ...venue, availability: { ...a, preparationTime: 0 } }, dates, unit, { bookingId, now, checkTiming: false });
@@ -21,7 +23,7 @@ function scheduleWarnings(venue, dates, unit, { bookingId, platformLast, now = n
     if (platformLast && s.date > platformLast) add("PLATFORM_WINDOW", s.date, `${s.date} is after the customer booking window (${platformLast}).`);
     if (s.date === today && a.advanceNotice?.sameDayCutoffTime) {
       const cutoff = a.advanceNotice.sameDayCutoffTime;
-      if (now >= new Date(instant(today, minutes(cutoff)))) add("SAME_DAY_CUTOFF", s.date, `${s.date}: the same-day cutoff of ${cutoff} has passed.`);
+      if (now >= new Date(instant(today, minutes(cutoff), venueTz))) add("SAME_DAY_CUTOFF", s.date, `${s.date}: the same-day cutoff of ${cutoff} has passed.`);
     }
     const hours = (+new Date(s.endsAt) - +new Date(s.startsAt)) / 3600000;
     duration += unit === "hour" ? hours : 1;
@@ -33,7 +35,7 @@ function scheduleWarnings(venue, dates, unit, { bookingId, platformLast, now = n
     }
     if (buffer > 0) for (const entry of [...(a.unavailableDates || []), ...(a.unavailableSlots || [])]) {
       if (entry.holdId || (bookingId && String(entry.bookingId) === String(bookingId))) continue;
-      for (const occupied of bookingSessions({ selectedDates: [entry], bookingUnit: entry.startTime ? "hour" : "day" })) {
+      for (const occupied of bookingSessions({ selectedDates: [entry], bookingUnit: entry.startTime ? "hour" : "day" }, venueTz)) {
         if (+new Date(s.startsAt) < +new Date(occupied.endsAt) + buffer && +new Date(s.endsAt) > +new Date(occupied.startsAt) - buffer)
           add("PREPARATION_TIME", s.date, `${s.date}${unit === "hour" ? ` ${s.startTime}-${s.endTime}` : ""} is within ${a.preparationTime} ${unit}(s) preparation time of the reservation on ${occupied.date}${unit === "hour" ? ` ${occupied.startTime}-${occupied.endTime}` : ""}.`);
       }
@@ -45,12 +47,13 @@ function scheduleWarnings(venue, dates, unit, { bookingId, platformLast, now = n
 }
 async function getWarnings(venue, dates, unit, options = {}) {
   const settings = await require("./eventCenterSettings.service").getEventCenterSettings();
-  const platformLast = settings.booking.maximumBookingDate || lastBookableDay(dayOf(options.now || new Date()), settings.booking.maximumBookingWindowMonths || 12);
+  const venueTz = resolveVenueTimeZone(venue);
+  const platformLast = settings.booking.maximumBookingDate || lastBookableDay(dayOf(options.now || new Date(), venueTz), settings.booking.maximumBookingWindowMonths || 12);
   return scheduleWarnings(venue, dates, unit, { ...options, platformLast });
 }
-function requireAcceptance(previous, changes, warnings, token) {
+function requireAcceptance(previous, changes, warnings, token, { hashChanges = changes, hashWarnings = warnings } = {}) {
   if (!warnings.length) return;
-  const reviewToken = createHash("sha256").update(JSON.stringify({ id: String(previous._id), updatedAt: previous.updatedAt, changes, warnings })).digest("hex");
+  const reviewToken = createHash("sha256").update(JSON.stringify({ id: String(previous._id), updatedAt: previous.updatedAt, changes: hashChanges, warnings: hashWarnings })).digest("hex");
   if (token !== reviewToken) throw Object.assign(fail(409, "Review these availability exceptions before saving the booking."), { code: "SCHEDULE_REVIEW_REQUIRED", warnings, reviewToken });
 }
 module.exports = { scheduleWarnings, getWarnings, requireAcceptance };

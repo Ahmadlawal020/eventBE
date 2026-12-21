@@ -37,6 +37,7 @@ const adminAuditLogSchema = new mongoose.Schema(
         "EventCenterRefund",
         "VenuePayout",
         "VenueReview",
+        "ListingReport",
         "AdminBroadcast",
         "ReferralPolicy",
         "ReferralAdjustment",

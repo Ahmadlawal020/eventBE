@@ -26,27 +26,107 @@ function target(record,id) { const f=record.refunds.find(f=>f.id===id); if(!f)th
 function editable(f,settlementId) {
   if(f.status!=="APPROVED" || !f.settlement?.id || f.settlement.id!==settlementId)throw fail(409,"Prepare this refund and refresh its status before uploading proof.");
 }
-async function commit(context,action,actor,session,reason) {
-  const {venue,record}=context;
-  if(venue.archivedAt)throw fail(409,"This venue is archived.");
-  if (!String(record.bookingId).startsWith("manual-") && await require("../models/client/eventCenterBooking.schema").exists({ _id: record.bookingId, rescheduleCheckoutId: { $ne: null } }).session(session)) throw fail(409,"Finish or check the pending reschedule payment before changing refund details.");
-  await Venue.updateOne({_id:venue._id},{$inc:{bookingVersion:1}},{session});
-  record.revision += 1;record.audit.push({action,actor,at:new Date(),reason:reason || "Manual refund updated"});
-  await record.save({session});
+async function commit(context, action, actor, session, reason, targetRefund = null) {
+  const { venue, record } = context;
+  if (venue.archivedAt) throw fail(409, "This venue is archived.");
+  const isManualBooking = String(record.bookingId).startsWith("manual-");
+  if (!isManualBooking && await require("../models/client/eventCenterBooking.schema").exists({ _id: record.bookingId, rescheduleCheckoutId: { $ne: null } }).session(session)) throw fail(409, "Finish or check the pending reschedule payment before changing refund details.");
+  await Venue.updateOne({ _id: venue._id }, { $inc: { bookingVersion: 1 } }, { session });
+  record.revision += 1;
+  record.audit.push({ action, actor, at: new Date(), reason: reason || "Manual refund updated" });
+  await record.save({ session });
   const hostRecipients = [...new Set([venue.createdBy, ...(venue.coOrganisers || [])].filter(Boolean).map(String))];
   const customerRecipient = record.customerId ? String(record.customerId) : null;
   const venueLabel = venue.venueName || "Venue";
+  const bookingEmailSvc = require("./manualBookingEmail.service");
+  const venueEntry = (!record.bookingSnapshot?.guestDetails?.email && isManualBooking)
+    ? [...(venue.availability?.unavailableDates || []), ...(venue.availability?.unavailableSlots || [])]
+        .find(item => item?.type === "MANUAL" && item.bookingId === record.bookingId)
+    : null;
+  const clientEmail = String(
+    record.bookingSnapshot?.guestDetails?.email ||
+    context.booking?.guestDetails?.email ||
+    venueEntry?.clientEmail ||
+    "",
+  ).trim();
+  const clientName = record.bookingSnapshot?.guestName || context.booking?.guestName || venueEntry?.clientName || "Guest";
+  const currency = record.agreedPrice?.currency || record.bookingSnapshot?.totalPrice?.currency || venue.basePrice?.currency || "NGN";
+  let clientEmailQueued = false;
+
+  if (isManualBooking && ["PREPARE", "REFUND_RECEIPT", "CANCEL_REFUND"].includes(action) && bookingEmailSvc.isValidEmail(clientEmail)) {
+    const amountLabel = targetRefund?.amountMinor != null
+      ? bookingEmailSvc.formatMinorMoney(targetRefund.amountMinor, currency)
+      : "";
+    let emailSpec = null;
+    if (action === "PREPARE") {
+      const bank = targetRefund?.settlement?.bankDetails;
+      const maskedAcc = bookingEmailSvc.maskAccountNumber(bank?.accountNumber);
+      const methodLabel = bookingEmailSvc.formatPaymentMethod(targetRefund?.settlement?.method);
+      emailSpec = {
+        subject: `Refund payment being prepared — ${venueLabel}`,
+        heading: "Refund Payment Being Prepared",
+        intro: `${venueLabel} is preparing your refund transfer.`,
+        details: [
+          { label: "Booking reference", value: record.bookingId },
+          ...(amountLabel ? [{ label: "Refund amount", value: amountLabel }] : []),
+          ...(methodLabel ? [{ label: "Payment method", value: methodLabel }] : []),
+          ...(bank?.bankName || bank?.bankCode ? [{ label: "Destination bank", value: bank.bankName || bank.bankCode }] : []),
+          ...(bank?.accountName ? [{ label: "Account holder", value: bank.accountName }] : []),
+          ...(maskedAcc ? [{ label: "Account number", value: maskedAcc }] : []),
+        ],
+        note: "We will send another confirmation email as soon as payment proof is uploaded and the transfer is marked sent.",
+      };
+    } else if (action === "REFUND_RECEIPT") {
+      emailSpec = {
+        subject: `Refund payment proof uploaded — ${venueLabel}`,
+        heading: "Refund Payment Proof Uploaded",
+        intro: `${venueLabel} uploaded payment proof for your refund.`,
+        details: [
+          { label: "Booking reference", value: record.bookingId },
+          ...(amountLabel ? [{ label: "Refund amount", value: amountLabel }] : []),
+        ],
+        note: "Once the organiser marks the refund as sent, you will receive your final transfer confirmation email.",
+      };
+    } else if (action === "CANCEL_REFUND") {
+      emailSpec = {
+        subject: `Refund approval cancelled — ${venueLabel}`,
+        heading: "Refund Approval Cancelled",
+        intro: `An unpaid refund installment on your booking at ${venueLabel} was cancelled before any transfer was sent.`,
+        details: [
+          { label: "Booking reference", value: record.bookingId },
+          ...(amountLabel ? [{ label: "Cancelled amount", value: amountLabel }] : []),
+          ...(reason ? [{ label: "Reason", value: reason }] : []),
+        ],
+      };
+    }
+    if (emailSpec) {
+      clientEmailQueued = await bookingEmailSvc.queueManualBookingEmail({
+        key: `manual-email:refund:${record._id}:${record.revision}`,
+        email: clientEmail,
+        name: clientName,
+        venue,
+        bookingId: record.bookingId,
+        ...emailSpec,
+      }, session);
+    }
+  }
+
+  const customerChannelOverride = clientEmailQueued ? { channels: ["in_app", "push"] } : {};
   const notices = [];
   if (action === "BANK_DETAILS") {
-    for (const recipient of hostRecipients) {
-      notices.push({
-        key: `manual-refund:${record._id}:${record.revision}:${recipient}`,
-        recipient,
-        type: "SYSTEM",
-        title: "Refund bank details submitted",
-        message: `${venueLabel}: a client submitted their bank details for a reschedule refund. Tap to review and settle.`,
-        data: { screen: "VenueBookingOperations", venueId: String(venue._id), bookingId: record.bookingId, ticketId: record.bookingId },
-      });
+    if (!hostRecipients.includes(String(actor))) {
+      for (const recipient of hostRecipients) {
+        notices.push({
+          key: `manual-refund:${record._id}:${record.revision}:${recipient}`,
+          recipient,
+          type: "SYSTEM",
+          title: "Refund bank details submitted",
+          message: isManualBooking
+            ? `${venueLabel}: a client submitted their bank details for a booking refund. Tap to review and settle.`
+            : `${venueLabel}: a client submitted their bank details for a reschedule refund. Tap to review and settle.`,
+          data: { screen: "VenueBookingOperations", venueId: String(venue._id), bookingId: record.bookingId, ticketId: record.bookingId },
+        });
+      }
     }
   } else if ((action === "PREPARE" || action === "REFUND_RECEIPT") && customerRecipient) {
     notices.push({
@@ -57,7 +137,8 @@ async function commit(context,action,actor,session,reason) {
       message: action === "REFUND_RECEIPT"
         ? `${venueLabel}: payment proof was uploaded for your refund. Open your booking to review.`
         : `${venueLabel}: your refund payment is being prepared. Open your booking for the latest status.`,
-      data: { screen: String(record.bookingId).startsWith("manual-") ? "ManualVenueBooking" : "TicketDetails", venueId: String(venue._id), bookingId: record.bookingId, ticketId: record.bookingId },
+      ...customerChannelOverride,
+      data: { screen: isManualBooking ? "ManualVenueBooking" : "TicketDetails", venueId: String(venue._id), bookingId: record.bookingId, ticketId: record.bookingId },
     });
   } else {
     const allRecipients = [...new Set([...hostRecipients, ...(customerRecipient ? [customerRecipient] : [])])];
@@ -69,7 +150,8 @@ async function commit(context,action,actor,session,reason) {
         type: "SYSTEM",
         title: "Refund arrangement updated",
         message: `${venueLabel}: open your booking for the latest refund details.`,
-        data: { screen: isHost ? "VenueBookingOperations" : String(record.bookingId).startsWith("manual-") ? "ManualVenueBooking" : "TicketDetails", venueId: String(venue._id), bookingId: record.bookingId, ticketId: record.bookingId },
+        ...(!isHost ? customerChannelOverride : {}),
+        data: { screen: isHost ? "VenueBookingOperations" : isManualBooking ? "ManualVenueBooking" : "TicketDetails", venueId: String(venue._id), bookingId: record.bookingId, ticketId: record.bookingId },
       });
     }
   }
@@ -83,6 +165,7 @@ async function update(venueId,bookingId,actor,payload) {
     const isCancelledPlatform = !String(bookingId).startsWith("manual-") && booking?.status === "CANCELLED";
     if(record.revision!==payload.expectedRevision)throw fail(409,"Refund details changed. Refresh and try again.");
     let auditReason = String(payload.reason || "").slice(0,500);
+    let targetRefund = null;
     if(payload.action==="BANK_DETAILS") {
       if(isCancelledPlatform && !record.refunds.some(f => f.status === "APPROVED" || f.status === "SENT")) throw fail(409, "This booking has been cancelled. Submit bank details in your cancellation refund instead.");
       if(!String(bookingId).startsWith("manual-") && record.customerId && !customer)throw fail(403,"The linked customer must supply their own bank details.");
@@ -91,6 +174,7 @@ async function update(venueId,bookingId,actor,payload) {
     } else {
       if(!manager)throw fail(403,"Finance access is required to prepare a refund.");
       const f=target(record,payload.refundId);
+      targetRefund = f;
       if(f.status!=="APPROVED")throw fail(409,f.status==="CANCELLED"?"This refund has already been cancelled.":"This refund has already been sent.");
       if(payload.action==="PREPARE") {
         if(isCancelledPlatform) throw fail(409, "This booking has been cancelled. Use the cancellation refund workflow instead.");
@@ -99,12 +183,16 @@ async function update(venueId,bookingId,actor,payload) {
         const bankDetails=payload.method==="BANK_TRANSFER"?normalizeRefundBankDetails(record.refundAccount?.toObject() || {}):undefined;
         f.settlement={id:randomUUID(),method:payload.method,bankDetails,preparedAt:new Date()};
       } else if(payload.action==="RELEASE_PREPARATION") {
-        if(!f.settlement?.id || f.receipt?.uploadedAt || payload.confirmNoPayment!==true || typeof payload.reason!=="string" || !payload.reason.trim())throw fail(409,"Only an unpaid preparation without proof can be released. Confirm no money was sent and record a reason.");
+        if(!f.settlement?.id || payload.confirmNoPayment!==true || typeof payload.reason!=="string" || !payload.reason.trim())throw fail(409,"Only an unpaid preparation can be released. Confirm no money was sent and record a reason.");
+        if(f.receipt?.publicId && mongoose.connection.readyState===1)await Upload.updateOne({publicId:f.receipt.publicId},{$set:{state:"PENDING",cleanupAfter:new Date(Date.now()+86400000)}},{session});
+        f.receipt=undefined;
         f.settlement=undefined;
       } else if(payload.action==="CANCEL_REFUND") {
-        if(f.receipt?.uploadedAt || payload.confirmNoPayment!==true)throw fail(409,"Only an unpaid refund without proof can be cancelled. Confirm no money was sent.");
-        if(f.settlement?.id && (typeof payload.reason!=="string" || !payload.reason.trim()))throw fail(409,"Record a reason confirming no money was sent before cancelling a prepared refund.");
+        if(payload.confirmNoPayment!==true)throw fail(409,"Only an unpaid refund can be cancelled. Confirm no money was sent.");
+        if((f.settlement?.id || f.receipt?.uploadedAt) && (typeof payload.reason!=="string" || !payload.reason.trim()))throw fail(409,"Record a reason confirming no money was sent before cancelling a prepared refund.");
         const cancelReason=typeof payload.reason==="string" && payload.reason.trim() ? payload.reason.trim().slice(0,500) : "Unpaid refund approval cancelled";
+        if(f.receipt?.publicId && mongoose.connection.readyState===1)await Upload.updateOne({publicId:f.receipt.publicId},{$set:{state:"PENDING",cleanupAfter:new Date(Date.now()+86400000)}},{session});
+        f.receipt=undefined;
         f.status="CANCELLED";
         f.settlement=undefined;
         f.cancelledAt=new Date();
@@ -113,7 +201,7 @@ async function update(venueId,bookingId,actor,payload) {
         auditReason=cancelReason;
       } else throw fail(400,"Unknown refund action.");
     }
-    await commit(context,payload.action,actor,session,auditReason);
+    await commit(context,payload.action,actor,session,auditReason,targetRefund);
     return publicDetails(context);
   });
 }
@@ -149,7 +237,7 @@ async function completeUpload(venueId,bookingId,refundId,actor,{publicId,settlem
     if(!claimed)throw fail(409,"Receipt upload expired. Select the receipt again.");
     if(f.receipt?.publicId)await Upload.updateOne({publicId:f.receipt.publicId},{$set:{state:"PENDING",cleanupAfter:new Date(Date.now()+86400000)}},{session});
     f.receipt={publicId,format:asset.format,uploadedAt:new Date(),settlementId};
-    await commit(context,"REFUND_RECEIPT",actor,session);
+    await commit(context,"REFUND_RECEIPT",actor,session,undefined,f);
     return publicDetails(context);
   });
 }

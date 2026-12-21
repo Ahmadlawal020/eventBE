@@ -13,7 +13,16 @@ const {
   organiserMeetsPublishingRequirements,
   validateEventPayload,
 } = require("../../services/eventSettings.service");
-const { realignTicketSalesWindows } = require("../../services/ticketSalesWindow.service");
+const {
+  realignTicketSalesWindows,
+  reopenExpiredTicketSalesWindows,
+} = require("../../services/ticketSalesWindow.service");
+const {
+  DEFAULT_TIME_ZONE,
+  hasLocationCountry,
+  resolveEventTimeZone,
+  resolveTimeZoneFromLocation,
+} = require("../../services/locationTimeZone");
 
 
 async function canManageEventListing(event, userId) {
@@ -44,6 +53,7 @@ const createEvent = async (req, res) => {
     ticketGuide,
     cancellationRefundProcess,
     cancellationRefundTimeline,
+    cancellationRefundMinDays,
     cancellationRefundDays,
     arrivalGuide,
     performers,
@@ -71,6 +81,7 @@ const createEvent = async (req, res) => {
         ticketGuide,
         ...(cancellationRefundProcess !== undefined ? { cancellationRefundProcess } : {}),
         ...(cancellationRefundTimeline !== undefined ? { cancellationRefundTimeline } : {}),
+        ...(cancellationRefundMinDays !== undefined ? { cancellationRefundMinDays } : {}),
         ...(cancellationRefundDays !== undefined ? { cancellationRefundDays } : {}),
         arrivalGuide,
         performers,
@@ -101,34 +112,39 @@ const createEvent = async (req, res) => {
       status = canAutoPublish ? "LISTED" : "ACTION_REQUIRED";
     }
 
-    const newEvent = new Event({
-      title,
-      shortDescription,
-      description,
-      images,
-      highlights,
-      amenities,
-      eventType,
-      ageRestriction,
-      schedule: payload.schedule,
-      location,
-      capacity,
-      status,
-      createdBy: req.user.id,
-      safety,
-      safetyConsiderations,
-      ticketGuide: payload.ticketGuide,
-      cancellationRefundProcess: payload.cancellationRefundProcess,
-      cancellationRefundTimeline: payload.cancellationRefundTimeline,
-      cancellationRefundDays: payload.cancellationRefundDays,
-      arrivalGuide: payload.arrivalGuide,
-      performers,
-      entry,
-    });
+    const eventId = new mongoose.Types.ObjectId();
 
     const savedEvent = await mongoose.connection.transaction(async session => {
+      // Construct inside the transaction callback so Mongoose keeps isNew: true
+      // if MongoDB retries the transaction after a transient error.
+      const newEvent = new Event({
+        _id: eventId,
+        title,
+        shortDescription,
+        description,
+        images,
+        highlights,
+        amenities,
+        eventType,
+        ageRestriction,
+        schedule: payload.schedule,
+        location,
+        capacity,
+        status,
+        createdBy: req.user.id,
+        safety,
+        safetyConsiderations,
+        ticketGuide: payload.ticketGuide,
+        cancellationRefundProcess: payload.cancellationRefundProcess,
+        cancellationRefundTimeline: payload.cancellationRefundTimeline,
+        cancellationRefundMinDays: payload.cancellationRefundMinDays,
+        cancellationRefundDays: payload.cancellationRefundDays,
+        arrivalGuide: payload.arrivalGuide,
+        performers,
+        entry,
+      });
       if (images?.length || performers?.length) await require("../../services/eventMedia.service").attachMedia(
-        { images, performers }, {}, newEvent._id, req.user.id, session);
+        { images, performers }, {}, eventId, req.user.id, session);
       const created = await newEvent.save({ session });
       const { recordEventActivity } = require("../../services/recordAudit.service");
       await recordEventActivity({
@@ -329,7 +345,7 @@ const updateEvent = async (req, res) => {
       return res.status(409).json({ success: false, message: "You can't update this field because the event has been cancelled." });
     }
 
-    const policyEdit = ["cancellationRefundProcess", "cancellationRefundTimeline", "cancellationRefundDays"].some(key => Object.hasOwn(req.body, key) || Object.hasOwn(req.body.ticketGuide || {}, key));
+    const policyEdit = ["cancellationRefundProcess", "cancellationRefundTimeline", "cancellationRefundMinDays", "cancellationRefundDays"].some(key => Object.hasOwn(req.body, key) || Object.hasOwn(req.body.ticketGuide || {}, key));
     if ((policyEdit || req.body.expectedUpdatedAt !== undefined) && (!req.body.expectedUpdatedAt || +new Date(req.body.expectedUpdatedAt) !== +new Date(prevEvent.updatedAt))) {
       return res.status(409).json({ success: false, message: "This event changed since you started editing. Reload the latest settings before saving." });
     }
@@ -418,6 +434,26 @@ const updateEvent = async (req, res) => {
             prevEvent.location?.coordinates?.longitude,
         },
       };
+
+      if (hasLocationCountry(updatePayload.location)) {
+        const prevSchedule = prevEvent.schedule?.toObject
+          ? prevEvent.schedule.toObject()
+          : prevEvent.schedule || {};
+        updatePayload.schedule = {
+          ...prevSchedule,
+          ...(updatePayload.schedule || {}),
+          timeZone: resolveTimeZoneFromLocation(updatePayload.location),
+        };
+      }
+    } else if (
+      updatePayload.schedule &&
+      !updatePayload.schedule.timeZone &&
+      hasLocationCountry(prevEvent.location)
+    ) {
+      updatePayload.schedule = {
+        ...updatePayload.schedule,
+        timeZone: resolveTimeZoneFromLocation(prevEvent.location),
+      };
     }
 
     /* ================================
@@ -488,6 +524,7 @@ const updateEvent = async (req, res) => {
     }
     delete updatePayload.isDraft;
     let adjustedTicketCount = 0;
+    let reopenedTicketCount = 0;
     let postCommitEventNotify = null;
     const updatedEvent = await mongoose.connection.transaction(async session => {
       const locked = await Event.findOneAndUpdate(
@@ -537,6 +574,9 @@ const updateEvent = async (req, res) => {
         { _id: locked._id, occurrence: updatePayload.occurrence ?? locked.occurrence, capacity: updatePayload.capacity ?? locked.capacity }, 0, session);
       const result = await Event.findByIdAndUpdate(id, { $set: updatePayload }, { new: true, runValidators: true, session });
       if (updatePayload.schedule) {
+        if (restarted) {
+          reopenedTicketCount = await reopenExpiredTicketSalesWindows(id, result.schedule, null, session);
+        }
         adjustedTicketCount = await realignTicketSalesWindows(id, result.schedule?.to || result.schedule?.from, null, session);
         if (!restarted) {
           const UserTicket = require("../../models/client/userEventTicket.schema");
@@ -546,9 +586,10 @@ const updateEvent = async (req, res) => {
           await UserTicket.updateMany(filter, { $set: { validSchedule: result.schedule } }, { session });
           const rawFrom = result.schedule?.from || locked.schedule?.from;
           const parsedFrom = rawFrom ? new Date(rawFrom) : null;
-          const bookingTz =
-            (typeof process !== "undefined" && process.env?.BOOKING_TIME_ZONE) ||
-            "Africa/Lagos";
+          const bookingTz = resolveEventTimeZone(
+            result,
+            resolveEventTimeZone(locked, DEFAULT_TIME_ZONE),
+          );
           const formattedStart =
             parsedFrom && Number.isFinite(parsedFrom.getTime())
               ? new Intl.DateTimeFormat("en-GB", {
@@ -648,13 +689,22 @@ const updateEvent = async (req, res) => {
       }
     }
 
+    const notices = [];
+    if (reopenedTicketCount > 0) {
+      notices.push(`${reopenedTicketCount} ticket tier(s) had their sales window reopened to match the new event end time.`);
+    }
+    if (adjustedTicketCount > 0) {
+      notices.push(`${adjustedTicketCount} ticket tier(s) had their sales end time adjusted to match the new event end time.`);
+    }
+
     res.json({
       success: true,
-      message: adjustedTicketCount > 0
-        ? `Event updated successfully. ${adjustedTicketCount} ticket tier(s) had their sales end time adjusted to match the new event end time.`
+      message: notices.length > 0
+        ? `Event updated successfully. ${notices.join(" ")}`
         : "Event updated successfully",
       data: updatedEvent,
       adjustedTicketCount,
+      reopenedTicketCount,
     });
 
   } catch (err) {
@@ -811,6 +861,10 @@ const deleteEvent = async (req, res) => {
   const { id } = req.params;
 
   try {
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ success: false, message: "Invalid event ID." });
+    }
+
     const event = await Event.findById(id);
 
     if (!event) {
@@ -827,25 +881,88 @@ const deleteEvent = async (req, res) => {
       });
     }
 
-    // 1️⃣ Delete associated tickets
-    await mongoose.connection.transaction(async session => {
-      const draft = await Event.findOneAndUpdate({ _id: id, status: "IN_PROGRESS", createdBy: req.user.id },
-        { $inc: { saleVersion: 1 } }, { new: true, session });
-      if (!draft || await require("../../models/client/eventBooking.schema").exists({ eventId: id }).session(session) ||
-        await require("../../models/client/eventRefund.schema").exists({ eventId: id }).session(session)) {
-        throw Object.assign(new Error("Only unused drafts can be deleted. Cancel or unlist published events to preserve buyer and refund records."), { statusCode: 409 });
+    // 1️⃣ Delete associated tickets, media, and references for unused drafts
+    const mediaCleanupQueued = await mongoose.connection.transaction(async session => {
+      const draft = await Event.findOneAndUpdate(
+        { _id: id, status: "IN_PROGRESS", createdBy: req.user.id },
+        { $inc: { saleVersion: 1 } },
+        { new: true, session },
+      );
+      if (!draft) {
+        throw Object.assign(
+          new Error("Only unused drafts can be deleted. Cancel or unlist published events to preserve buyer and refund records."),
+          { statusCode: 409 },
+        );
       }
+      if (draft.legalHold?.active) {
+        throw Object.assign(
+          new Error("Event is under an active legal hold and cannot be deleted."),
+          { statusCode: 409 },
+        );
+      }
+
+      const EventBooking = require("../../models/client/eventBooking.schema");
+      const EventRefund = require("../../models/client/eventRefund.schema");
+      const UserEventTicket = require("../../models/client/userEventTicket.schema");
+      const [hasBooking, hasRefund, hasUserTicket] = await Promise.all([
+        EventBooking.exists({ eventId: id }).session(session),
+        EventRefund.exists({ eventId: id }).session(session),
+        UserEventTicket.exists({ eventId: id }).session(session),
+      ]);
+      if (hasBooking || hasRefund || hasUserTicket) {
+        throw Object.assign(
+          new Error("Only unused drafts can be deleted. Cancel or unlist published events to preserve buyer and refund records."),
+          { statusCode: 409 },
+        );
+      }
+
+      const EventMedia = require("../../models/client/eventMedia.schema");
+      const StaffInvitation = require("../../models/client/staffInvitation.schema");
+      const { Behavior: DiscoveryBehavior } = require("../../models/client/discovery.schema");
+
       await Ticket.deleteMany({ eventId: id }, { session });
+      const mediaRes = await EventMedia.updateMany(
+        { eventId: id, state: { $ne: "DELETED" } },
+        { $set: { cleanupAfter: new Date(), eventId: null } },
+        { session },
+      );
+
+      await Promise.all([
+        CoOrganiserInvitation.updateMany(
+          { "listings.listingId": id },
+          { $pull: { listings: { listingId: id } } },
+          { session },
+        ),
+        StaffInvitation.updateMany(
+          { "listings.listingId": id },
+          { $pull: { listings: { listingId: id } } },
+          { session },
+        ),
+        User.updateMany(
+          { wishlistEvents: id },
+          { $pull: { wishlistEvents: id } },
+          { session },
+        ),
+        DiscoveryBehavior.deleteMany(
+          { entityType: "Event", entityId: id },
+          { session },
+        ),
+      ]);
+
       await Event.deleteOne({ _id: id }, { session });
+      return mediaRes?.modifiedCount || 0;
     });
 
     // 3️⃣ Respond immediately so the client doesn't time out
     res.json({
       success: true,
-      message: "Event deleted successfully",
+      deleted: true,
+      message: "Draft event deleted permanently.",
     });
 
-    // Keep legacy storage assets until ownership is established by an upload registry.
+    if (mediaCleanupQueued > 0 && process.env.NODE_ENV !== "test") {
+      require("../../services/eventMedia.service").cleanupEventMedia().catch(() => {});
+    }
 
   } catch (err) {
     console.error("[DELETE EVENT]", err);

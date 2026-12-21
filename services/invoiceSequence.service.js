@@ -78,6 +78,8 @@ async function ensureVenueBookingInvoiceNumber({
 
   if (eventCenterId && rawId) {
     const BookingOperations = require("../models/client/bookingOperations.schema");
+    const { paymentSummary } = require("./bookingOperations.service");
+    const openingPaidMinor = booking ? paymentSummary(booking, {}).paidMinor : 0;
     const opId = `${eventCenterId}:${rawId}`;
     const updated = await BookingOperations.findOneAndUpdate(
       {
@@ -93,6 +95,7 @@ async function ensureVenueBookingInvoiceNumber({
         $setOnInsert: {
           eventCenter: eventCenterId,
           bookingId: rawId,
+          openingPaidMinor,
         },
       },
       { upsert: true, new: true }

@@ -8,8 +8,16 @@ function identity(body) {
   const items = (Array.isArray(body.items) ? body.items : []).map(item => ({
     product: String(item.product), quantity: item.quantity, pricePerUnit: item.pricePerUnit || 0,
   })).sort((a,b) => a.product.localeCompare(b.product));
+  const guest =
+    body.guestDetails && typeof body.guestDetails === "object"
+      ? {
+          fullName: String(body.guestDetails.fullName || "").trim(),
+          phoneNumber: String(body.guestDetails.phoneNumber || "").trim(),
+          email: String(body.guestDetails.email || "").trim().toLowerCase(),
+        }
+      : undefined;
   return { checkoutKey: body.idempotencyKey,
-    checkoutFingerprint: crypto.createHash("sha256").update(JSON.stringify({ eventId: String(body.eventId), paymentMethod: body.paymentMethod, items })).digest("hex") };
+    checkoutFingerprint: crypto.createHash("sha256").update(JSON.stringify({ eventId: String(body.eventId), paymentMethod: body.paymentMethod, items, ...(guest ? { guest } : {}) })).digest("hex") };
 }
 async function findAttempt(buyer, attempt) {
   const booking = await Booking.findOne({ buyer, checkoutKey: attempt.checkoutKey });
@@ -22,11 +30,11 @@ async function respond(bookingId, res) {
     throw fail("This checkout is closed. Check payment status before starting another order.", 409, { terminal: true, paymentReference: booking?.paymentReference });
   const publicBooking = () => {
     const data = booking.toObject();
-    for (const key of ["checkoutAccessCode", "checkoutUrl", "checkoutSubaccount", "initializationToken", "checkoutFingerprint"]) delete data[key];
+    for (const key of ["checkoutAccessCode", "checkoutUrl", "checkoutSubaccount", "payoutDestination", "initializationToken", "checkoutFingerprint"]) delete data[key];
     return data;
   };
   const result = async payment => res.json({ success: true, data: { booking: publicBooking(), pricing: booking.checkoutPricing,
-    ...(payment ? { payment } : { tickets: await Tickets.find({ bookingId, owner: booking.buyer }).lean() }) } });
+    ...(payment ? { payment } : { tickets: await Tickets.find({ bookingId }).lean() }) } });
   if (booking.paymentStatus === "COMPLETED") return result();
   if (booking.checkoutUrl && booking.checkoutAccessCode)
     return result({ reference: booking.paymentReference, access_code: booking.checkoutAccessCode, authorization_url: booking.checkoutUrl });
@@ -43,10 +51,25 @@ async function respond(bookingId, res) {
     if (booking.paymentStatus === "COMPLETED") return result();
     if (booking.checkoutUrl && booking.checkoutAccessCode) return result({ reference: booking.paymentReference, access_code: booking.checkoutAccessCode, authorization_url: booking.checkoutUrl });
     const gateway = require("./payment").getPaymentGateway();
-    const payment = await gateway.initializePayment({ email: booking.guestDetails.email, amount: booking.totalAmount / 100,
-      currency: booking.currency, reference: booking.paymentReference, subaccount: booking.checkoutSubaccount,
-      transactionCharge: booking.platformFeeAmount,
-      metadata: { type: "EVENT_TICKET", eventId: String(booking.eventId), buyerId: String(booking.buyer) } });
+    const isSplit = Boolean(booking.checkoutSubaccount) && booking.settlementModel !== "ESCROW";
+    const resolvedSettlementModel = booking.settlementModel || (isSplit ? "SPLIT" : "ESCROW");
+    const payment = await gateway.initializePayment({
+      email: booking.payerEmail || booking.guestDetails?.email,
+      amount: booking.totalAmount / 100,
+      currency: booking.currency,
+      reference: booking.paymentReference,
+      subaccount: isSplit ? booking.checkoutSubaccount : undefined,
+      transactionCharge: isSplit ? booking.platformFeeAmount : undefined,
+      bearer: isSplit ? "subaccount" : undefined,
+      metadata: {
+        type: "EVENT_TICKET",
+        eventId: String(booking.eventId),
+        buyerId: String(booking.buyer),
+        saleChannel: booking.saleChannel || "ONLINE",
+        settlementModel: resolvedSettlementModel,
+        ...(booking.issuedBy ? { issuedBy: String(booking.issuedBy) } : {}),
+      },
+    });
     await Booking.updateOne({ _id: bookingId, initializationToken: token },
       { $set: { checkoutAccessCode: payment.access_code, checkoutUrl: payment.authorization_url } });
     return result(payment);

@@ -165,6 +165,10 @@ const eventCenterSettingsSchema = new Schema(
         ZAR: { type: Number, default: 0, min: 0 },
       },
     },
+    escrow: {
+      releaseAfterCheckInHours: { type: Number, default: 12, min: 0, max: 168 },
+      noShowFallbackHours: { type: Number, default: 24, min: 0, max: 336 },
+    },
   },
   { timestamps: true },
 );

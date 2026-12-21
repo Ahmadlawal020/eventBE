@@ -52,6 +52,13 @@ async function deliverNotice(notice, token) {
     });
     return;
   }
+  if (notice.manualBookingEmail?.email) {
+    const sent = await require("./manualBookingEmail.service").deliverActivityEmail(notice);
+    await Outbox.updateOne(filter, {
+      $set: { completedAt: new Date(), ...(sent ? { emailSentAt: new Date() } : {}), lastError: null, lockedUntil: new Date(0) },
+    });
+    return;
+  }
   const user = await User.findById(notice.recipient).select("firstName email pushTokens notificationPreferences").lean();
   if (!user) throw Object.assign(new Error("Notification recipient no longer exists"), { permanent: true });
   const targetRole = resolveNotificationRole({

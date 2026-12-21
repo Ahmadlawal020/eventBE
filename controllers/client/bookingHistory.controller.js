@@ -5,6 +5,7 @@ const EventCenterBooking = require("../../models/client/eventCenterBooking.schem
 const CoOrganiserInvitation = require("../../models/client/coOrganiserInvitation.schema");
 const StaffInvitation = require("../../models/client/staffInvitation.schema");
 const mongoose = require("mongoose");
+const { resolveVenueTimeZone } = require("../../services/locationTimeZone");
 
 /**
  * Authorization helper — same pattern as staffBooking.controller
@@ -107,6 +108,33 @@ const getBookingHistory = async (req, res) => {
   }
 };
 
+async function getAuthorizedVenueFilter(organiserId, venueId = null) {
+  const coInvites = await CoOrganiserInvitation.find({
+    coOrganiser: organiserId,
+    status: "ACCEPTED",
+    permissions: {
+      $in: ["MANAGE_BOOKINGS", "VIEW_FINANCES", "VIEW_CALENDAR", "MANAGE_CALENDAR", "ALL_ACCESS"],
+    },
+  })
+    .select("listings.listingId")
+    .lean();
+  const permittedCoVenueIds = coInvites.flatMap((inv) =>
+    (inv.listings || []).map((l) => l.listingId).filter(Boolean)
+  );
+  const accessOr = [{ createdBy: organiserId }];
+  if (permittedCoVenueIds.length > 0) {
+    accessOr.push({ _id: { $in: permittedCoVenueIds } });
+  }
+  const filter = {
+    $or: accessOr,
+    staff: { $ne: organiserId },
+  };
+  if (venueId && mongoose.Types.ObjectId.isValid(venueId)) {
+    filter._id = new mongoose.Types.ObjectId(venueId);
+  }
+  return filter;
+}
+
 // ============================================================================
 // GET ALL BOOKING HISTORY — Across all venues for the organiser
 // ============================================================================
@@ -115,13 +143,8 @@ const getAllBookingHistory = async (req, res) => {
   const organiserId = req.user.id;
 
   try {
-    const venues = await EventCenter.find({
-      $or: [
-        { createdBy: organiserId },
-        { coOrganisers: organiserId },
-      ],
-      staff: { $ne: organiserId },
-    }).select("_id").lean();
+    const venueFilter = await getAuthorizedVenueFilter(organiserId);
+    const venues = await EventCenter.find(venueFilter).select("_id").lean();
 
     const venueIds = venues.map((v) => v._id);
 
@@ -181,16 +204,10 @@ const createHistoryEntry = async (req, res) => {
 async function loadFilteredUnifiedBookings(organiserId, queryParams = {}) {
   const { status, bookingType, venueId, search, from, to, balanceStatus } = queryParams;
 
-  const venueFilter = {
-    $or: [{ createdBy: organiserId }, { coOrganisers: organiserId }],
-    staff: { $ne: organiserId },
-  };
-  if (venueId && mongoose.Types.ObjectId.isValid(venueId)) {
-    venueFilter._id = new mongoose.Types.ObjectId(venueId);
-  }
+  const venueFilter = await getAuthorizedVenueFilter(organiserId, venueId);
 
   const venues = await EventCenter.find(venueFilter)
-    .select("_id createdBy venueName availability basePrice images location createdAt updatedAt")
+    .select("_id createdBy venueName timeZone availability basePrice images location createdAt updatedAt")
     .lean();
 
   const venueIds = venues.map((v) => v._id);
@@ -204,7 +221,7 @@ async function loadFilteredUnifiedBookings(organiserId, queryParams = {}) {
 
   const [platformTickets, opsRecords] = await Promise.all([
     EventCenterBooking.find(ticketQuery)
-      .populate("eventCenter", "venueName")
+      .populate("eventCenter", "venueName timeZone location")
       .sort({ createdAt: -1 })
       .lean(),
     BookingOperations.find({ eventCenter: { $in: venueIds } }).lean(),
@@ -245,6 +262,7 @@ async function loadFilteredUnifiedBookings(organiserId, queryParams = {}) {
       checkIn: t.checkIn,
       eventCenter: t.eventCenter,
       bookingMode: t.bookingMode,
+      bookingTimeZone: resolveVenueTimeZone(t),
       reviewDeadline: t.reviewDeadline,
       paidMinor: summary.paidMinor,
       outstandingBalanceMinor: t.status === "CANCELLED" ? 0 : summary.balanceMinor,
@@ -264,6 +282,7 @@ async function loadFilteredUnifiedBookings(organiserId, queryParams = {}) {
         ...b,
         paidMinor: summary.paidMinor,
         outstandingBalanceMinor: b.status === "CANCELLED" ? 0 : summary.balanceMinor,
+        refundDueMinor: summary.refundDueMinor,
         isOverdue: summary.overdue,
         paymentDueDate: ops.paymentDueDate || null,
       };
@@ -273,6 +292,25 @@ async function loadFilteredUnifiedBookings(organiserId, queryParams = {}) {
 
   if (bookingType) {
     allBookings = allBookings.filter((b) => b.bookingType === bookingType);
+  }
+  if (balanceStatus) {
+    const financeInvites = await CoOrganiserInvitation.find({
+      coOrganiser: organiserId,
+      status: "ACCEPTED",
+      permissions: { $in: ["VIEW_FINANCES", "ALL_ACCESS"] },
+    })
+      .select("listings.listingId")
+      .lean();
+    const allowedFinanceVenueIds = new Set(
+      financeInvites.flatMap((inv) => (inv.listings || []).map((l) => String(l.listingId)))
+    );
+    const ownedVenueIds = new Set(
+      venues.filter((v) => String(v.createdBy) === String(organiserId)).map((v) => String(v._id))
+    );
+    allBookings = allBookings.filter((b) => {
+      const vId = String(b.eventCenter?._id || b.eventCenter || "");
+      return ownedVenueIds.has(vId) || allowedFinanceVenueIds.has(vId);
+    });
   }
   if (balanceStatus === "OVERDUE") {
     allBookings = allBookings.filter((b) => b.isOverdue);
@@ -360,7 +398,11 @@ const getUnifiedBookings = async (req, res) => {
         organiserNetAmount: undefined,
         paidMinor: undefined,
         outstandingBalanceMinor: undefined,
+        refundDueMinor: undefined,
         depositAmount: undefined,
+        manualFinance: undefined,
+        isOverdue: undefined,
+        paymentDueDate: undefined,
       };
     });
 
@@ -615,11 +657,12 @@ const getBookingFullDetails = async (req, res) => {
       // Platform booking — fetch from EventCenterBooking
       booking = await EventCenterBooking.findById(bookingId)
         .populate("buyer", "firstName surname email phoneNumber profilePicture isVerified isEmailVerified isPhoneVerified createdAt")
-        .populate("eventCenter", "venueName images location capacity amenities venueRules checkIn checkOut handoverDetails")
+        .populate("eventCenter", "venueName timeZone images location capacity amenities venueRules checkIn checkOut handoverDetails")
         .populate("checkIn.checkedInBy", "firstName surname")
         .lean();
 
       if (booking) {
+        booking.bookingTimeZone = resolveVenueTimeZone(booking);
         isPlatform = true;
         eventCenterId = booking.eventCenter?._id || booking.eventCenter;
       }
@@ -677,7 +720,7 @@ const getBookingFullDetails = async (req, res) => {
         booking.organiserPayoutAmount ??
         booking.subtotalPrice?.amount ??
         Math.max(0, Number(booking.totalPrice?.amount || 0) - Number(booking.platformFeeAmount || 0))
-      : booking.rescheduledPrice?.amount ?? booking.totalPrice?.amount ?? 0;
+      : opsRecord?.agreedPrice?.amount ?? booking.rescheduledPrice?.amount ?? booking.totalPrice?.amount ?? 0;
 
     const { hasVenuePermission } = require("../../services/venueAccess.service");
     const venueForPerm = await EventCenter.findById(eventCenterId).select("createdBy").lean();
@@ -700,6 +743,7 @@ const getBookingFullDetails = async (req, res) => {
               organiserPayoutAmount: undefined,
               organiserNetAmount: undefined,
               depositAmount: undefined,
+              manualFinance: undefined,
             },
         activity: canFinance
           ? activity

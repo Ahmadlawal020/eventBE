@@ -201,6 +201,103 @@ test('organiser reschedules retain duration and reconcile new prices without rew
     }
    });
   }
+  for (const unit of ['day', 'hour']) for (const calendarRate of [150, 60]) {
+   await t.test(`manual ${unit} reschedule with keepOriginalPrice keeps agreed price against calendar rate ${calendarRate}`, async () => {
+    const f = await fixture(true, unit);
+    const field = unit === 'hour' ? 'unavailableSlots' : 'unavailableDates';
+    await Venue.updateOne({ _id: f.venueId }, { $set: {
+      'basePrice.amount': calendarRate / (unit === 'hour' ? 2 : 1),
+      [`availability.${field}.0.depositAmount`]: 30,
+      [`availability.${field}.0.paymentStatus`]: 'partially_paid',
+    } });
+    const kept = await reschedule.prepare(f.id, f.venueId, f.target, f.actor, null, { keepOriginalPrice: true });
+    assert.equal(kept.review.keepOriginalPrice, true);
+    assert.equal(kept.review.calendarPriceMinor, calendarRate * 100);
+    assert.equal(kept.review.previousPriceMinor, 10000);
+    assert.equal(kept.review.newPriceMinor, 10000);
+    assert.equal(kept.review.priceDifferenceMinor, 0);
+    assert.equal(kept.review.paidMinor, 3000);
+    assert.equal(kept.review.balanceMinor, 7000);
+    assert.equal(kept.review.refundMinor, 0);
+    const repriced = await reschedule.prepare(f.id, f.venueId, f.target, f.actor, null, { keepOriginalPrice: false });
+    assert.equal(repriced.review.keepOriginalPrice, false);
+    assert.equal(repriced.review.newPriceMinor, calendarRate * 100);
+    // Mismatched pricing mode tokens must be rejected
+    await assert.rejects(
+      reschedule.commit(f.id, f.venueId, f.target, f.actor, { reviewToken: kept.review.reviewToken, keepOriginalPrice: false }),
+      e => (e.statusCode ?? e.status) === 409,
+    );
+    await assert.rejects(
+      reschedule.commit(f.id, f.venueId, f.target, f.actor, { reviewToken: repriced.review.reviewToken, keepOriginalPrice: true }),
+      e => (e.statusCode ?? e.status) === 409,
+    );
+    await reschedule.commit(f.id, f.venueId, f.target, f.actor, { reviewToken: kept.review.reviewToken, keepOriginalPrice: true });
+    const venue = await Venue.findById(f.venueId).lean();
+    const row = venue.availability[field].find(r => r.bookingId === f.id);
+    assert.equal(row.totalPrice, 100);
+    assert.equal(row.depositAmount, 30);
+    assert.equal(row.paymentStatus, 'partially_paid');
+    const history = await History.findOne({ bookingId: f.id, action: 'RESCHEDULED' }).lean();
+    assert.equal(history.totalPrice.amount, 100);
+    assert.equal(history.priceDifferenceMinor, 0);
+    const record = await Operations.findById(`${f.venueId}:${f.id}`).lean();
+    assert.equal(record.rescheduleAdjustment, false);
+    assert.equal(record.agreedPrice?.amount, undefined);
+    const list = require('../services/rescheduleBalances.service').list;
+    assert.equal((await list(f.venueId, f.actor)).items.some(item => item.bookingId === f.id), false);
+    const booking = await require('../services/bookingAttendance.service').loadBooking(f.venueId, f.id);
+    await operations.saveOperation(f.venueId, booking, {
+      action: 'PAYMENT', kind: 'PAYMENT', id: 'keep-price-balance-123', amount: 70,
+      method: 'CASH', reference: 'receipt-keep-price', expectedRevision: record.revision,
+    }, f.actor);
+    const summary = operations.paymentSummary(booking, await operations.getRecord(f.venueId, booking));
+    assert.equal(summary.paidMinor, 10000);
+    assert.equal(summary.balanceMinor, 0);
+   });
+  }
+  await t.test('editing manual booking price after keep-price reschedule updates payment summary in sync', async () => {
+   const f = await fixture(true, 'day');
+   const { review } = await reschedule.prepare(f.id, f.venueId, f.target, f.actor, null, { keepOriginalPrice: true });
+   await reschedule.commit(f.id, f.venueId, f.target, f.actor, { reviewToken: review.reviewToken, keepOriginalPrice: true });
+   const v = await Venue.findById(f.venueId).lean();
+   const patch = {
+    availability: {
+     ...v.availability,
+     unavailableDates: v.availability.unavailableDates.map(r => r.bookingId === f.id ? { ...r, totalPrice: 120, paymentStatus: 'partially_paid' } : r),
+    },
+   };
+   await require('../services/venueCalendarMutation.service').commitVenueUpdate(v._id, patch, v.updatedAt, f.actor);
+   const booking = await require('../services/bookingAttendance.service').loadBooking(f.venueId, f.id);
+   const record = await operations.getRecord(f.venueId, booking);
+   const summary = operations.paymentSummary(booking, record);
+   assert.equal(summary.totalMinor, 12000);
+   assert.equal(summary.balanceMinor, 2000);
+  });
+  await t.test('second manual reschedule with keepOriginalPrice preserves existing rescheduleAdjustment and agreed price', async () => {
+   const f = await fixture(true, 'day');
+   const first = await reschedule.prepare(f.id, f.venueId, f.target, f.actor);
+   await reschedule.commit(f.id, f.venueId, f.target, f.actor, { reviewToken: first.review.reviewToken });
+   let record = await Operations.findById(`${f.venueId}:${f.id}`).lean();
+   assert.equal(record.rescheduleAdjustment, true);
+   assert.equal(record.agreedPrice.amount, 150);
+   await Venue.updateOne({ _id: f.venueId }, { $set: { 'basePrice.amount': 220 } });
+   const thirdDate = [{ date: day(25) }];
+   const second = await reschedule.prepare(f.id, f.venueId, thirdDate, f.actor, null, { keepOriginalPrice: true });
+   assert.equal(second.review.previousPriceMinor, 15000);
+   assert.equal(second.review.calendarPriceMinor, 22000);
+   assert.equal(second.review.newPriceMinor, 15000);
+   assert.equal(second.review.priceDifferenceMinor, 0);
+   await reschedule.commit(f.id, f.venueId, thirdDate, f.actor, { reviewToken: second.review.reviewToken, keepOriginalPrice: true });
+   record = await Operations.findById(`${f.venueId}:${f.id}`).lean();
+   assert.equal(record.rescheduleAdjustment, true);
+   assert.equal(record.agreedPrice.amount, 150);
+  });
+  await t.test('platform booking rejects keepOriginalPrice on prepare and commit', async () => {
+   const f = await fixture(false, 'day');
+   await assert.rejects(reschedule.prepare(f.id, f.venueId, f.target, f.actor, null, { keepOriginalPrice: true }), e => (e.statusCode ?? e.status) === 400);
+   const normal = await reschedule.prepare(f.id, f.venueId, f.target, f.actor);
+   await assert.rejects(reschedule.commit(f.id, f.venueId, f.target, f.actor, { reviewToken: normal.review.reviewToken, keepOriginalPrice: true }), e => (e.statusCode ?? e.status) === 400);
+  });
   await t.test('hour duration merges overlaps and respects midnight', () => {
    assert.equal(finance.duration([{ date: day(21), startTime: '22:00', endTime: '00:00' }, { date: day(21), startTime: '23:00', endTime: '24:00' }], 'hour'), 2);
   });

@@ -5,6 +5,8 @@ const EventCenterRefund = require("../../models/client/eventCenterRefund.schema"
 const CoOrganiserInvitation = require("../../models/client/coOrganiserInvitation.schema");
 const EventBooking = require("../../models/client/eventBooking.schema");
 const EventRefund = require("../../models/client/eventRefund.schema");
+const Event = require("../../models/client/event.schema");
+const EventPayout = require("../../models/client/eventPayout.schema");
 const VenuePayout = require("../../models/client/venuePayout.schema");
 const OrganiserExpense = require("../../models/client/organiserExpense.schema");
 const { getPaymentGateway } = require("../../services/payment");
@@ -82,6 +84,7 @@ const getFinanceStats = async (req, res) => {
       eventMoneyData,
       venueMoneyData,
       payoutRecords,
+      eventPayoutRecords = [],
       expenses,
       populatedVenueBookings,
       populatedEventBookings,
@@ -145,7 +148,28 @@ const getFinanceStats = async (req, res) => {
     const todayEarnings = Number((venueTodayRev + ticketTodayRev).toFixed(2));
 
     const primaryPayoutSummary = venueFinance.find((row) => row.currency === primaryCurrency);
-    const pendingPayouts = primaryPayoutSummary?.pendingPayouts || 0;
+    const EVENT_PENDING_STATUSES = new Set([
+      "HOLDING",
+      "READY",
+      "PREPARING",
+      "SUBMITTING",
+      "PENDING",
+      "FROZEN",
+    ]);
+    let eventPendingPayouts = 0;
+    let eventSuccessfulPayouts = 0;
+    for (const ep of eventPayoutRecords || []) {
+      if ((ep.currency || "NGN") !== primaryCurrency) continue;
+      const major = (ep.amountMinor || 0) / 100;
+      if (ep.status === "SUCCESS") eventSuccessfulPayouts += major;
+      else if (EVENT_PENDING_STATUSES.has(ep.status)) eventPendingPayouts += major;
+    }
+    const pendingPayouts = Number(
+      ((primaryPayoutSummary?.pendingPayouts || 0) + eventPendingPayouts).toFixed(2),
+    );
+    const successfulPayouts = Number(
+      ((primaryPayoutSummary?.confirmedPayouts || 0) + eventSuccessfulPayouts).toFixed(2),
+    );
 
     // Weekly Trends (Mon - Sun for current week, cash-basis across events + venues)
     const dayNames = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -198,16 +222,18 @@ const getFinanceStats = async (req, res) => {
       includeExpenses: false,
     });
 
+    const normalizePayoutStatus = (status) => {
+      if (status === "SUCCESS") return "COMPLETED";
+      if (status === "FAILED" || status === "NEEDS_ATTENTION") return "FAILED";
+      if (status === "FROZEN") return "FROZEN";
+      if (status === "HOLDING") return "HOLDING";
+      return "PENDING";
+    };
+
     const payoutHistory = payoutRecords
       .filter((p) => p.status !== "CANCELLED")
       .map((p) => {
         const venueTitle = p.booking?.eventCenter?.venueName || "Venue booking";
-        const normalizedStatus =
-          p.status === "SUCCESS"
-            ? "COMPLETED"
-            : p.status === "FAILED" || p.status === "NEEDS_ATTENTION"
-              ? "FAILED"
-              : "PENDING";
         return {
           id: String(p._id),
           title: `Bank Payout - ${venueTitle}`,
@@ -216,12 +242,45 @@ const getFinanceStats = async (req, res) => {
           amount: (p.amountMinor || 0) / 100,
           currency: p.currency || "NGN",
           type: "out",
-          status: normalizedStatus,
+          status: normalizePayoutStatus(p.status),
           rawStatus: p.status,
           reference: p.settlementReference || p.reference || `PAY_${String(p._id).slice(-6)}`,
           notes: p.notes || "",
           hasReceipt: Boolean(p.receipt?.uploadedAt),
           receiptUploadedAt: p.receipt?.uploadedAt || null,
+          releaseEligibleAt: p.releaseEligibleAt || null,
+          fallbackReleaseAt: p.fallbackReleaseAt || null,
+          checkedInAt: p.checkedInAt || null,
+          holdReason: p.holdReason || null,
+          freezeReason: p.freezeReason || null,
+          frozenAt: p.frozenAt || null,
+        };
+      });
+
+    const eventPayoutHistory = (eventPayoutRecords || [])
+      .filter((p) => p.status !== "CANCELLED")
+      .map((p) => {
+        const eventTitle = p.event?.title || eventMap.get(String(p.event)) || "Event";
+        return {
+          id: String(p._id),
+          title: `Event Escrow Payout - ${eventTitle}`,
+          category: "EVENT_PAYOUT",
+          date: p.settledAt || p.releaseEligibleAt || p.updatedAt || p.createdAt,
+          amount: (p.amountMinor || 0) / 100,
+          currency: p.currency || "NGN",
+          type: "out",
+          status: normalizePayoutStatus(p.status),
+          rawStatus: p.status,
+          reference: p.settlementReference || p.reference || `EVPAY_${String(p._id).slice(-6)}`,
+          notes: p.notes || "",
+          hasReceipt: Boolean(p.receipt?.uploadedAt),
+          receiptUploadedAt: p.receipt?.uploadedAt || null,
+          releaseEligibleAt: p.releaseEligibleAt || null,
+          holdReason: p.holdReason || null,
+          freezeReason: p.freezeReason || null,
+          frozenAt: p.frozenAt || null,
+          occurrence: p.occurrence ?? null,
+          bookingCount: p.bookingCount ?? 0,
         };
       });
 
@@ -274,7 +333,8 @@ const getFinanceStats = async (req, res) => {
       completedTicketOrders > 0 ||
       ticketTotalRevenue !== 0 ||
       populatedEventBookings.length > 0 ||
-      populatedEventRefunds.length > 0;
+      populatedEventRefunds.length > 0 ||
+      (eventPayoutRecords || []).length > 0;
     const hasEventCenters =
       activeOwnedVenues.length > 0 ||
       completedVenueBookings > 0 ||
@@ -303,7 +363,7 @@ const getFinanceStats = async (req, res) => {
           totalExpenses,
           netProfit,
           pendingPayouts,
-          successfulPayouts: primaryPayoutSummary?.confirmedPayouts || 0,
+          successfulPayouts,
           directCollections: primaryPayoutSummary?.directCollections || 0,
           outstandingDirect: primaryPayoutSummary?.outstandingDirect || 0,
           thisMonthEarnings,
@@ -334,10 +394,11 @@ const getFinanceStats = async (req, res) => {
         weeklyTrends,
         totalLedgerCount: fullLedger.length,
         transactions: fullLedger.slice(0, 30),
-        payouts: [...payoutHistory, ...refundOutflows].sort(
+        payouts: [...payoutHistory, ...eventPayoutHistory, ...refundOutflows].sort(
           (a, b) => new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime(),
         ),
-        payoutMethod: user?.bankDetails && user?.vendorAccountCode ? user.bankDetails : null,
+        payoutMethod: user?.bankDetails?.accountNumber ? user.bankDetails : null,
+        hasSubaccount: Boolean(user?.vendorAccountCode),
       },
     });
   } catch (error) {
@@ -953,6 +1014,57 @@ const getOrganiserVenuePayoutReceipt = async (req, res) => {
   }
 };
 
+const getOrganiserEventPayoutReceipt = async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Invalid payout ID" });
+    }
+    const payout = await EventPayout.findById(req.params.id)
+      .select("+receipt.publicId")
+      .lean();
+    if (!payout) {
+      return res.status(404).json({ success: false, message: "Payout not found" });
+    }
+    let authorized = String(payout.organiser) === String(req.user.id);
+    if (!authorized && payout.event) {
+      const event = await Event.findById(payout.event).select("_id createdBy").lean();
+      if (event && String(event.createdBy) === String(req.user.id)) {
+        authorized = true;
+      } else if (event) {
+        const invite = await CoOrganiserInvitation.findOne({
+          host: event.createdBy,
+          coOrganiser: req.user.id,
+          status: "ACCEPTED",
+          permissions: { $in: ["VIEW_FINANCES", "ALL_ACCESS"] },
+          "listings.listingId": event._id,
+        })
+          .select("_id")
+          .lean();
+        authorized = Boolean(invite);
+      }
+    }
+    if (!authorized) {
+      return res.status(403).json({ success: false, message: "Not authorized to view this payout receipt" });
+    }
+    if (!payout.receipt?.publicId) {
+      return res.status(404).json({ success: false, message: "No settlement receipt uploaded for this payout yet." });
+    }
+    const { getSignedReceiptUrl } = require("../../services/management/settlementReceipt.service");
+    res.set("Cache-Control", "no-store");
+    return res.json({
+      success: true,
+      data: {
+        url: getSignedReceiptUrl(payout.receipt),
+        uploadedAt: payout.receipt.uploadedAt,
+        settlementReference: payout.settlementReference || payout.reference || "",
+      },
+    });
+  } catch (error) {
+    console.error("[GET ORGANISER EVENT PAYOUT RECEIPT]", error);
+    return res.status(500).json({ success: false, message: "Could not load payout receipt" });
+  }
+};
+
 const submitBuyerPlatformRefundBankDetails = async (req, res) => {
   try {
     const { kind, id } = req.params;
@@ -1075,6 +1187,7 @@ module.exports = {
   setupSubaccount,
   removeSubaccount,
   getOrganiserVenuePayoutReceipt,
+  getOrganiserEventPayoutReceipt,
   submitBuyerPlatformRefundBankDetails,
   getBuyerPlatformRefundReceipt,
 };

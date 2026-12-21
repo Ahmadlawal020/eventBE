@@ -79,7 +79,7 @@ async function markRefundPaid(req, res) {
       status: "MARKED_PAID", paidSettlementId: settlementId, organiserReference: organiserReference.trim(),
       markedPaidAt: new Date(), confirmationDueAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
     } }, refund => ({
-      key: `refund-paid:${refund._id}`, recipient: refund.buyer, sender: req.user.id,
+      key: `refund-paid:${refund._id}:${settlementId}`, recipient: refund.buyer, sender: req.user.id,
       type: NOTIFICATION_TYPES.ORGANISER_REFUND_MARKED_PAID, title: "Organiser marked your refund as paid",
       message: "A payment receipt is available in your refund details. Confirm only after the money reaches your account.",
       data: { refundId: String(refund._id), screen: "RefundDetails" },
@@ -131,8 +131,8 @@ async function confirmRefund(req, res) {
   const refund = await transitionRefund({
     _id: req.params.refundId, buyer: req.user.id, ticketId: { $exists: true },
     $or: [{ status: "MARKED_PAID" }, { status: "OVERDUE", markedPaidAt: { $exists: true } }, { status: "DISPUTED" }],
-  }, { $set: { status: "CONFIRMED_BY_BUYER", confirmedAt: new Date(), "supportRequest.status": "RESOLVED", "managementCase.status": "RESOLVED", "managementCase.resolvedAt": new Date(), "managementCase.resolution": "Buyer confirmed receipt of the refund." } }, refund => ({
-    key: `refund-confirmed:${refund._id}`, recipient: refund.organiser, sender: req.user.id,
+  }, { $set: { status: "CONFIRMED_BY_BUYER", confirmedAt: new Date(), "supportRequest.status": "RESOLVED", "managementCase.status": "RESOLVED", "managementCase.resolvedAt": new Date(), "managementCase.resolution": "Buyer confirmed receipt of the refund." }, $unset: { disputeReason: 1 } }, refund => ({
+    key: `refund-confirmed:${refund._id}:${refund.paidSettlementId || "legacy"}`, recipient: refund.organiser, sender: req.user.id,
     type: NOTIFICATION_TYPES.SYSTEM, title: "Buyer confirmed their refund",
     message: "The buyer confirmed receiving the cancellation refund.",
     data: { eventId: String(refund.eventId), refundId: String(refund._id), screen: "OrganiserRefunds" },
@@ -148,7 +148,7 @@ async function disputeRefund(req, res) {
     _id: req.params.refundId, buyer: req.user.id, ticketId: { $exists: true },
     $or: [{ status: "MARKED_PAID" }, { status: "OVERDUE", markedPaidAt: { $exists: true } }],
   }, { $set: { status: "DISPUTED", disputeReason: reason.trim(), "managementCase.status": "OPEN" } }, refund => ({
-    key: `refund-disputed:${refund._id}`, recipient: refund.organiser, sender: req.user.id,
+    key: `refund-disputed:${refund._id}:${refund.paidSettlementId || "legacy"}`, recipient: refund.organiser, sender: req.user.id,
     type: NOTIFICATION_TYPES.SYSTEM, title: "Buyer disputed a cancellation refund",
     message: "The buyer says they have not received the refund. Review the payment and contact support.",
     data: { eventId: String(refund.eventId), refundId: String(refund._id), screen: "OrganiserRefunds" },

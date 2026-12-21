@@ -1,5 +1,7 @@
 const mongoose = require("mongoose");
 const Event = require("../models/client/event.schema");
+const EventBooking = require("../models/client/eventBooking.schema");
+const EventTicketType = require("../models/client/eventTicketType.schema");
 const Tickets = require("../models/client/userEventTicket.schema");
 const Transfers = require("../models/client/ticketTransferRequest.schema");
 const { eventEnd } = require("./eventEntry.service");
@@ -45,14 +47,34 @@ async function changeSchedule(previous, patch, policy, session) {
   if (await Tickets.exists({ eventId: previous._id, refundHold: true }).session(session))
     throw Object.assign(Error("Resolve tickets held for refund settlement before starting another occurrence."), { status: 409 });
   await expireUnused(previous, session);
-  patch.occurrence = (previous.occurrence || 0) + 1;
+  const prevOccurrence = previous.occurrence || 0;
+  patch.occurrence = prevOccurrence + 1;
+  if (
+    previous.munasabaVerification?.status &&
+    previous.munasabaVerification.status !== "NONE"
+  ) {
+    patch["munasabaVerification.status"] = "NONE";
+    patch["munasabaVerification.verifiedAt"] = null;
+    patch["munasabaVerification.verifiedBy"] = null;
+    patch["munasabaVerification.verifiedOccurrence"] = null;
+  }
+  await EventBooking.updateMany(
+    { eventId: previous._id, ...occurrenceFilter(prevOccurrence), paymentStatus: "PENDING", inventoryReserved: true },
+    { $set: { inventoryReserved: false } },
+    { session },
+  );
+  const carriedCounts = new Map();
   if (policy === "HONOUR") {
-    const filter = { eventId: previous._id, ...occurrenceFilter(previous.occurrence || 0), status: "EXPIRED", invalidatedReason: "EVENT_COMPLETED" };
+    const filter = { eventId: previous._id, ...occurrenceFilter(prevOccurrence), status: "EXPIRED", invalidatedReason: "EVENT_COMPLETED" };
     const tickets = await Tickets.find(filter).session(session).lean();
+    for (const ticket of tickets) {
+      const key = String(ticket.ticketTypeId);
+      carriedCounts.set(key, (carriedCounts.get(key) || 0) + 1);
+    }
     await Tickets.updateMany(filter, {
       $set: { occurrence: patch.occurrence, status: "UNREDEEMED", invalidatedReason: null, validSchedule: patch.schedule },
       $unset: { invalidatedAt: 1 },
-      $push: { occurrenceHistory: { occurrence: previous.occurrence || 0, schedule: previous.schedule, carriedAt: new Date() } },
+      $push: { occurrenceHistory: { occurrence: prevOccurrence, schedule: previous.schedule, carriedAt: new Date() } },
     }, { session });
     await queueNotices([...new Set(tickets.map(t => String(t.owner)))].map(recipient => ({
       key: "event-carry:" + previous._id + ":" + patch.occurrence + ":" + recipient,
@@ -60,6 +82,33 @@ async function changeSchedule(previous, patch, policy, session) {
       message: 'The organiser will honour your unused ticket for "' + previous.title + '" on ' + new Date(from).toISOString() + '. Open Tickets for details.',
       data: { eventId: String(previous._id), screen: "Tickets" },
     })), session);
+  }
+  const tiers = await EventTicketType.find({ eventId: previous._id }).session(session).lean();
+  const rolledAt = new Date();
+  for (const tier of tiers) {
+    const carriedCount = policy === "HONOUR" ? (carriedCounts.get(String(tier._id)) || 0) : 0;
+    const nextSoldQuantity = Math.max(0, carriedCount);
+    const nextTotalQuantity = Math.max(tier.totalQuantity || 1, nextSoldQuantity);
+    await EventTicketType.updateOne(
+      { _id: tier._id },
+      {
+        $set: {
+          occurrence: patch.occurrence,
+          soldQuantity: nextSoldQuantity,
+          totalQuantity: nextTotalQuantity,
+        },
+        $push: {
+          occurrenceHistory: {
+            occurrence: tier.occurrence ?? prevOccurrence,
+            schedule: previous.schedule,
+            soldQuantity: tier.soldQuantity || 0,
+            totalQuantity: tier.totalQuantity || 0,
+            rolledAt,
+          },
+        },
+      },
+      { session },
+    );
   }
   return true;
 }

@@ -199,6 +199,8 @@ const eventCenterSchema = new mongoose.Schema(
 
     },
 
+    timeZone: { type: String, trim: true, maxlength: 80 },
+
     /* ===== SUPPORTED EVENTS ===== */
 
     supportedEvents: [
@@ -539,6 +541,7 @@ eventCenterSchema.add({ managementLocation: { type: mongoose.Schema.Types.Object
 eventCenterSchema.index({ managementLocation: 1, createdAt: -1 });
 eventCenterSchema.plugin(require("./geographicAssignment"));
 eventCenterSchema.plugin(require("./listingModeration"));
+eventCenterSchema.plugin(require("./munasabaVerification.plugin"));
 eventCenterSchema.plugin(require("../plugins/legalHoldGuard"), { label: "Event Center" });
 
 module.exports = mongoose.model("EventCenter", eventCenterSchema);

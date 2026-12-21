@@ -24,7 +24,7 @@ async function changeImages(id, actor, { publicId, toPosition }, remove = false)
     if (!remove && (!Number.isInteger(toPosition) || toPosition < 0 || toPosition >= images.length)) throw fail(400, "Choose a valid photo position.");
     if (remove) {
       const { findActiveUpcomingVenueBookings } = require("./listingBookingGuard.service");
-      const activeBookings = await findActiveUpcomingVenueBookings(venue._id, session);
+      const activeBookings = await findActiveUpcomingVenueBookings(venue._id, session, new Date(), venue);
       if (activeBookings.length > 0) {
         throw fail(
           409,

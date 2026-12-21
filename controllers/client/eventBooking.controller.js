@@ -296,10 +296,29 @@ const createBooking = async (req, res) => {
 
     if (paymentMethod === "FREE" && pricing.totalAmount > 0) return res.status(400).json({success:false,message:"This booking requires payment"});
     const organiser = paymentMethod === "CARD" && pricing.totalAmount > 0
-      ? await User.findById(event.createdBy).select("vendorAccountCode") : null;
-    if(paymentMethod === "CARD" && pricing.totalAmount > 0 && !organiser?.vendorAccountCode)return res.status(409).json({success:false,message:"The organiser must connect a payout account before accepting online payments."});
+      ? await User.findById(event.createdBy).select("vendorAccountCode bankDetails") : null;
+    const settlement = paymentMethod === "CARD"
+      ? require("../../services/settlementRouting.service").resolveEventCheckoutSettlement({
+          event,
+          organiser,
+          amountMinor: pricing.totalAmount,
+          currency: checkoutCurrency,
+        })
+      : {
+          settlementModel: "NONE",
+          verificationTierSnapshot: require("../../services/munasabaVerification.service").isListingMunasabaVerified(event, "event")
+            ? "MUNASABA_VERIFIED"
+            : "STANDARD_KYC",
+          checkoutSubaccount: undefined,
+          payoutDestination: undefined,
+        };
     const savedBooking = await reserveEventBooking({
-      ...attempt, checkoutPricing: pricing, checkoutSubaccount: organiser?.vendorAccountCode,
+      ...attempt,
+      checkoutPricing: pricing,
+      checkoutSubaccount: settlement.checkoutSubaccount,
+      settlementModel: settlement.settlementModel,
+      verificationTierSnapshot: settlement.verificationTierSnapshot,
+      payoutDestination: settlement.payoutDestination,
       quotedTicketVersions, eventId, buyer:buyerId, guestDetails:{fullName,phoneNumber,email},
       ticketGuideSnapshot: event.ticketGuide ? event.toObject().ticketGuide : undefined,
       items:pricedItems, ...bookingPricing, totalAmount:pricing.totalAmount,

@@ -1,5 +1,6 @@
 const EventCenterBooking = require("../../models/client/eventCenterBooking.schema");
-const { bookingSessions, TIME_ZONE } = require("../../services/bookingAttendance.service");
+const { bookingSessions } = require("../../services/bookingAttendance.service");
+const { resolveVenueTimeZone } = require("../../services/locationTimeZone");
 const UserEventTicket = require("../../models/client/userEventTicket.schema");
 
 /**
@@ -11,20 +12,35 @@ const getAllMyTickets = async (req, res) => {
 
   try {
     // 1. Fetch Event Center Tickets (Bookings of venues)
-    const eventCenterTickets = await EventCenterBooking.find({ buyer: userId })
-      .populate("eventCenter", "venueName images location")
+    const eventCenterTickets = await EventCenterBooking.find({
+      $or: [
+        { buyer: userId, saleChannel: { $ne: "MERCHANT" } },
+        { recipientUser: userId },
+      ],
+    })
+      .populate("eventCenter", "venueName images location timeZone")
       .sort({ createdAt: -1 })
       .lean();
 
-    const formattedEventCenterBookings = eventCenterTickets.map(ticket => ({
-      ...ticket,
-      ticketCategory: 'EVENT_CENTER',
-      bookingTimeZone: TIME_ZONE,
-      bookingEndsAt: bookingSessions(ticket).at(-1)?.endsAt || null,
-    }));
+    const formattedEventCenterBookings = eventCenterTickets.map(ticket => {
+      const tz = resolveVenueTimeZone(ticket);
+      return {
+        ...ticket,
+        ticketCategory: 'EVENT_CENTER',
+        bookingTimeZone: tz,
+        bookingEndsAt: bookingSessions(ticket, tz).at(-1)?.endsAt || null,
+      };
+    });
 
     // 2. Fetch User Event Tickets (Individual tickets for events)
-    const userEventTickets = await UserEventTicket.find({ owner: userId })
+    const userEventTickets = await UserEventTicket.find({
+      owner: userId,
+      $or: [
+        { saleChannel: { $ne: "MERCHANT" } },
+        { walkInBuyer: { $ne: true } },
+        { issuedBy: { $ne: userId } },
+      ],
+    })
       .populate("eventId", "title images schedule location")
       .populate("ticketTypeId", "name price")
       .sort({ createdAt: -1 })
@@ -55,17 +71,24 @@ const getTicketDetails = async (req, res) => {
 
   try {
     // Check if it's an Event Center Ticket
-    const eventCenterTicket = await EventCenterBooking.findOne({ _id: ticketId, buyer: userId })
+    const eventCenterTicket = await EventCenterBooking.findOne({
+      _id: ticketId,
+      $or: [
+        { buyer: userId, saleChannel: { $ne: "MERCHANT" } },
+        { recipientUser: userId },
+      ],
+    })
       .populate("eventCenter");
 
     if (eventCenterTicket) {
+      const tz = resolveVenueTimeZone(eventCenterTicket);
       return res.status(200).json({
         success: true,
         data: {
           ...require("../../services/guestVenueBooking.service").guestVenueBooking(eventCenterTicket),
           ticketCategory: 'EVENT_CENTER',
-          bookingTimeZone: TIME_ZONE,
-          bookingEndsAt: bookingSessions(eventCenterTicket).at(-1)?.endsAt || null,
+          bookingTimeZone: tz,
+          bookingEndsAt: bookingSessions(eventCenterTicket, tz).at(-1)?.endsAt || null,
         }
       });
     }

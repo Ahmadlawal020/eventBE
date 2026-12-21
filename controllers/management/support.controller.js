@@ -1,5 +1,11 @@
 const Conversation = require("../../models/client/conversation.schema");
 const Message = require("../../models/client/message.schema");
+const Event = require("../../models/client/event.schema");
+const EventCenter = require("../../models/client/eventCenter.schema");
+const {
+  buildListingTeamRoleMap,
+  attachSenderMeta,
+} = require("../../services/messageAttribution.service");
 const User = require("../../models/client/user.schema");
 const UserEventTicket = require("../../models/client/userEventTicket.schema");
 const EventCenterBooking = require("../../models/client/eventCenterBooking.schema");
@@ -197,7 +203,30 @@ const getConversationMessages = async (req, res) => {
       Message.countDocuments({ conversationId: id }),
     ]);
 
-    const orderedMessages = messages.reverse();
+    let orderedMessages = messages.reverse();
+    if (
+      conversation.contextId &&
+      ["Event", "EventCenter"].includes(conversation.contextType)
+    ) {
+      const TargetModel =
+        conversation.contextType === "Event" ? Event : EventCenter;
+      const listing = await TargetModel.findById(conversation.contextId)
+        .select("createdBy")
+        .lean();
+      const teamRoleMap = await buildListingTeamRoleMap(
+        conversation.contextId,
+        conversation.contextType,
+        listing?.createdBy,
+      );
+      const participantIds = new Set(
+        (conversation.participants || []).map((p) => String(p?._id || p)),
+      );
+      orderedMessages = orderedMessages.map((m) =>
+        attachSenderMeta(m, teamRoleMap, participantIds, {
+          redactPersonalIdentity: false,
+        }),
+      );
+    }
     const linkedRecords = await resolveLinkedBookingReferences(orderedMessages);
 
     res.status(200).json({

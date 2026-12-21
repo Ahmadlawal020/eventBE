@@ -44,7 +44,7 @@ const normalizeTicketGuide = (guide) => {
 // Keep the two-field creation form compatible with existing ticket-guide readers.
 // Only explicit policy edits are mirrored; unrelated listing patches stay untouched.
 const normalizeEventCancellationPolicy = (payload, previous = {}) => {
-  const fields = ["cancellationRefundProcess", "cancellationRefundTimeline", "cancellationRefundDays"];
+  const fields = ["cancellationRefundProcess", "cancellationRefundTimeline", "cancellationRefundMinDays", "cancellationRefundDays"];
   const hasOwn = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
   const topLevelEdit = fields.some((field) => hasOwn(payload, field));
   const nestedEdit = fields.some((field) => hasOwn(payload.ticketGuide || {}, field));
@@ -68,7 +68,13 @@ const normalizeEventCancellationPolicy = (payload, previous = {}) => {
     }
   }
   if (result.cancellationRefundDays !== undefined) {
-    result.cancellationRefundTimeline = `Eligible ticket-price refunds are due within ${result.cancellationRefundDays} calendar days from event cancellation.`;
+    const maxDays = result.cancellationRefundDays;
+    const minDays = result.cancellationRefundMinDays;
+    const rangeLabel =
+      Number.isInteger(minDays) && minDays >= 1 && minDays < maxDays
+        ? `${minDays}–${maxDays} calendar days`
+        : `${maxDays} calendar ${maxDays === 1 ? "day" : "days"}`;
+    result.cancellationRefundTimeline = `Eligible ticket-price refunds are due within ${rangeLabel} from event cancellation.`;
     guide.cancellationRefundTimeline = result.cancellationRefundTimeline;
   }
   result.ticketGuide = normalizeTicketGuide(guide);
@@ -250,8 +256,21 @@ const validateEventPayload = (
       errors.push(field + " must be text of at most " + maximum + " characters");
     }
   }
+  for (const minDays of [payload.cancellationRefundMinDays, payload.ticketGuide?.cancellationRefundMinDays]) {
+    if (minDays !== undefined && (!Number.isInteger(minDays) || minDays < 1 || minDays > 30)) {
+      errors.push("Refund minimum days must be 1-30 whole calendar days from cancellation");
+    }
+  }
   for (const days of [payload.cancellationRefundDays, payload.ticketGuide?.cancellationRefundDays]) {
     if (days !== undefined && (!Number.isInteger(days) || days < 1 || days > 30)) errors.push("Refund deadline must be 1-30 whole calendar days from cancellation");
+  }
+  for (const [minDays, maxDays] of [
+    [payload.cancellationRefundMinDays, payload.cancellationRefundDays],
+    [payload.ticketGuide?.cancellationRefundMinDays, payload.ticketGuide?.cancellationRefundDays],
+  ]) {
+    if (Number.isInteger(minDays) && Number.isInteger(maxDays) && minDays > maxDays) {
+      errors.push("Refund minimum days cannot be greater than refund deadline days");
+    }
   }
   const termsRequired =
     requireComplete || (ticketGuidePatched && payload.status !== "IN_PROGRESS");
@@ -323,30 +342,49 @@ const validateEventPayload = (
   return errors;
 };
 
-const applyGuidanceDefaults = (payload, settings) => ({
-  ...payload,
-  schedule: { ...payload.schedule, timeZone: payload.schedule?.timeZone || settings.general.defaultTimezone },
-  ticketGuide: {
-    ...payload.ticketGuide,
-    refundPolicy:
-      payload.ticketGuide?.refundPolicy ||
-      settings.guidance.defaultRefundPolicy,
-  },
-  arrivalGuide: {
-    ...payload.arrivalGuide,
-    notes: payload.arrivalGuide?.notes || settings.guidance.defaultArrivalNotes,
-    parking:
-      payload.arrivalGuide?.parking ||
-      settings.guidance.defaultParkingInformation,
-    checkInInstructions:
-      payload.arrivalGuide?.checkInInstructions ||
-      settings.guidance.defaultCheckInInstructions,
-  },
-});
+const {
+  hasLocationCountry,
+  resolveTimeZoneFromLocation,
+} = require("./locationTimeZone");
+
+const applyGuidanceDefaults = (payload, settings) => {
+  const locationTz = hasLocationCountry(payload.location)
+    ? resolveTimeZoneFromLocation(payload.location)
+    : null;
+  return {
+    ...payload,
+    schedule: {
+      ...payload.schedule,
+      timeZone: locationTz || payload.schedule?.timeZone || settings.general.defaultTimezone,
+    },
+    ticketGuide: {
+      ...payload.ticketGuide,
+      refundPolicy:
+        payload.ticketGuide?.refundPolicy ||
+        settings.guidance.defaultRefundPolicy,
+    },
+    arrivalGuide: {
+      ...payload.arrivalGuide,
+      notes: payload.arrivalGuide?.notes || settings.guidance.defaultArrivalNotes,
+      parking:
+        payload.arrivalGuide?.parking ||
+        settings.guidance.defaultParkingInformation,
+      checkInInstructions:
+        payload.arrivalGuide?.checkInInstructions ||
+        settings.guidance.defaultCheckInInstructions,
+    },
+  };
+};
 
 // Missing setup keeps a submitted listing pending; it never prevents saving it.
+const hasPayoutBankAccount = (user) =>
+  Boolean(
+    (user?.bankDetails?.accountNumber && user?.bankDetails?.bankCode) ||
+    user?.vendorAccountCode,
+  );
+
 const organiserMeetsPublishingRequirements = (user) =>
-  Boolean(user?.isIdentityVerified && user?.vendorAccountCode);
+  Boolean(user?.isIdentityVerified && hasPayoutBankAccount(user));
 
 const publicEventSettings = (settings) => ({
   general: { eventCreationEnabled: settings.general.eventCreationEnabled, defaultTimezone: settings.general.defaultTimezone, defaultCurrency: settings.general.defaultCurrency },
@@ -354,6 +392,7 @@ const publicEventSettings = (settings) => ({
   contentLimits: settings.contentLimits,
   ticketing: settings.ticketing,
   pricing: settings.pricing,
+  escrow: settings.escrow,
   guidance: settings.guidance,
   updatedAt: settings.updatedAt,
 });
@@ -375,6 +414,7 @@ module.exports = {
   getTicketMinBasePrice,
   normalizeTicketGuide,
   normalizeEventCancellationPolicy,
+  hasPayoutBankAccount,
   organiserMeetsPublishingRequirements,
   publicEventSettings,
   validateEventPayload,

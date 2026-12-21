@@ -10,7 +10,34 @@ const CoOrganiserInvitation = require("../../models/client/coOrganiserInvitation
 const StaffInvitation = require("../../models/client/staffInvitation.schema");
 const { formatCsvRow, formatDateForCsv } = require("../../services/csvExport.service");
 const { eventMoneyBreakdown } = require("../../services/eventMoney.service");
+const { occurrenceFilter } = require("../../services/eventOccurrence.service");
 const mongoose = require("mongoose");
+
+const extractAvatar = (user) => {
+  if (!user) return null;
+  if (typeof user.profilePicture === "string" && user.profilePicture) return user.profilePicture;
+  if (user.profilePicture?.url) return user.profilePicture.url;
+  if (typeof user.profileImage === "string" && user.profileImage) return user.profileImage;
+  if (user.profileImage?.url) return user.profileImage.url;
+  return null;
+};
+
+const expiredTicketCondition = (now) => ({
+  $or: [
+    { $eq: ["$status", "EXPIRED"] },
+    {
+      $and: [
+        { $eq: ["$status", "UNREDEEMED"] },
+        {
+          $lt: [
+            { $ifNull: ["$validSchedule.to", "$eventSnapshot.schedule.endDate"] },
+            now,
+          ],
+        },
+      ],
+    },
+  ],
+});
 
 
 /**
@@ -93,7 +120,9 @@ const getOrganiserTicketStats = async (req, res) => {
             netRevenue: 0,
             avgTicketPrice: 0,
             salesVelocity: { last24h: 0, last7d: 0, last30d: 0 },
-            hasGlobalFinancePerm: false
+            hasGlobalFinancePerm: false,
+            pendingCancellationRefunds: [],
+            pendingCancellationRefundCount: 0,
           },
           distribution: [],
           hourlyCheckIns: [],
@@ -149,16 +178,7 @@ const getOrganiserTicketStats = async (req, res) => {
           cancelled: { $sum: { $cond: [{ $eq: ["$status", "CANCELLED"] }, 1, 0] } },
           expired: {
             $sum: {
-              $cond: [
-                {
-                  $and: [
-                    { $eq: ["$status", "UNREDEEMED"] },
-                    { $lt: ["$eventSnapshot.schedule.endDate", now] },
-                  ],
-                },
-                1,
-                0,
-              ],
+              $cond: [expiredTicketCondition(now), 1, 0],
             },
           },
         },
@@ -256,6 +276,129 @@ const getOrganiserTicketStats = async (req, res) => {
     const salesVelocity = velocityStats[0] || { last24h: 0, last7d: 0, last30d: 0 };
     delete salesVelocity._id;
 
+    // 7b. Pending Ticket Cancellation Refunds (for events owned by this organiser)
+    const ownerEventIds = events.filter((e) => e.canManageRefunds).map((e) => e._id);
+    let pendingCancellationRefunds = [];
+    let pendingCancellationRefundCount = 0;
+    const pendingRefundCountByEvent = new Map();
+
+    if (ownerEventIds.length > 0) {
+      const organiserMatchId = mongoose.Types.ObjectId.isValid(organiserId)
+        ? new mongoose.Types.ObjectId(organiserId)
+        : organiserId;
+      const openRefundFilter = {
+        eventId: { $in: ownerEventIds },
+        organiser: organiserMatchId,
+        status: { $ne: "CONFIRMED_BY_BUYER" },
+      };
+
+      const [totalOpenCount, perEventCounts, rawPendingRefunds] = await Promise.all([
+        EventRefund.countDocuments(openRefundFilter),
+        EventRefund.aggregate([
+          { $match: openRefundFilter },
+          { $group: { _id: "$eventId", count: { $sum: 1 } } },
+        ]),
+        EventRefund.find(openRefundFilter)
+          .select("+bankDetails.accountNumber +bankDetails.bankCode")
+          .populate("buyer", "firstName surname email profilePicture profileImage")
+          .populate("eventId", "title schedule images status")
+          .populate("ticketId", "ticketName ticketNumber ticketTypeId owner saleChannel walkInBuyer")
+          .sort({ dueAt: 1, createdAt: -1 })
+          .limit(100)
+          .lean(),
+      ]);
+
+      pendingCancellationRefundCount = totalOpenCount;
+      for (const row of perEventCounts) {
+        pendingRefundCountByEvent.set(String(row._id), row.count || 0);
+      }
+
+      pendingCancellationRefunds = rawPendingRefunds.map((r) => {
+        const hasBankDetails = Boolean(
+          r.bankDetails?.accountName &&
+            r.bankDetails?.accountNumber &&
+            r.bankDetails?.bankCode,
+        );
+        const hasPreparedSettlement = Boolean(
+          r.settlement?.id && r.settlement?.bankDetailsVersion === r.bankDetailsVersion,
+        );
+        const hasUploadedReceipt = Boolean(
+          r.receipt?.uploadedAt &&
+            r.receipt?.settlementId &&
+            r.receipt?.settlementId === r.settlement?.id,
+        );
+        const guestName = r.buyer
+          ? `${r.buyer.firstName || ""} ${r.buyer.surname || ""}`.trim() || "Ticket Holder"
+          : "Ticket Holder";
+        const eventDoc = r.eventId && typeof r.eventId === "object" ? r.eventId : null;
+        const ticketDoc = r.ticketId && typeof r.ticketId === "object" ? r.ticketId : null;
+
+        return {
+          refundId: String(r._id),
+          eventId: String(eventDoc?._id || r.eventId),
+          eventTitle: eventDoc?.title || "Event",
+          eventDate: eventDoc?.schedule?.from || null,
+          eventEndDate: eventDoc?.schedule?.to || null,
+          eventImage: eventDoc?.images?.[0]?.url || "",
+          eventStatus: eventDoc?.status || "",
+          bookingId: String(r.bookingId || ""),
+          ticketId: String(ticketDoc?._id || r.ticketId || ""),
+          ticketTypeId: ticketDoc?.ticketTypeId ? String(ticketDoc.ticketTypeId) : null,
+          ticketName: ticketDoc?.ticketName || "",
+          ticketNumber: ticketDoc?.ticketNumber || "",
+          holderId: ticketDoc ? String(ticketDoc.owner || ticketDoc._id) : String(r.buyer?._id || r.buyer || ""),
+          guestName,
+          guestEmail: r.buyer?.email || "",
+          guestImage: extractAvatar(r.buyer),
+          saleChannel: ticketDoc?.saleChannel || "ONLINE",
+          amountMinor: r.amountMinor || 0,
+          currency: r.currency || "NGN",
+          status: r.status,
+          hasBankDetails,
+          hasPreparedSettlement,
+          hasUploadedReceipt,
+          refundAccount: hasBankDetails
+            ? {
+                accountName: r.bankDetails.accountName || "",
+                accountNumber: r.bankDetails.accountNumber || "",
+                bankCode: r.bankDetails.bankCode || "",
+                bankName: r.bankDetails.bankName || "",
+              }
+            : null,
+          markedPaidAt: r.markedPaidAt || null,
+          dueAt: r.dueAt || null,
+          confirmationDueAt: r.confirmationDueAt || null,
+          disputeReason: r.disputeReason || null,
+          updatedAt: r.updatedAt || r.createdAt || null,
+        };
+      });
+
+      const refundUrgencyTier = (item) => {
+        if (item.status === "DISPUTED" || item.status === "OVERDUE") return 0;
+        if (item.status === "DUE_FROM_ORGANISER") return 1;
+        return 2;
+      };
+      const dueSubTier = (item) => {
+        if (item.status !== "DUE_FROM_ORGANISER") return 0;
+        if (item.hasUploadedReceipt) return 0;
+        if (item.hasPreparedSettlement) return 1;
+        if (item.hasBankDetails) return 2;
+        return 3;
+      };
+      pendingCancellationRefunds.sort((a, b) => {
+        const tierDiff = refundUrgencyTier(a) - refundUrgencyTier(b);
+        if (tierDiff !== 0) return tierDiff;
+        const subDiff = dueSubTier(a) - dueSubTier(b);
+        if (subDiff !== 0) return subDiff;
+        const dueA = a.dueAt ? new Date(a.dueAt).getTime() : Infinity;
+        const dueB = b.dueAt ? new Date(b.dueAt).getTime() : Infinity;
+        if (dueA !== dueB) return dueA - dueB;
+        const updA = a.updatedAt ? new Date(a.updatedAt).getTime() : 0;
+        const updB = b.updatedAt ? new Date(b.updatedAt).getTime() : 0;
+        return updB - updA;
+      });
+    }
+
     // 8. Format Event List
     const eventList = events.map((event) => {
       const inv = inventoryMap[event._id.toString()] || { totalQuantity: 0, soldQuantity: 0, grossRevenueCents: 0 };
@@ -269,6 +412,7 @@ const getOrganiserTicketStats = async (req, res) => {
         date: event.schedule?.from,
         endDate: event.schedule?.to,
         hasFinancePerm: event.hasFinancePerm,
+        pendingCancellationRefundCount: pendingRefundCountByEvent.get(String(event._id)) || 0,
         tickets: {
           total: inv.totalQuantity,
           sold: inv.soldQuantity,
@@ -301,7 +445,9 @@ const getOrganiserTicketStats = async (req, res) => {
           netRevenue: financeEventIds.length > 0 ? aggNetRevenueCents / 100 : null,
           avgTicketPrice: financeEventIds.length > 0 ? Number(avgTicketPrice) : null,
           salesVelocity,
-          hasGlobalFinancePerm: financeEventIds.length > 0
+          hasGlobalFinancePerm: financeEventIds.length > 0,
+          pendingCancellationRefunds,
+          pendingCancellationRefundCount,
         },
         distribution,
         hourlyCheckIns,
@@ -334,7 +480,7 @@ const getSingleEventTicketStats = async (req, res) => {
         { coOrganisers: organiserId },
         { staff: organiserId },
       ],
-    }).select("_id title status schedule location images createdBy").lean();
+    }).select("_id title status occurrence schedule location images createdBy").lean();
 
     if (!event) {
       return res.status(404).json({ success: false, message: "Event not found or access denied" });
@@ -364,32 +510,48 @@ const getSingleEventTicketStats = async (req, res) => {
 
     // 3. Aggregate Redemption, Refunds, Expirations
     const now = new Date();
-    const ticketStats = await UserEventTicket.aggregate([
-      { $match: { eventId: event._id } },
-      {
-        $group: {
-          _id: "$eventId",
-          redeemed: { $sum: { $cond: [{ $eq: ["$status", "REDEEMED"] }, 1, 0] } },
-          cancelled: { $sum: { $cond: [{ $eq: ["$status", "CANCELLED"] }, 1, 0] } },
-          expired: {
-            $sum: {
-              $cond: [
-                {
-                  $and: [
-                    { $eq: ["$status", "UNREDEEMED"] },
-                    { $lt: ["$eventSnapshot.schedule.endDate", now] },
-                  ],
-                },
-                1,
-                0,
-              ],
+    const currentOccurrence = event.occurrence || 0;
+    const [ticketStats, currentOccurrenceTicketStats] = await Promise.all([
+      UserEventTicket.aggregate([
+        { $match: { eventId: event._id } },
+        {
+          $group: {
+            _id: "$eventId",
+            redeemed: { $sum: { $cond: [{ $eq: ["$status", "REDEEMED"] }, 1, 0] } },
+            cancelled: { $sum: { $cond: [{ $eq: ["$status", "CANCELLED"] }, 1, 0] } },
+            expired: {
+              $sum: {
+                $cond: [expiredTicketCondition(now), 1, 0],
+              },
             },
           },
         },
-      },
+      ]),
+      UserEventTicket.aggregate([
+        { $match: { eventId: event._id, ...occurrenceFilter(currentOccurrence) } },
+        {
+          $group: {
+            _id: "$eventId",
+            unredeemed: { $sum: { $cond: [{ $eq: ["$status", "UNREDEEMED"] }, 1, 0] } },
+            redeemed: { $sum: { $cond: [{ $eq: ["$status", "REDEEMED"] }, 1, 0] } },
+            cancelled: { $sum: { $cond: [{ $eq: ["$status", "CANCELLED"] }, 1, 0] } },
+            expired: {
+              $sum: {
+                $cond: [expiredTicketCondition(now), 1, 0],
+              },
+            },
+          },
+        },
+      ]),
     ]);
 
     const tStats = ticketStats[0] || { redeemed: 0, cancelled: 0, expired: 0 };
+    const occStats = currentOccurrenceTicketStats[0] || {
+      unredeemed: 0,
+      redeemed: 0,
+      cancelled: 0,
+      expired: 0,
+    };
 
     // 4. Distribution by Tier
     const distribution = await Ticket.find({ eventId: event._id })
@@ -491,6 +653,15 @@ const getSingleEventTicketStats = async (req, res) => {
     const refundsOwedTotal = eventMoneyAudit.reduce((sum, r) => sum + (r.refundsOwed || 0), 0);
     const netProfitValue = Number((netRevenueValue - refundsSentTotal - eventExpensesTotal).toFixed(2));
 
+    const canManageRefunds = String(event.createdBy) === String(organiserId);
+    const pendingCancellationRefundCount = canManageRefunds
+      ? await EventRefund.countDocuments({
+          eventId: event._id,
+          organiser: organiserId,
+          status: { $ne: "CONFIRMED_BY_BUYER" },
+        })
+      : 0;
+
     res.status(200).json({
       success: true,
       data: {
@@ -498,9 +669,21 @@ const getSingleEventTicketStats = async (req, res) => {
           id: event._id,
           title: event.title,
           status: event.status,
+          occurrence: currentOccurrence,
           image: event.images?.[0]?.url || "",
           date: event.schedule?.from,
           endDate: event.schedule?.to,
+        },
+        currentOccurrence,
+        currentOccurrenceStats: {
+          occurrence: currentOccurrence,
+          totalCapacity: inv.totalQuantity,
+          totalSold: inv.soldQuantity,
+          remainingTickets: Math.max(0, inv.totalQuantity - inv.soldQuantity),
+          unredeemed: occStats.unredeemed,
+          redeemed: occStats.redeemed,
+          expired: occStats.expired,
+          cancelled: occStats.cancelled,
         },
         stats: {
           totalCapacity: inv.totalQuantity,
@@ -523,7 +706,8 @@ const getSingleEventTicketStats = async (req, res) => {
         },
         moneyBreakdown: hasFinancePerm ? eventMoneyAudit : [],
         distribution: formattedDistribution,
-        canManageRefunds: String(event.createdBy) === String(organiserId),
+        pendingCancellationRefundCount,
+        canManageRefunds,
         hasFinancePerm
       },
     });

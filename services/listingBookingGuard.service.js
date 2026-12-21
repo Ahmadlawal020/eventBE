@@ -1,6 +1,7 @@
 const EventCenterBooking = require("../models/client/eventCenterBooking.schema");
 const UserEventTicket = require("../models/client/userEventTicket.schema");
 const { bookingSessions } = require("./bookingAttendance.service");
+const { resolveVenueTimeZone } = require("./locationTimeZone");
 const { occurrenceFilter } = require("./eventOccurrence.service");
 const { NOTIFICATION_TYPES } = require("../constants/notificationTypes");
 
@@ -92,15 +93,55 @@ function buildVenueBookingSnapshot(venue = {}) {
     loadingDockDetails: str(venue.loadingDockDetails),
     guestAccess: str(venue.guestAccess || venue.guestAccessDescription),
     transit: str(venue.transit || venue.transitDescription),
+    timeZone: require("./locationTimeZone").resolveVenueTimeZone(venue),
     snapshotAt: new Date(),
   };
 }
 
 /**
- * Returns active upcoming platform bookings for a venue (where at least one booked session
- * has not ended yet, and unpaid reservations have not expired).
+ * Returns active upcoming manual bookings present on a venue's calendar arrays.
  */
-async function findActiveUpcomingVenueBookings(venueId, session = null, now = new Date()) {
+function findActiveUpcomingManualVenueBookings(venue, now = new Date()) {
+  if (!venue) return [];
+  const venueTz = resolveVenueTimeZone(venue);
+  const nowMs = now.getTime();
+  const entries = [
+    ...(venue.availability?.unavailableDates || []),
+    ...(venue.availability?.unavailableSlots || []),
+  ];
+  const seen = new Map();
+  entries.forEach((entry, idx) => {
+    if (!entry || typeof entry !== "object" || entry.type !== "MANUAL" || entry.holdId) {
+      return;
+    }
+    const unit = entry.bookingUnit || (entry.startTime ? "hour" : "day");
+    const sessions = bookingSessions({ selectedDates: [entry], bookingUnit: unit }, venueTz);
+    if (!sessions.some((s) => new Date(s.endsAt).getTime() > nowMs)) {
+      return;
+    }
+    const key = String(entry.bookingId || entry._id || idx);
+    if (!seen.has(key)) {
+      seen.set(key, {
+        _id: key,
+        bookingId: key,
+        bookingType: "MANUAL",
+        clientName: entry.clientName || "",
+      });
+    }
+  });
+  return [...seen.values()];
+}
+
+/**
+ * Returns active upcoming platform bookings (and upcoming manual bookings when venueDoc is passed)
+ * for a venue (where at least one booked session has not ended yet, and unpaid reservations have not expired).
+ */
+async function findActiveUpcomingVenueBookings(
+  venueId,
+  session = null,
+  now = new Date(),
+  venueDoc = null,
+) {
   const query = EventCenterBooking.find({
     eventCenter: venueId,
     status: { $in: ["PENDING_REVIEW", "ACTIVE", "CONFIRMED"] },
@@ -111,7 +152,7 @@ async function findActiveUpcomingVenueBookings(venueId, session = null, now = ne
   const candidates = await query.lean();
 
   const nowMs = now.getTime();
-  return (candidates || []).filter((booking) => {
+  const platformBookings = (candidates || []).filter((booking) => {
     if (
       booking.paymentStatus === "PENDING" &&
       booking.reservationExpiresAt &&
@@ -122,6 +163,10 @@ async function findActiveUpcomingVenueBookings(venueId, session = null, now = ne
     const sessions = bookingSessions(booking);
     return sessions.some((s) => new Date(s.endsAt).getTime() > nowMs);
   });
+
+  if (!venueDoc) return platformBookings;
+  const manualBookings = findActiveUpcomingManualVenueBookings(venueDoc, now);
+  return [...platformBookings, ...manualBookings];
 }
 
 /**
@@ -239,6 +284,20 @@ function evaluateVenuePostBookingEdit(previousVenue = {}, candidateVenue = {}, p
       return {
         blockedReason:
           "You cannot remove existing venue photos while guests have upcoming bookings. You may upload additional photos.",
+        code: "ACTIVE_BOOKINGS_LOCK",
+        operationalChanges: [],
+      };
+    }
+  }
+
+  // 6b. Pricing currency lock when active bookings exist (switching unit & amount updates stay allowed)
+  if (keySet.has("basePrice")) {
+    const prevCurrency = norm(previousVenue.basePrice?.currency);
+    const nextCurrency = norm(candidateVenue.basePrice?.currency);
+    if (prevCurrency && nextCurrency && prevCurrency !== nextCurrency) {
+      return {
+        blockedReason:
+          "You cannot change the venue currency while guests have upcoming bookings.",
         code: "ACTIVE_BOOKINGS_LOCK",
         operationalChanges: [],
       };
@@ -419,7 +478,12 @@ async function notifyVenueBuyersOfListingUpdate({
 
   // Group by buyer so a buyer with 2 bookings gets one clear notification referencing their first booking
   const byBuyer = new Map();
+  const manualBookings = [];
   for (const b of bookings) {
+    if (b.bookingType === "MANUAL") {
+      manualBookings.push(b);
+      continue;
+    }
     const buyerId = String(b.buyer || "");
     if (buyerId && !byBuyer.has(buyerId)) {
       byBuyer.set(buyerId, b);
@@ -429,28 +493,69 @@ async function notifyVenueBuyersOfListingUpdate({
   const summary = changes.join(", ");
   const venueName = venue.venueName || "your booked venue";
 
-  await Promise.allSettled(
-    [...byBuyer.entries()].map(([buyerId, booking]) =>
-      dispatchNotification({
-        recipient: buyerId,
-        sender: actorId,
-        type: NOTIFICATION_TYPES.BOOKING_LISTING_UPDATED,
-        title: `Update for Your Booking at ${venueName}`,
-        message: `The host updated ${summary.toLowerCase()}. Your original booked terms remain saved on your booking pass.`,
-        referenceId: booking._id,
-        referenceType: "EventCenterBooking",
-        data: {
-          screen: "TicketDetails",
-          ticketId: String(booking._id),
-          venueId: String(venue._id),
-          changes,
-        },
-        email: {
-          subject: `Booking Update: ${venueName} - Munasaba`,
-        },
-      }),
-    ),
+  const tasks = [...byBuyer.entries()].map(([buyerId, booking]) =>
+    dispatchNotification({
+      recipient: buyerId,
+      sender: actorId,
+      type: NOTIFICATION_TYPES.BOOKING_LISTING_UPDATED,
+      title: `Update for Your Booking at ${venueName}`,
+      message: `The host updated ${summary.toLowerCase()}. Your original booked terms remain saved on your booking pass.`,
+      referenceId: booking._id,
+      referenceType: "EventCenterBooking",
+      data: {
+        screen: "TicketDetails",
+        ticketId: String(booking._id),
+        venueId: String(venue._id),
+        changes,
+      },
+      email: {
+        subject: `Booking Update: ${venueName} - Munasaba`,
+      },
+    }),
   );
+
+  const manualIds = [...new Set(manualBookings.map((b) => String(b.bookingId || b._id || "")).filter(Boolean))];
+  if (manualIds.length > 0 && venue?._id) {
+    const BookingOperations = require("../models/client/bookingOperations.schema");
+    const linked = await BookingOperations.find({
+      eventCenter: venue._id,
+      bookingId: { $in: manualIds },
+      customerId: { $ne: null },
+    })
+      .select("bookingId customerId")
+      .lean();
+    const byCustomer = new Map();
+    for (const op of linked || []) {
+      const custId = String(op.customerId || "");
+      if (custId && !byBuyer.has(custId) && !byCustomer.has(custId)) {
+        byCustomer.set(custId, op);
+      }
+    }
+    for (const [custId, op] of byCustomer.entries()) {
+      tasks.push(
+        dispatchNotification({
+          recipient: custId,
+          sender: actorId,
+          type: NOTIFICATION_TYPES.BOOKING_LISTING_UPDATED,
+          title: `Update for Your Booking at ${venueName}`,
+          message: `The host updated ${summary.toLowerCase()}. Check your linked direct venue booking for the latest arrival details.`,
+          referenceType: "EventCenter",
+          referenceId: venue._id,
+          data: {
+            screen: "ManualVenueBooking",
+            bookingId: String(op.bookingId),
+            venueId: String(venue._id),
+            changes,
+          },
+          email: {
+            subject: `Booking Update: ${venueName} - Munasaba`,
+          },
+        }),
+      );
+    }
+  }
+
+  await Promise.allSettled(tasks);
 }
 
 /**
@@ -508,16 +613,22 @@ async function getVenueBookingLockSummary(venue = {}, session = null, now = new 
     return {
       hasActiveBookings: false,
       activeBookingCount: 0,
+      activePlatformBookingCount: 0,
+      activeManualBookingCount: 0,
       minLockedCapacity: null,
       lockedAmenities: [],
       lockedImagePublicIds: [],
     };
   }
-  const activeBookings = await findActiveUpcomingVenueBookings(venue._id, session, now);
+  const activeBookings = await findActiveUpcomingVenueBookings(venue._id, session, now, venue);
+  const activeManualBookingCount = activeBookings.filter((b) => b.bookingType === "MANUAL").length;
+  const activePlatformBookingCount = activeBookings.length - activeManualBookingCount;
   const locked = activeBookings.length > 0;
   return {
     hasActiveBookings: locked,
     activeBookingCount: activeBookings.length,
+    activePlatformBookingCount,
+    activeManualBookingCount,
     minLockedCapacity:
       locked && Number.isFinite(venue.capacity?.max) ? venue.capacity.max : null,
     lockedAmenities:
@@ -644,6 +755,7 @@ async function notifyTierHoldersOfInstructionUpdate({ event, tier, actorId = nul
 module.exports = {
   haversineMeters,
   buildVenueBookingSnapshot,
+  findActiveUpcomingManualVenueBookings,
   findActiveUpcomingVenueBookings,
   evaluateVenuePostBookingEdit,
   getVenueBookingLockSummary,

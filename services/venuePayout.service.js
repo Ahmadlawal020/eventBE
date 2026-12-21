@@ -6,6 +6,34 @@ const Venue=require("../models/client/eventCenter.schema");
 const {getPaymentGateway}=require("./payment");
 const {fail}=require("./checkoutSafety.service");
 const {generateTicketNumber,generateQRPayload}=require("../utils/qr");
+
+async function readVenueEscrowSettings() {
+  try {
+    const EventCenterSettings = require("../models/management/eventCenterSettings.schema");
+    const settings = await EventCenterSettings.getSingleton();
+    const afterCheckIn = settings?.escrow?.releaseAfterCheckInHours;
+    const noShowFallback = settings?.escrow?.noShowFallbackHours;
+    return {
+      releaseAfterCheckInHours: Number.isFinite(Number(afterCheckIn)) ? Math.max(0, Number(afterCheckIn)) : 12,
+      noShowFallbackHours: Number.isFinite(Number(noShowFallback)) ? Math.max(0, Number(noShowFallback)) : 24,
+    };
+  } catch {
+    return { releaseAfterCheckInHours: 12, noShowFallbackHours: 24 };
+  }
+}
+
+function computeVenueFallbackReleaseAt(booking, noShowFallbackHours = 24) {
+  try {
+    const sessions = require("./bookingAttendance.service").bookingSessions(booking);
+    if (!sessions.length) return null;
+    const maxEnd = Math.max(...sessions.map(s => new Date(s.endsAt).getTime()).filter(Number.isFinite));
+    if (!Number.isFinite(maxEnd)) return null;
+    return new Date(maxEnd + Math.max(0, Number(noShowFallbackHours)) * 3600000);
+  } catch {
+    return null;
+  }
+}
+
 async function confirmReviewBooking(id,actorId){
  return mongoose.connection.transaction(async session=>{
   const booking=await Booking.findById(id).select("+payoutDestination").session(session);
@@ -32,7 +60,26 @@ async function confirmReviewBooking(id,actorId){
   if(booking.totalPrice.currency!=="NGN")throw fail("Automatic review-booking payouts currently require NGN",409);
   if(!Number.isFinite(booking.organiserPayoutAmount))throw fail("This legacy booking requires payout reconciliation before approval",409);
   const amountMinor=Math.round(booking.organiserPayoutAmount*100);
-  await Payout.create([{booking:booking._id,organiser:ownerId,reference:`venue-${booking._id}`,amountMinor,currency:booking.totalPrice.currency,destination,status:amountMinor===0?"SUCCESS":"READY"}],{session});
+  const shouldHoldForCheckIn = booking.verificationTierSnapshot === "STANDARD_KYC" && amountMinor > 0;
+  let holdFields = {};
+  if (shouldHoldForCheckIn) {
+    const { noShowFallbackHours } = await readVenueEscrowSettings();
+    holdFields = {
+      status: "HOLDING",
+      holdReason: "AWAITING_CHECKIN",
+      fallbackReleaseAt: computeVenueFallbackReleaseAt(booking, noShowFallbackHours),
+    };
+  }
+  await Payout.create([{
+    booking: booking._id,
+    organiser: ownerId,
+    reference: `venue-${booking._id}`,
+    amountMinor,
+    currency: booking.totalPrice.currency,
+    destination,
+    status: amountMinor === 0 ? "SUCCESS" : "READY",
+    ...holdFields,
+  }], { session });
   booking.status="CONFIRMED";booking.reviewedAt=new Date();booking.referralQualifiedAt=new Date();
   booking.ticketNumber=generateTicketNumber("MNS");booking.qrPayload=generateQRPayload(booking.ticketNumber,booking.eventCenter,"EVENT_CENTER");
   await booking.save({session});
@@ -40,11 +87,104 @@ async function confirmReviewBooking(id,actorId){
   return {booking,changed:true};
  });
 }
+
+async function ensureInstantEscrowVenuePayout(booking, session = null) {
+  if (
+    !booking ||
+    booking.bookingMode === "REVIEW" ||
+    booking.settlementModel !== "ESCROW" ||
+    !booking.payoutDestination?.accountNumber ||
+    !booking.payoutDestination?.bankCode ||
+    !Number.isFinite(booking.organiserPayoutAmount)
+  ) {
+    return null;
+  }
+  const existingQuery = Payout.findOne({ booking: booking._id });
+  const existing = session && existingQuery.session ? await existingQuery.session(session) : await existingQuery;
+  if (existing) return existing;
+
+  const amountMinor = Math.round(booking.organiserPayoutAmount * 100);
+  const { noShowFallbackHours } = await readVenueEscrowSettings();
+  const payload = {
+    booking: booking._id,
+    organiser: booking.organiser,
+    reference: `venue-${booking._id}`,
+    amountMinor,
+    currency: booking.totalPrice.currency,
+    destination: booking.payoutDestination,
+    status: amountMinor === 0 ? "SUCCESS" : "HOLDING",
+    holdReason: amountMinor === 0 ? null : "AWAITING_CHECKIN",
+    fallbackReleaseAt: computeVenueFallbackReleaseAt(booking, noShowFallbackHours),
+  };
+  const [created] = await Payout.create([payload], session ? { session } : {});
+  return created;
+}
+
+async function markVenuePayoutCheckedIn(bookingId, checkedInAt = new Date()) {
+  const { releaseAfterCheckInHours } = await readVenueEscrowSettings();
+  const at = checkedInAt instanceof Date ? checkedInAt : new Date(checkedInAt);
+  const releaseEligibleAt = new Date(at.getTime() + releaseAfterCheckInHours * 3600000);
+  const update =
+    releaseAfterCheckInHours === 0
+      ? {
+          checkedInAt: at,
+          releaseEligibleAt,
+          status: "READY",
+          holdReason: null,
+        }
+      : {
+          checkedInAt: at,
+          releaseEligibleAt,
+          holdReason: "POST_CHECKIN_BUFFER",
+        };
+  return Payout.findOneAndUpdate(
+    { booking: bookingId, status: "HOLDING", checkedInAt: null },
+    { $set: update },
+    { new: true },
+  );
+}
+
+async function promoteEligibleHoldingVenuePayouts() {
+  const now = new Date();
+  const candidates = await Payout.find({
+    status: "HOLDING",
+    $or: [
+      { releaseEligibleAt: { $ne: null, $lte: now } },
+      { checkedInAt: null, fallbackReleaseAt: { $ne: null, $lte: now } },
+    ],
+  })
+    .select("_id booking")
+    .limit(200)
+    .lean();
+
+  let promoted = 0;
+  for (const row of candidates) {
+    const booking = await Booking.findById(row.booking)
+      .select("status paymentStatus paymentResolutionRequired refund.state")
+      .lean();
+    if (
+      !booking ||
+      !["ACTIVE", "CONFIRMED", "COMPLETED"].includes(booking.status) ||
+      booking.paymentStatus !== "COMPLETED" ||
+      booking.paymentResolutionRequired ||
+      booking.refund?.state
+    ) {
+      continue;
+    }
+    const res = await Payout.updateOne(
+      { _id: row._id, status: "HOLDING" },
+      { $set: { status: "READY", holdReason: null } },
+    );
+    if (res?.modifiedCount) promoted += 1;
+  }
+  return { promoted };
+}
+
 async function processVenuePayout(id) {
  const token = require("crypto").randomUUID();
- const payout = await Payout.findOneAndUpdate({ _id:id, status:{$in:["READY","PREPARING","SUBMITTING","PENDING"]}, $or:[{leaseUntil:{$exists:false}},{leaseUntil:{$lt:new Date()}}] },
+ const payout = await Payout.findOneAndUpdate({ _id:id, status:{$in:["READY","PREPARING","SUBMITTING","PENDING"]}, $or:[{leaseUntil:{$exists:false}},{leaseUntil:null},{leaseUntil:{$lt:new Date()}}] },
    {$set:{leaseUntil:new Date(Date.now()+120000),leaseToken:token}}, {new:true}).select("+destination");
- if (!payout) return;
+ if (!payout || payout.status === "FROZEN") return;
  const filter = { _id:id, leaseToken:token };
  const gateway = getPaymentGateway();
  const write = async values => (await Payout.updateOne(filter, {$set:values})).modifiedCount;
@@ -53,7 +193,7 @@ async function processVenuePayout(id) {
      const claimed = await Payout.updateOne({...filter, status:{$in:["READY","PREPARING"]},leaseUntil:{$gt:new Date()}}, {$set:{status:"PREPARING"}});
      if (!claimed.matchedCount) return;
      const booking = await Booking.findById(payout.booking).lean();
-     if (!booking || !["CONFIRMED", "COMPLETED"].includes(booking.status) || booking.paymentStatus !== "COMPLETED" || booking.refund?.state) {
+     if (!booking || !["ACTIVE", "CONFIRMED", "COMPLETED"].includes(booking.status) || booking.paymentStatus !== "COMPLETED" || booking.refund?.state) {
        await write({status:"NEEDS_ATTENTION",lastError:"Booking is not eligible for payout"}); return;
      }
      let recipientCode = payout.recipientCode;
@@ -75,4 +215,11 @@ async function processVenuePayout(id) {
    await write({lastError:error.response?.data?.message || error.message,...(error.response?.status>=400 && error.response.status<500?{status:"NEEDS_ATTENTION"}:{})});
  } finally { await write({leaseUntil:new Date(Date.now()+60000)}); }
 }
-module.exports={confirmReviewBooking,processVenuePayout};
+module.exports={
+  confirmReviewBooking,
+  processVenuePayout,
+  ensureInstantEscrowVenuePayout,
+  markVenuePayoutCheckedIn,
+  promoteEligibleHoldingVenuePayouts,
+  computeVenueFallbackReleaseAt,
+};

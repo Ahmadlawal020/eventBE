@@ -85,8 +85,10 @@ const eventCenterTicketSchema = new mongoose.Schema(
       loadingDockDetails: { type: String },
       guestAccess: { type: String },
       transit: { type: String },
+      timeZone: { type: String, trim: true, maxlength: 80 },
       snapshotAt: { type: Date },
     },
+    bookingTimeZone: { type: String, trim: true, maxlength: 80 },
     organiser: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
@@ -105,7 +107,8 @@ const eventCenterTicketSchema = new mongoose.Schema(
       resolvedAt: Date, resolvedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
       resolutionReason: String,
       resolutionCode: { type: String, enum: ["UNAVAILABLE", "ORGANISER_DECLINED", "SUPERSEDED", "BOOKING_CANCELLED"] },
-      resolutionAvailability: [{ _id: false, date: String, startTime: String, endTime: String,
+      resolutionAvailability: [{
+        _id: false, date: String, startTime: String, endTime: String,
         available: Boolean, partial: Boolean, reason: String,
         hours: [{ _id: false, startTime: String, endTime: String, available: Boolean, reason: String }],
       }],
@@ -150,21 +153,64 @@ const eventCenterTicketSchema = new mongoose.Schema(
       enum: ["PENDING", "COMPLETED", "FAILED", "REFUNDED", "FAILED_REFUND"],
       default: "PENDING",
     },
+    saleChannel: {
+      type: String,
+      enum: ["ONLINE", "MANUAL", "COMP", "MERCHANT"],
+      default: "ONLINE",
+    },
+    issuedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+    recipientUser: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+      index: true,
+    },
+    payerEmail: {
+      type: String,
+      trim: true,
+      lowercase: true,
+      default: null,
+    },
+    customerPaymentMethod: {
+      type: String,
+      enum: ["CASH", "POS", "TRANSFER", "OTHER", null],
+      default: null,
+    },
+    settlementSource: {
+      type: String,
+      enum: ["GATEWAY", "WALLET", "FREE"],
+      default: "GATEWAY",
+    },
     cancellation: { at: Date, actor: { type: mongoose.Schema.Types.ObjectId, ref: "User" }, mode: { type: String, enum: ["cancel", "decline", "expire", "withdraw"] }, reason: String, refundMode: { type: String, enum: ["DIRECT"] } },
     refund: {
       state: { type: String, enum: ["QUEUED", "SUBMITTING", "PENDING", "PROCESSED", "NEEDS_ATTENTION"] },
       requestedAt: Date, amountMinor: Number, providerId: String, leaseUntil: Date,
       leaseToken: String, lastError: String, attempts: { type: Number, default: 0 },
     },
-    payoutDestination: {type:mongoose.Schema.Types.Mixed,select:false},
+    payoutDestination: { type: mongoose.Schema.Types.Mixed, select: false },
     checkoutSubaccount: { type: String, select: false },
+    settlementModel: {
+      type: String,
+      enum: ["ESCROW", "SPLIT", "NONE"],
+      default: undefined,
+      index: true,
+    },
+    verificationTierSnapshot: {
+      type: String,
+      enum: ["STANDARD_KYC", "MUNASABA_VERIFIED"],
+      default: undefined,
+    },
     checkoutSnapshotVersion: Number,
     checkoutAttemptedAt: Date,
     checkoutToken: { type: String, select: false },
     checkoutLockedUntil: Date,
-    checkoutAccessCode: {type:String, select:false},
-    checkoutUrl: {type:String, select:false},
-    paymentResolutionRequired: {type:Boolean, default:false},
+    checkoutAccessCode: { type: String, select: false },
+    checkoutUrl: { type: String, select: false },
+    paymentResolutionRequired: { type: Boolean, default: false },
     paymentResolution: {
       owner: { type: mongoose.Schema.Types.ObjectId, ref: "Staff" },
       claimedAt: Date,
@@ -186,8 +232,8 @@ const eventCenterTicketSchema = new mongoose.Schema(
       },
     },
     reconciliation: { attempts: { type: Number, default: 0 }, nextAttemptAt: Date, lastError: String },
-    reservationExpiresAt: {type:Date, index:true},
-    inventoryReserved: {type:Boolean, default:false},
+    reservationExpiresAt: { type: Date, index: true },
+    inventoryReserved: { type: Boolean, default: false },
     paymentReference: {
       type: String,
       unique: true,
@@ -266,6 +312,8 @@ const eventCenterTicketSchema = new mongoose.Schema(
 
 // Compound index: buyer + eventCenter for "my bookings for this venue"
 eventCenterTicketSchema.index({ buyer: 1, eventCenter: 1 });
+eventCenterTicketSchema.index({ issuedBy: 1, createdAt: -1 });
+eventCenterTicketSchema.index({ saleChannel: 1, paymentStatus: 1, createdAt: -1 });
 
 // Compound index: eventCenter + status for venue analytics
 eventCenterTicketSchema.index({ eventCenter: 1, status: 1 });
@@ -279,7 +327,7 @@ eventCenterTicketSchema.index({ "refund.state": 1, "refund.leaseUntil": 1 });
 eventCenterTicketSchema.pre("save", function () {
   const accepted = this.bookingMode !== "REVIEW" || ["CONFIRMED", "COMPLETED"].includes(this.status);
   if (!this.referralQualifiedAt && this.paymentStatus === "COMPLETED" && accepted &&
-      (this.isNew || this.isModified("paymentStatus") || this.isModified("status"))) this.referralQualifiedAt = this.bookingMode === "REVIEW" ? new Date(Math.max(new Date(this.referralPaymentAt || Date.now()), new Date(this.reviewedAt || Date.now()))) : this.referralPaymentAt || new Date();
+    (this.isNew || this.isModified("paymentStatus") || this.isModified("status"))) this.referralQualifiedAt = this.bookingMode === "REVIEW" ? new Date(Math.max(new Date(this.referralPaymentAt || Date.now()), new Date(this.reviewedAt || Date.now()))) : this.referralPaymentAt || new Date();
 });
 eventCenterTicketSchema.plugin(require("../plugins/legalHoldGuard"), { label: "Venue booking" });
 module.exports = mongoose.model("EventCenterBooking", eventCenterTicketSchema, "eventcentertickets");

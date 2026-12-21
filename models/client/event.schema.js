@@ -333,6 +333,7 @@ const eventSchema = new mongoose.Schema(
       customRefundTerms: { type: String, trim: true, maxlength: 1000 },
       cancellationNotificationMethod: { type: String, trim: true, maxlength: 500 },
       cancellationRefundProcess: { type: String, trim: true, maxlength: 1000 },
+      cancellationRefundMinDays: { type: Number, min: 1, max: 30, validate: Number.isInteger },
       cancellationRefundDays: { type: Number, min: 1, max: 30, validate: Number.isInteger },
       cancellationRefundTimeline: { type: String, trim: true, maxlength: 500 },
       description: {
@@ -353,6 +354,7 @@ const eventSchema = new mongoose.Schema(
       trim: true,
       maxlength: 1000,
     },
+    cancellationRefundMinDays: { type: Number, min: 1, max: 30, validate: Number.isInteger },
     cancellationRefundDays: { type: Number, min: 1, max: 30, validate: Number.isInteger },
     cancellationRefundTimeline: {
       type: String,
@@ -466,6 +468,7 @@ eventSchema.add({
 eventSchema.index({ managementLocation: 1, createdAt: -1 });
 eventSchema.plugin(require("./geographicAssignment"));
 eventSchema.plugin(require("./listingModeration"));
+eventSchema.plugin(require("./munasabaVerification.plugin"));
 eventSchema.plugin(require("../plugins/legalHoldGuard"), { label: "Event" });
 
 module.exports = mongoose.model("Event", eventSchema);

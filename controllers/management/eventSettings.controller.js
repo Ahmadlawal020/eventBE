@@ -43,6 +43,7 @@ const SECTION_FIELDS = {
     "minimumBasePrices",
   ],
   lifecycle: ["autoCompletePastEvents", "completionGraceHours"],
+  escrow: ["releaseDelayHours"],
   guidance: [
     "defaultRefundPolicy",
     "defaultArrivalNotes",

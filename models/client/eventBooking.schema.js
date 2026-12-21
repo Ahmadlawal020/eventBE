@@ -59,7 +59,7 @@ const eventBookingSchema = new Schema(
     referralPaymentAt: { type: Date, default: null },
     paymentStatus: {
       type: String,
-      enum: ["PENDING", "COMPLETED", "FAILED", "REFUNDED"],
+      enum: ["PENDING", "COMPLETED", "FAILED", "REFUNDED", "FAILED_REFUND"],
       default: "PENDING",
     },
     paymentMethod: {
@@ -69,7 +69,7 @@ const eventBookingSchema = new Schema(
     },
     saleChannel: {
       type: String,
-      enum: ["ONLINE", "MANUAL", "COMP"],
+      enum: ["ONLINE", "MANUAL", "COMP", "MERCHANT"],
       default: "ONLINE",
     },
     walkInBuyer: {
@@ -80,6 +80,28 @@ const eventBookingSchema = new Schema(
       type: Schema.Types.ObjectId,
       ref: "User",
       default: null,
+    },
+    recipientUser: {
+      type: Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+      index: true,
+    },
+    payerEmail: {
+      type: String,
+      trim: true,
+      lowercase: true,
+      default: null,
+    },
+    customerPaymentMethod: {
+      type: String,
+      enum: ["CASH", "POS", "TRANSFER", "OTHER", null],
+      default: null,
+    },
+    settlementSource: {
+      type: String,
+      enum: ["GATEWAY", "WALLET", "FREE"],
+      default: "GATEWAY",
     },
     notes: {
       type: String,
@@ -93,11 +115,44 @@ const eventBookingSchema = new Schema(
     checkoutFingerprint: String,
     checkoutPricing: Schema.Types.Mixed,
     checkoutSubaccount: { type: String, select: false },
+    settlementModel: {
+      type: String,
+      enum: ["ESCROW", "SPLIT", "NONE"],
+      default: undefined,
+      index: true,
+    },
+    verificationTierSnapshot: {
+      type: String,
+      enum: ["STANDARD_KYC", "MUNASABA_VERIFIED"],
+      default: undefined,
+    },
+    payoutDestination: { type: Schema.Types.Mixed, select: false },
+    refund: {
+      state: {
+        type: String,
+        enum: [
+          "PENDING_APPROVAL",
+          "QUEUED",
+          "SUBMITTING",
+          "PENDING",
+          "PROCESSED",
+          "NEEDS_ATTENTION",
+        ],
+      },
+      requestedAt: Date,
+      amountMinor: Number,
+      providerId: String,
+      leaseUntil: Date,
+      leaseToken: String,
+      lastError: String,
+      attempts: { type: Number, default: 0 },
+      batchId: { type: Schema.Types.ObjectId },
+    },
     initializationLockedUntil: Date,
     initializationToken: { type: String, select: false },
-    checkoutAccessCode: {type:String, select:false},
-    checkoutUrl: {type:String, select:false},
-    paymentResolutionRequired: {type:Boolean, default:false},
+    checkoutAccessCode: { type: String, select: false },
+    checkoutUrl: { type: String, select: false },
+    paymentResolutionRequired: { type: Boolean, default: false },
     paymentResolution: {
       owner: { type: Schema.Types.ObjectId, ref: "Staff" },
       claimedAt: Date,
@@ -118,14 +173,14 @@ const eventBookingSchema = new Schema(
         uploadedAt: Date,
       },
     },
-    reservationExpiresAt: {type:Date, index:true},
+    reservationExpiresAt: { type: Date, index: true },
     reservationReconciliation: {
       attempts: { type: Number, default: 0 },
       lastCheckedAt: Date,
       nextAttemptAt: Date,
       lastError: { type: String, select: false },
     },
-    inventoryReserved: {type:Boolean, default:false},
+    inventoryReserved: { type: Boolean, default: false },
     paymentReference: {
       type: String,
       unique: true,
@@ -151,9 +206,11 @@ const eventBookingSchema = new Schema(
 );
 
 eventBookingSchema.index({ buyer: 1, checkoutKey: 1 }, { unique: true, partialFilterExpression: { checkoutKey: { $type: "string" } } });
+eventBookingSchema.index({ issuedBy: 1, createdAt: -1 });
+eventBookingSchema.index({ saleChannel: 1, paymentStatus: 1, createdAt: -1 });
 eventBookingSchema.pre("save", function () {
   if (!this.referralQualifiedAt && this.paymentStatus === "COMPLETED" &&
-      (this.isNew || this.isModified("paymentStatus"))) this.referralQualifiedAt = this.referralPaymentAt || new Date();
+    (this.isNew || this.isModified("paymentStatus"))) this.referralQualifiedAt = this.referralPaymentAt || new Date();
 });
 eventBookingSchema.plugin(require("../plugins/legalHoldGuard"), { label: "Event booking" });
 module.exports = model("EventBooking", eventBookingSchema);

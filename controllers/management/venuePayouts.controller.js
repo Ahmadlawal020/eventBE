@@ -183,7 +183,7 @@ async function updateVenuePayout(req, res) {
     if (!mongoose.isValidObjectId(id)) {
       return res.status(400).json({ success: false, message: "Invalid payout ID" });
     }
-    if (!["RETRY", "MARK_SETTLED", "CANCEL"].includes(action)) {
+    if (!["RETRY", "MARK_SETTLED", "FREEZE", "UNFREEZE", "CANCEL"].includes(action)) {
       return res.status(400).json({ success: false, message: "Invalid payout action" });
     }
     const payout = await Payout.findById(id).select("+receipt.publicId");
@@ -302,6 +302,44 @@ async function updateVenuePayout(req, res) {
           payoutId: String(payout._id),
         },
       }).catch((err) => console.error("[VENUE PAYOUT NOTIFY]", err?.message || err));
+    } else if (action === "FREEZE") {
+      const cleanReason = typeof (req.body?.reason || notes) === "string" ? (req.body?.reason || notes).trim() : "";
+      if (!cleanReason) {
+        return res.status(400).json({ success: false, message: "A reason is required to freeze a payout" });
+      }
+      if (!["HOLDING", "READY", "FAILED", "NEEDS_ATTENTION"].includes(payout.status)) {
+        return res.status(409).json({ success: false, message: `Cannot freeze a payout in ${payout.status} status` });
+      }
+      payout.status = "FROZEN";
+      payout.frozenAt = new Date();
+      payout.frozenBy = req.managementStaff?._id || req.user.id;
+      payout.freezeReason = cleanReason.slice(0, 1000);
+      await payout.save();
+    } else if (action === "UNFREEZE") {
+      if (payout.status !== "FROZEN") {
+        return res.status(409).json({ success: false, message: "Only frozen payouts can be unfrozen" });
+      }
+      const now = new Date();
+      const eligible =
+        (payout.releaseEligibleAt && new Date(payout.releaseEligibleAt) <= now) ||
+        (!payout.checkedInAt && payout.fallbackReleaseAt && new Date(payout.fallbackReleaseAt) <= now) ||
+        (!payout.releaseEligibleAt && !payout.fallbackReleaseAt);
+      payout.attemptHistory = payout.attemptHistory || [];
+      payout.attemptHistory.push({
+        reference: payout.reference,
+        status: "FROZEN",
+        providerStatus: payout.providerStatus,
+        lastError: typeof (req.body?.reason || notes) === "string" && (req.body?.reason || notes).trim()
+          ? `Unfrozen: ${(req.body?.reason || notes).trim()}`
+          : "Unfrozen by finance administrator",
+        recordedAt: now,
+        actor: req.managementStaff?._id || req.user.id,
+      });
+      payout.status = eligible ? "READY" : "HOLDING";
+      payout.frozenAt = undefined;
+      payout.frozenBy = undefined;
+      payout.freezeReason = undefined;
+      await payout.save();
     } else if (action === "CANCEL") {
       if (payout.status === "SUCCESS") {
         return res

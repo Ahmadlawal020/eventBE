@@ -1,15 +1,20 @@
 const Payout = require("../models/client/venuePayout.schema");
-const { processVenuePayout } = require("../services/venuePayout.service");
+const {
+  processVenuePayout,
+  promoteEligibleHoldingVenuePayouts,
+} = require("../services/venuePayout.service");
 
 async function settleVenuePayouts() {
   return require("../services/eventOperations.service").runWorker("venue-payout", async () => {
+    const { promoted } = await promoteEligibleHoldingVenuePayouts();
+
     // Manual-first settlement: Finance Management transfers funds manually and uploads receipts in eventmdb
     // unless ENABLE_AUTO_PROVIDER_SETTLEMENTS=true is explicitly enabled.
     if (process.env.ENABLE_AUTO_PROVIDER_SETTLEMENTS !== "true") {
       const pendingManualCount = await Payout.countDocuments({
         status: { $in: ["READY", "FAILED", "NEEDS_ATTENTION"] },
       });
-      return { processed: 0, failed: 0, awaitingManualSettlement: pendingManualCount };
+      return { promoted, processed: 0, failed: 0, awaitingManualSettlement: pendingManualCount };
     }
 
     const jobs = await Payout.find({
@@ -27,7 +32,7 @@ async function settleVenuePayouts() {
         console.error("[VENUE PAYOUT]", String(payout._id), error.message);
       }
     }
-    return { processed: jobs.length, failed };
+    return { promoted, processed: jobs.length, failed };
   });
 }
 

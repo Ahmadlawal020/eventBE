@@ -33,7 +33,13 @@ async function processVenueRefund(id, Model = require("../models/client/eventCen
         { $set: { "refund.state": "SUBMITTING" }, $inc: { "refund.attempts": 1 } });
       if (!claimed.modifiedCount) return;
       state = "SUBMITTING";
-      response = await gateway.refundPayment(booking.paymentReference);
+      const totalMinor = Math.round(Number(booking.totalPrice?.amount || 0) * 100);
+      const refundOpts = { currency: booking.totalPrice?.currency || "NGN" };
+      if (booking.refund.amountMinor > 0 && totalMinor > 0 && booking.refund.amountMinor < totalMinor) {
+        refundOpts.amountMinor = booking.refund.amountMinor;
+        refundOpts.customerNote = "Venue booking cancellation refund";
+      }
+      response = await gateway.refundPayment(booking.paymentReference, refundOpts);
     } else if (providerId) response = await gateway.verifyRefund(providerId);
     else {
       const transaction = await gateway.verifyPayment(booking.paymentReference);
@@ -64,20 +70,24 @@ async function processVenueRefund(id, Model = require("../models/client/eventCen
   });
 }
 async function processVenueRefunds() {
-  // Unaccepted REVIEW venue bookings (100% held in platform escrow without subaccount split)
-  // are refunded automatically via Paystack. All split-payment or accepted bookings are settled manually.
-  const eligibleReviewEscrowFilter = {
+  // All ESCROW venue cancellations (unaccepted REVIEW bookings, Standard KYC INSTANT/REVIEW before payout)
+  // are refunded via Paystack. Split-payment or already-disbursed bookings are settled manually.
+  const eligibleEscrowFilter = {
     status: "CANCELLED",
-    bookingMode: "REVIEW",
     "cancellation.refundMode": { $ne: "DIRECT" },
     "refund.state": { $in: ["QUEUED", "SUBMITTING", "PENDING", "NEEDS_ATTENTION"] },
     $and: [
-      { $or: [{ checkoutSubaccount: { $exists: false } }, { checkoutSubaccount: null }, { checkoutSubaccount: "" }] },
-      { $or: [{ ticketNumber: { $exists: false } }, { ticketNumber: null }, { ticketNumber: "" }] },
+      {
+        $or: [
+          { settlementModel: "ESCROW" },
+          { settlementModel: { $exists: false }, checkoutSubaccount: { $in: [null, ""] } },
+          { settlementModel: { $exists: false }, checkoutSubaccount: { $exists: false } },
+        ],
+      },
       { $or: [{ "refund.leaseUntil": { $exists: false } }, { "refund.leaseUntil": null }, { "refund.leaseUntil": { $lte: new Date() } }] },
     ],
   };
-  const due = await Booking.find(eligibleReviewEscrowFilter).select("_id").limit(100).lean();
+  const due = await Booking.find(eligibleEscrowFilter).select("_id").limit(100).lean();
   let failed = 0;
   for (const booking of due) {
     try { await processVenueRefund(booking._id); }
@@ -87,7 +97,7 @@ async function processVenueRefunds() {
     paymentResolutionRequired: true,
     paymentStatus: { $ne: "REFUNDED" },
     $or: [
-      { bookingMode: { $ne: "REVIEW" } },
+      { settlementModel: "SPLIT" },
       { checkoutSubaccount: { $exists: true, $nin: [null, ""] } },
       { "refund.state": "NEEDS_ATTENTION" },
     ],

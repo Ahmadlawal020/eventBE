@@ -5,6 +5,7 @@ const EventCenterBooking = require("../../models/client/eventCenterBooking.schem
 const mongoose = require("mongoose");
 const CoOrganiserInvitation = require("../../models/client/coOrganiserInvitation.schema");
 const StaffInvitation = require("../../models/client/staffInvitation.schema");
+const { resolveVenueTimeZone } = require("../../services/locationTimeZone");
 
 /**
  * @desc    Get aggregate booking statistics for an organiser across all their event centers
@@ -23,7 +24,7 @@ const getOrganiserBookingStats = async (req, res) => {
       ],
       staff: { $ne: organiserId },
     })
-      .select("_id venueName status archivedAt location images venueType performance createdBy availability basePrice createdAt updatedAt")
+      .select("_id venueName status archivedAt timeZone location images venueType performance createdBy availability basePrice createdAt updatedAt")
       .sort({ createdAt: -1 })
       .lean();
 
@@ -342,7 +343,7 @@ const getOrganiserBookingStats = async (req, res) => {
         status: "PENDING_REVIEW",
       })
         .populate("buyer", "firstName surname email profilePicture profileImage")
-        .populate("eventCenter", "venueName")
+        .populate("eventCenter", "venueName timeZone location")
         .sort({ createdAt: -1 })
         .limit(20)
         .lean(),
@@ -352,7 +353,7 @@ const getOrganiserBookingStats = async (req, res) => {
         "rescheduleRequest.status": "PENDING",
       })
         .populate("buyer", "firstName surname email profilePicture profileImage")
-        .populate("eventCenter", "venueName")
+        .populate("eventCenter", "venueName timeZone location")
         .sort({ "rescheduleRequest.requestedAt": -1, updatedAt: -1 })
         .limit(20)
         .lean(),
@@ -378,6 +379,7 @@ const getOrganiserBookingStats = async (req, res) => {
         guestImage: extractAvatar(t.buyer),
         venueName: t.eventCenter?.venueName || "",
         venueId: t.eventCenter?._id || t.eventCenter,
+        bookingTimeZone: resolveVenueTimeZone(t),
         selectedDates: t.selectedDates || [],
         bookingUnit: t.bookingUnit,
         duration: t.duration,
@@ -402,6 +404,7 @@ const getOrganiserBookingStats = async (req, res) => {
       guestImage: extractAvatar(t.buyer),
       venueName: t.eventCenter?.venueName || "",
       venueId: t.eventCenter?._id || t.eventCenter,
+      bookingTimeZone: resolveVenueTimeZone(t),
       currentDates: t.selectedDates || [],
       requestedDates: t.rescheduleRequest?.dates || [],
       bookingUnit: t.bookingUnit,
@@ -534,6 +537,7 @@ const getOrganiserBookingStats = async (req, res) => {
             refundedMinor: refunded,
             approvedRefundMinor,
             netCollectedMinor: gross - refunded,
+            retainedFeeMinor: Math.min(Math.max(0, gross - refunded), Math.max(0, Number(opsRecord?.cancellationFeeMinor || 0))),
           };
         };
 
@@ -542,7 +546,8 @@ const getOrganiserBookingStats = async (req, res) => {
           const bId = String(b.bookingId || b._id);
           const opsRecord = cancelledOpsByKey.get(`${vId}:${bId}`);
           const m = computeManualFinance(b, opsRecord);
-          const remainingMinor = Math.max(0, m.netCollectedMinor || 0, m.approvedRefundMinor || 0);
+          const refundableMinor = Math.max(0, (m.netCollectedMinor || 0) - (m.retainedFeeMinor || 0));
+          const remainingMinor = Math.max(0, refundableMinor, m.approvedRefundMinor || 0);
           if (remainingMinor <= 0) continue;
 
           const approvedRefunds = (opsRecord?.refunds || []).filter((r) => r.status === "APPROVED");
@@ -580,6 +585,79 @@ const getOrganiserBookingStats = async (req, res) => {
             dueAt: null,
             dates: b.selectedDates || b.dates || [],
             updatedAt: opsRecord?.updatedAt || b.updatedAt || b.createdAt || null,
+          });
+        }
+      }
+
+      const BookingOperations = require("../../models/client/bookingOperations.schema");
+      const partialCancelOps = await BookingOperations.find({
+        eventCenter: { $in: financeVenueIds },
+        partialCancellationAdjustment: true,
+        rescheduleAdjustment: { $ne: true },
+      }).lean();
+      if (partialCancelOps.length > 0) {
+        const { paymentSummary } = require("../../services/bookingOperations.service");
+        const activeManualByKey = new Map(
+          manualBookings
+            .filter(
+              (b) =>
+                b.status !== "CANCELLED" &&
+                financeIds.has(String(b.eventCenter?._id || b.eventCenter)),
+            )
+            .map((b) => [
+              `${String(b.eventCenter?._id || b.eventCenter)}:${String(b.bookingId || b._id)}`,
+              b,
+            ]),
+        );
+
+        for (const opsRecord of partialCancelOps) {
+          const vId = String(opsRecord.eventCenter);
+          const bId = String(opsRecord.bookingId);
+          const b = activeManualByKey.get(`${vId}:${bId}`);
+          if (!b) continue;
+          const summary = paymentSummary(b, opsRecord);
+          const approvedRefundMinor = (opsRecord.refunds || [])
+            .filter((r) => r.status === "APPROVED")
+            .reduce((sum, r) => sum + (r.amountMinor || 0), 0);
+          const remainingMinor = Math.max(0, summary.refundDueMinor || 0, approvedRefundMinor);
+          if (remainingMinor <= 0) continue;
+
+          const approvedRefunds = (opsRecord.refunds || []).filter((r) => r.status === "APPROVED");
+          const manualStatus = approvedRefunds.some((r) => r.settlement?.id && r.receipt?.uploadedAt)
+            ? "READY_TO_SEND"
+            : approvedRefunds.some((r) => r.settlement?.id)
+              ? "PREPARED"
+              : approvedRefunds.length > 0
+                ? "APPROVED"
+                : "NEEDS_APPROVAL";
+
+          pendingCancellationRefunds.push({
+            refundId: `manual-partial-cancel:${vId}:${bId}`,
+            bookingId: bId,
+            bookingType: "MANUAL",
+            isPartialCancellation: true,
+            venueId: vId,
+            venueName: b.eventCenter?.venueName || venueNameById.get(vId) || "",
+            guestName: b.guestName || b.guestDetails?.fullName || "Guest",
+            guestImage: null,
+            amountMinor: remainingMinor,
+            remainingMinor,
+            approvedMinor: approvedRefundMinor,
+            currency: b.totalPrice?.currency || "NGN",
+            status: manualStatus,
+            hasBankDetails: Boolean(opsRecord.refundAccount?.accountNumber),
+            refundAccount: opsRecord.refundAccount?.accountNumber
+              ? {
+                  accountName: opsRecord.refundAccount.accountName || "",
+                  accountNumber: opsRecord.refundAccount.accountNumber || "",
+                  bankCode: opsRecord.refundAccount.bankCode || "",
+                  bankName: opsRecord.refundAccount.bankName || "",
+                }
+              : null,
+            markedPaidAt: null,
+            dueAt: null,
+            dates: b.selectedDates || b.dates || [],
+            updatedAt: opsRecord.updatedAt || b.updatedAt || b.createdAt || null,
           });
         }
       }
@@ -623,7 +701,7 @@ const getOrganiserBookingStats = async (req, res) => {
       const actionable = (booking.attendance?.sessions || []).filter(
         (session) =>
           (session.status === "AWAITING_CHECK_IN" || session.status === "UNCONFIRMED") &&
-          (session.canMarkAttended || session.canMarkNoShow),
+          (session.canMarkAttended || session.canScanCheckIn || session.canMarkNoShow),
       );
       if (!actionable.length) continue;
       actionable.sort(compareActionableSessions);
@@ -702,7 +780,7 @@ const getSingleVenueBookingStats = async (req, res) => {
         { coOrganisers: organiserId },
         { staff: organiserId },
       ],
-    }).select("_id venueName images status createdBy bookingSettings availability basePrice createdAt updatedAt").lean();
+    }).select("_id venueName timeZone location images status createdBy bookingSettings availability basePrice createdAt updatedAt").lean();
 
     if (!venue) {
       return res.status(404).json({ success: false, message: "Venue not found or access denied" });
@@ -717,6 +795,19 @@ const getSingleVenueBookingStats = async (req, res) => {
       ]);
 
       const userPerms = (coOrganiserInvite?.permissions || []).concat(staffInvite?.permissions || []);
+      const hasBookingReadPerm = [
+        "MANAGE_BOOKINGS",
+        "VIEW_FINANCES",
+        "VIEW_CALENDAR",
+        "MANAGE_CALENDAR",
+        "ALL_ACCESS",
+      ].some((perm) => userPerms.includes(perm));
+      if (!hasBookingReadPerm) {
+        return res.status(403).json({
+          success: false,
+          message: "You do not have permission to view bookings for this venue.",
+        });
+      }
       const hasFinancePermCheck = userPerms.includes("VIEW_FINANCES") || userPerms.includes("ALL_ACCESS");
 
       hasFinancePerm = hasFinancePermCheck;
@@ -781,7 +872,7 @@ const getSingleVenueBookingStats = async (req, res) => {
             b.subtotalPrice?.amount ??
             Math.max(0, Number(b.totalPrice?.amount || 0) - Number(b.platformFeeAmount || 0));
       const balanceFields = {
-        hasOutstandingBalance,
+        hasOutstandingBalance: hasFinancePerm ? hasOutstandingBalance : false,
         hasRescheduleAdjustment: Boolean(ops?.rescheduleAdjustment),
         outstandingBalanceMinor: hasFinancePerm ? summary.balanceMinor : undefined,
         outstandingCurrency: summary.currency || b.totalPrice?.currency || "NGN",

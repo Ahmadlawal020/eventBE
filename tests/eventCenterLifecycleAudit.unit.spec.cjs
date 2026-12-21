@@ -108,7 +108,9 @@ test("Paystack refund boundary: processVenueRefunds auto-refunds unaccepted REVI
   });
 
   const outcome = await processVenueRefunds();
-  assert.equal(capturedFindFilter.bookingMode, "REVIEW");
+  assert.ok(Array.isArray(capturedFindFilter.$and));
+  assert.ok(capturedFindFilter.$and.some((clause) => Array.isArray(clause.$or) && clause.$or.some((c) => c.settlementModel === "ESCROW")));
+  assert.equal(capturedFindFilter["cancellation.refundMode"].$ne, "DIRECT");
   assert.equal(outcome.processed, 1);
   assert.equal(outcome.awaitingManualRefund, 2);
   assert.equal(refundPaymentCalls, 1);

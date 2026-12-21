@@ -88,5 +88,38 @@ async function realignTicketSalesWindows(eventId, newEventEnd, TicketModel = nul
   return excessTickets.length;
 }
 
-module.exports = { salesWindowError, salesEndError, realignTicketSalesWindows };
+/**
+ * Reopens closed ticket tiers (salesEndAt <= now) when a completed event is relisted
+ * with a new future schedule so attendees can immediately buy tickets.
+ */
+async function reopenExpiredTicketSalesWindows(eventId, newSchedule, TicketModel = null, session = null) {
+  const targetEndAnchor = newSchedule?.to || newSchedule?.from;
+  if (!eventId || !targetEndAnchor) return 0;
+  const newEndDate = new Date(targetEndAnchor);
+  if (!Number.isFinite(newEndDate.getTime()) || newEndDate.getTime() <= Date.now()) {
+    return 0;
+  }
+
+  const Ticket = TicketModel || require("../models/client/eventTicketType.schema");
+  const now = new Date();
+  const result = await Ticket.updateMany(
+    {
+      eventId,
+      salesEndAt: { $lte: now },
+    },
+    {
+      $set: { salesEndAt: newEndDate },
+    },
+    { session },
+  );
+
+  return result?.modifiedCount || 0;
+}
+
+module.exports = {
+  salesWindowError,
+  salesEndError,
+  realignTicketSalesWindows,
+  reopenExpiredTicketSalesWindows,
+};
 

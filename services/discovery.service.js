@@ -10,9 +10,10 @@ const VenueBooking = require("../models/client/eventCenterBooking.schema");
 const Attendance = require("../models/client/bookingAttendance.schema");
 const { Preference, Behavior, FeedRequest } = require("../models/client/discovery.schema");
 const P = require("./discoveryPolicy.service");
+const { isListingMunasabaVerified } = require("./munasabaVerification.service");
 const BASE = { status: "LISTED", "moderation.status": { $nin: ["UNLISTED", "CANCELLED"] } };
-const EVENT_FIELDS = "title images location schedule eventType ageRestriction entry capacity occurrence createdBy staff coOrganisers status moderation.status createdAt";
-const VENUE_FIELDS = "venueName images location venueType supportedEvents capacity basePrice weekendPrice bookingSettings archivedAt createdBy staff coOrganisers status moderation.status createdAt";
+const EVENT_FIELDS = "title images location schedule eventType ageRestriction entry capacity occurrence createdBy staff coOrganisers status moderation.status munasabaVerification createdAt";
+const VENUE_FIELDS = "venueName images location venueType supportedEvents capacity basePrice weekendPrice bookingSettings archivedAt createdBy staff coOrganisers status moderation.status munasabaVerification createdAt";
 const emptyProfile = () => ({ events: {}, venues: {}, samples: 0 });
 async function preferences(userId) {
   if (!userId) return { enabled: false, revision: 0, eventTypes: [], venueTypes: [] };
@@ -206,7 +207,11 @@ async function capacityCounts(events) {
   }
   return counts;
 }
-async function home(userId, query = {}) {
+async function home(userId, query = {}, options = {}) {
+  const { munasabaVerifiedOnly = false } = options;
+  const verifiedFilter = munasabaVerifiedOnly
+    ? { "munasabaVerification.status": "VERIFIED" }
+    : {};
   const now = new Date(), pref = await preferences(userId);
   const context = parseContext(query, pref);
   const strictLocation = query.city !== undefined || query.countryCode !== undefined;
@@ -219,8 +224,8 @@ async function home(userId, query = {}) {
   const eventInterests = [...new Set([...(pref.eventTypes || []), ...Object.keys(profile.events)])];
   const venueInterests = [...new Set([...(pref.venueTypes || []), ...Object.keys(profile.venues)])];
   const [events, venues] = await Promise.all([
-    candidates(Event, { ...BASE, "schedule.from": { $gt: now } }, EVENT_FIELDS, "eventType", eventInterests, context, { "schedule.from": 1, _id: 1 }, strictLocation, poolLimit),
-    candidates(Venue, { ...BASE, archivedAt: null }, VENUE_FIELDS, "venueType", venueInterests, context, { createdAt: -1, _id: -1 }, strictLocation, poolLimit),
+    candidates(Event, { ...BASE, ...verifiedFilter, "schedule.from": { $gt: now } }, EVENT_FIELDS, "eventType", eventInterests, context, { "schedule.from": 1, _id: 1 }, strictLocation, poolLimit),
+    candidates(Venue, { ...BASE, ...verifiedFilter, archivedAt: null }, VENUE_FIELDS, "venueType", venueInterests, context, { createdAt: -1, _id: -1 }, strictLocation, poolLimit),
   ]);
   const [tickets, counts, owned] = await Promise.all([
     TicketType.find({ eventId: { $in: events.map(e => e._id) }, salesStartAt: { $lte: now }, salesEndAt: { $gt: now } })
@@ -233,6 +238,7 @@ async function home(userId, query = {}) {
   const currencies = (process.env.PAYSTACK_SUPPORTED_CURRENCIES || "NGN").split(",").map(s => s.trim().toUpperCase());
   const eventCards = [];
   for (const event of events) {
+    if (munasabaVerifiedOnly && !isListingMunasabaVerified(event, "event")) continue;
     const key = event._id+":"+(event.occurrence || 0);
     if (!P.eventEligible(event,now) || !P.ageEligible(event,user?.dob,now) ||
       ownedSet.has(key)) continue;
@@ -250,6 +256,7 @@ async function home(userId, query = {}) {
       price:P.priceFor(options), admission });
   }
   const venueCards = venues.filter(v => P.publicListing(v) &&
+    (!munasabaVerifiedOnly || isListingMunasabaVerified(v, "event-center")) &&
     Number.isFinite(v.basePrice?.amount) && v.basePrice.amount > 0 &&
     ["day","hour"].includes(v.basePrice?.unit) && currencies.includes(v.basePrice.currency))
     .map(v => ({ ...v, ...P.rank(v,"EventCenter",profile,pref,context,now), type:"eventCenter",
@@ -268,8 +275,8 @@ async function home(userId, query = {}) {
   const selectedEvents = sections.flatMap(s => s.items).filter(i => i.type === "event");
   const selectedVenues = sections.flatMap(s => s.items).filter(i => i.type === "eventCenter");
   const [currentEvents,currentVenues] = await Promise.all([
-    Event.find({ _id:{ $in:selectedEvents.map(i => i._id) }, ...BASE, "schedule.from":{ $gt:new Date() } }).select("_id").lean(),
-    Venue.find({ _id:{ $in:selectedVenues.map(i => i._id) }, ...BASE, archivedAt:null }).select("_id").lean(),
+    Event.find({ _id:{ $in:selectedEvents.map(i => i._id) }, ...BASE, ...verifiedFilter, "schedule.from":{ $gt:new Date() } }).select("_id").lean(),
+    Venue.find({ _id:{ $in:selectedVenues.map(i => i._id) }, ...BASE, ...verifiedFilter, archivedAt:null }).select("_id").lean(),
   ]);
   const stillPublic = new Set([...currentEvents.map(i => "event:"+i._id),...currentVenues.map(i => "eventCenter:"+i._id)]);
   for (const section of sections) section.items = section.items.filter(i => stillPublic.has(i.type+":"+i._id));

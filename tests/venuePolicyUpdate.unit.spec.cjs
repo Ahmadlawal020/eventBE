@@ -13,14 +13,19 @@ test("policy patches retain other sections and require the version the organiser
 test("publishing payout requirements match the chosen checkout mode", () => {
   const bankOnly = { isIdentityVerified: true, bankDetails: { accountNumber: "test", bankCode: "test" } };
   const subaccountOnly = { isIdentityVerified: true, vendorAccountCode: "test" };
-  const review = { bookingSettings: "REVIEW", basePrice: { currency: "NGN" } }, instant = { bookingSettings: "INSTANT" };
+  const review = { bookingSettings: "REVIEW", basePrice: { currency: "NGN" } };
+  const instantStandard = { bookingSettings: "INSTANT", basePrice: { currency: "NGN" }, munasabaVerification: { status: "NONE" } };
+  const instantVerified = { bookingSettings: "INSTANT", basePrice: { currency: "NGN" }, munasabaVerification: { status: "VERIFIED" } };
   assert.equal(payoutReadinessError(bankOnly, review), null);
-  assert.match(payoutReadinessError(bankOnly, instant), /online payout/);
-  assert.equal(payoutReadinessError(subaccountOnly, instant), null);
+  assert.equal(payoutReadinessError(bankOnly, instantStandard), null);
+  assert.match(payoutReadinessError(bankOnly, instantVerified), /subaccount/i);
+  assert.equal(payoutReadinessError(subaccountOnly, instantVerified), null);
+  assert.match(payoutReadinessError(subaccountOnly, instantStandard), /bank account/);
   assert.match(payoutReadinessError(subaccountOnly, review), /bank account/);
   assert.match(payoutReadinessError(bankOnly, { ...review, basePrice: { currency: "USD" } }), /NGN/);
   const settings = { publishing: { requireIdentityVerification: true, requirePayoutAccount: true } };
-  assert.equal(ownerMeetsPublishingRequirements(bankOnly, settings, instant), false);
+  assert.equal(ownerMeetsPublishingRequirements(bankOnly, settings, instantStandard), true);
+  assert.equal(ownerMeetsPublishingRequirements(bankOnly, settings, instantVerified), false);
   assert.equal(ownerMeetsPublishingRequirements(bankOnly, settings, review), true);
   assert.equal(ownerMeetsPublishingRequirements({ ...bankOnly, isIdentityVerified: false }, { publishing: { requireIdentityVerification: false } }, review), true);
 });

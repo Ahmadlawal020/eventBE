@@ -7,6 +7,7 @@ const CoOrganiserInvitation = require("../models/client/coOrganiserInvitation.sc
 const EventBooking = require("../models/client/eventBooking.schema");
 const EventRefund = require("../models/client/eventRefund.schema");
 const VenuePayout = require("../models/client/venuePayout.schema");
+const EventPayout = require("../models/client/eventPayout.schema");
 const OrganiserExpense = require("../models/client/organiserExpense.schema");
 const { loadEventMoney } = require("./eventMoney.service");
 const { loadVenueMoney } = require("./venueMoney.service");
@@ -17,7 +18,10 @@ const { financialEvents } = require("./eventFinanceAccess.service");
  * Shared loader for organiser financial context (owned + VIEW_FINANCES / ALL_ACCESS
  * co-organiser events and venues, bookings, refunds, operations, payouts, expenses).
  */
-async function loadOrganiserFinanceContext(userId, { populateCustomers = false } = {}) {
+async function loadOrganiserFinanceContext(
+  userId,
+  { populateCustomers = false, includeManualBookings = true } = {},
+) {
   const userObjectId = new mongoose.Types.ObjectId(userId);
   const [user, userEvents, candidateVenues] = await Promise.all([
     User.findById(userId).select("firstName surname fullName email bankDetails vendorAccountCode").lean(),
@@ -62,7 +66,7 @@ async function loadOrganiserFinanceContext(userId, { populateCustomers = false }
   if (financeVenueIds.length > 0) expenseOr.push({ listingType: "EventCenter", listingId: { $in: financeVenueIds } });
 
   const [directBookings, eventMoneyData, venueBookingsForPayout, expenses] = await Promise.all([
-    getManualBookings(ownedVenues),
+    includeManualBookings ? getManualBookings(ownedVenues) : Promise.resolve([]),
     loadEventMoney(eventIds),
     financeVenueIds.length > 0
       ? EventCenterBooking.find(venueMatch).select("_id").lean()
@@ -77,8 +81,12 @@ async function loadOrganiserFinanceContext(userId, { populateCustomers = false }
     venueBookingIds.length > 0
       ? { $or: [{ organiser: userObjectId }, { booking: { $in: venueBookingIds } }] }
       : { organiser: userObjectId };
+  const eventPayoutQuery =
+    eventIds.length > 0
+      ? { $or: [{ organiser: userObjectId }, { event: { $in: eventIds } }] }
+      : { organiser: userObjectId };
 
-  const [venueMoneyData, payoutRecords] = await Promise.all([
+  const [venueMoneyData, payoutRecords, eventPayoutRecords] = await Promise.all([
     loadVenueMoney(financeVenueIds, directBookings),
     VenuePayout.find(payoutQuery)
       .populate({
@@ -86,6 +94,10 @@ async function loadOrganiserFinanceContext(userId, { populateCustomers = false }
         select: "eventCenter ticketNumber",
         populate: { path: "eventCenter", select: "venueName" },
       })
+      .sort({ createdAt: -1 })
+      .lean(),
+    EventPayout.find(eventPayoutQuery)
+      .populate("event", "title")
       .sort({ createdAt: -1 })
       .lean(),
   ]);
@@ -169,6 +181,7 @@ async function loadOrganiserFinanceContext(userId, { populateCustomers = false }
     eventMoneyData,
     venueMoneyData,
     payoutRecords,
+    eventPayoutRecords,
     expenses,
     populatedVenueBookings,
     populatedEventBookings,

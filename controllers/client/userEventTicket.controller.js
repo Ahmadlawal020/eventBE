@@ -45,7 +45,14 @@ const getMyTickets = async (req, res) => {
   const userId = req.user.id;
 
   try {
-    const tickets = await UserEventTicket.find({ owner: userId })
+    const tickets = await UserEventTicket.find({
+      owner: userId,
+      $or: [
+        { saleChannel: { $ne: "MERCHANT" } },
+        { walkInBuyer: { $ne: true } },
+        { issuedBy: { $ne: userId } },
+      ],
+    })
       .populate("eventId", "title status images schedule location")
       .populate("ticketTypeId", "name price")
       .sort({ createdAt: -1 })
@@ -187,7 +194,17 @@ const createTicketsForBooking = async (booking, session = null) => {
           validSchedule: event.schedule,
           eventId: booking.eventId,
           ticketTypeId: item.ticketId,
-          owner: booking.buyer,
+          owner: booking.recipientUser || booking.buyer,
+          issuedBy: booking.issuedBy || null,
+          saleChannel: booking.saleChannel || "ONLINE",
+          walkInBuyer: Boolean(booking.walkInBuyer),
+          guestDetails: booking.guestDetails
+            ? {
+                fullName: booking.guestDetails.fullName,
+                email: booking.guestDetails.email,
+                phoneNumber: booking.guestDetails.phoneNumber,
+              }
+            : undefined,
           ticketName: item.name,
           ticketNumber,
           qrPayload,

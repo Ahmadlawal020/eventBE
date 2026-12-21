@@ -39,7 +39,10 @@ const generateTicketPDF = async (req, res) => {
     let entryLabel = "SCAN FOR ENTRY";
 
     if (ticketCategory === "USER_EVENT") {
-      ticket = await UserEventTicket.findOne({ _id: ticketId, owner: userId })
+      ticket = await UserEventTicket.findOne({
+        _id: ticketId,
+        $or: [{ owner: userId }, { issuedBy: userId }],
+      })
         .populate("eventId", "title status occurrence schedule")
         .lean();
 
@@ -51,7 +54,7 @@ const generateTicketPDF = async (req, res) => {
       ticketType = ticket.ticketSnapshot?.name || "Standard";
       ticketNumber = ticket.ticketNumber;
       qrPayload = ticket.qrPayload || ticket.ticketNumber;
-      holderName = userFullName || "Attendee";
+      holderName = ticket.guestDetails?.fullName || userFullName || "Attendee";
 
       const currentDate = ticket.validSchedule?.from || ticket.eventSnapshot?.schedule?.startDate;
       const ticketEnd = ticket.validSchedule?.to || ticket.eventSnapshot?.schedule?.endDate;
@@ -79,7 +82,10 @@ const generateTicketPDF = async (req, res) => {
         priceText = ticket.ticketSnapshot?.ticketType === "FREE" ? "Free" : "";
       }
     } else {
-      ticket = await EventCenterBooking.findOne({ _id: ticketId, buyer: userId })
+      ticket = await EventCenterBooking.findOne({
+        _id: ticketId,
+        $or: [{ buyer: userId }, { issuedBy: userId }, { recipientUser: userId }],
+      })
         .populate("eventCenter", "venueName location")
         .lean();
 

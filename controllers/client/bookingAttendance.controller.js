@@ -11,6 +11,26 @@ exports.handlers = authorize => ({
       if (!access.authorized) return res.status(403).json({ success: false, message: access.error });
       const manage = await authorize(req.user.id, eventCenterId, false);
       const venue = await require("../../models/client/eventCenter.schema").findById(eventCenterId).lean();
+      let canFinance = Boolean(venue && String(venue.createdBy) === String(req.user.id));
+      if (!canFinance && venue) {
+        const [coInvite, staffInvite] = await Promise.all([
+          require("../../models/client/coOrganiserInvitation.schema").findOne({
+            coOrganiser: req.user.id,
+            host: venue.createdBy,
+            status: "ACCEPTED",
+            "listings.listingId": venue._id,
+            permissions: { $in: ["VIEW_FINANCES", "ALL_ACCESS"] },
+          }).lean(),
+          require("../../models/client/staffInvitation.schema").findOne({
+            staff: req.user.id,
+            organiser: venue.createdBy,
+            status: "ACCEPTED",
+            "listings.listingId": venue._id,
+            permissions: { $in: ["VIEW_FINANCES", "ALL_ACCESS"] },
+          }).lean(),
+        ]);
+        canFinance = Boolean(coInvite || staffInvite);
+      }
       const [platform, manual, records] = await Promise.all([
         require("../../models/client/eventCenterBooking.schema").find({ eventCenter: eventCenterId }).select("_id selectedDates bookingUnit status paymentStatus paymentResolutionRequired refund rescheduleCheckoutId checkIn").lean(),
         require("../../services/manualBookingRead.service").getManualBookings([venue]),
@@ -19,7 +39,7 @@ exports.handlers = authorize => ({
       const bookings = {};
       for (const booking of [...platform, ...manual]) {
         const id = String(booking._id);
-        bookings[id] = attendanceFor(booking, records.filter(record => record.bookingId === id));
+        bookings[id] = attendanceFor(booking, records.filter(record => record.bookingId === id), new Date(), undefined, { includePaymentAmounts: canFinance });
       }
       return res.json({ success: true, data: { bookings, canManage: manage.authorized && req.user.roles?.includes("organiser") } });
     } catch (error) {

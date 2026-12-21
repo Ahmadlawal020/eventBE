@@ -1,4 +1,5 @@
 const { bookingSessions, dayOf } = require("./bookingAttendance.service");
+const { resolveVenueTimeZone } = require("./locationTimeZone");
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 const minor = amount => Math.round(Number(amount || 0) * 100);
 function paymentSummary(booking, record = {}) {
@@ -27,10 +28,24 @@ function paymentSummary(booking, record = {}) {
   const platformFeeMinor = basePlatformFeeMinor + (isManual ? 0 : Number(record.rescheduleBuyerFeesMinor || 0));
   const organiserTotalMinor = Math.max(0, totalMinor - platformFeeMinor);
   const organiserPaidMinor = Math.max(0, paidMinor - (booking.paymentStatus === "COMPLETED" || record.openingPaidMinor != null ? platformFeeMinor : 0));
+  const tz = resolveVenueTimeZone(booking);
+  const retainedFeeMinor =
+    booking.status === "CANCELLED"
+      ? Math.min(Math.max(0, paidMinor), Math.max(0, Number(record.cancellationFeeMinor || 0)))
+      : 0;
+  const refundDueMinor =
+    booking.status === "CANCELLED"
+      ? Math.max(0, paidMinor - retainedFeeMinor)
+      : Math.max(0, paidMinor - totalMinor);
+  const policyCancellationFeePercentage = Number(
+    record.bookingSnapshot?.cancellationPolicy?.cancellationFeePercentage ??
+      booking.cancellationPolicy?.cancellationFeePercentage ??
+      0,
+  );
   return {
-    totalMinor, paidMinor, balanceMinor, refundDueMinor: booking.status === "CANCELLED" ? paidMinor : Math.max(0, paidMinor - totalMinor), securityMinor, securityForfeitedMinor, openingPaidMinor,
+    totalMinor, paidMinor, balanceMinor, refundDueMinor, retainedFeeMinor, policyCancellationFeePercentage, securityMinor, securityForfeitedMinor, openingPaidMinor,
     organiserTotalMinor, organiserPaidMinor, platformFeeMinor,
-    currency: booking.totalPrice?.currency || "NGN", overdue: booking.status !== "CANCELLED" && balanceMinor > 0 && !!record.paymentDueDate && dayOf(record.paymentDueDate) < dayOf(new Date())
+    currency: booking.totalPrice?.currency || "NGN", overdue: booking.status !== "CANCELLED" && balanceMinor > 0 && !!record.paymentDueDate && dayOf(record.paymentDueDate, tz) < dayOf(new Date(), tz)
   };
 }
 function applyOperation(booking, record, payload, actor, now = new Date()) {
@@ -57,7 +72,7 @@ function applyOperation(booking, record, payload, actor, now = new Date()) {
     if (booking.bookingType !== "MANUAL" && (!record.rescheduleAdjustment || booking.status === "CANCELLED")) fail(400, "Use the online refund workflow for this booking.");
     if (!/^[a-zA-Z0-9-]{8,100}$/.test(payload.id || "") || !reason) fail(400, "A refund key and reason are required.");
     if (next.refunds.some(r => r.id === payload.id)) return record;
-    const amountMinor = minor(payload.amount), available = (record.rescheduleAdjustment && booking.status !== "CANCELLED" ? paymentSummary(booking, next).refundDueMinor : paymentSummary(booking, next).paidMinor) - next.refunds.filter(r => r.status === "APPROVED").reduce((n, r) => n + r.amountMinor, 0);
+    const amountMinor = minor(payload.amount), available = ((record.rescheduleAdjustment || record.partialCancellationAdjustment || booking.status === "CANCELLED") ? paymentSummary(booking, next).refundDueMinor : paymentSummary(booking, next).paidMinor) - next.refunds.filter(r => r.status === "APPROVED").reduce((n, r) => n + r.amountMinor, 0);
     if (!Number.isSafeInteger(amountMinor) || amountMinor <= 0 || amountMinor > available) fail(400, "Approval exceeds unallocated collections.");
     next.refunds.push({ id: payload.id, amountMinor, reason, status: "APPROVED", approvedAt: now, approvedBy: actor });
   } else if (payload.action === "REFUND_CONFIRM") {
@@ -89,7 +104,10 @@ function applyOperation(booking, record, payload, actor, now = new Date()) {
     if (kind === "REFUND") {
       const refund = next.refunds.find(r => r.id === payload.refundId);
       if (!refund || refund.status !== "APPROVED" || refund.amountMinor !== amountMinor) fail(409, "Approve this refund installment before recording it as sent.");
-      if (!refund.settlement?.id || refund.settlement.method !== resolvedMethod || !refund.receipt?.publicId || refund.receipt.settlementId !== refund.settlement.id) fail(409, "Prepare the refund account and upload proof of this payment before marking it sent.");
+      if (!refund.settlement?.id || refund.settlement.method !== resolvedMethod) fail(409, "Prepare the refund payment details before marking it sent.");
+      const requiresReceipt = !isManualBooking || resolvedMethod === "BANK_TRANSFER";
+      if (requiresReceipt && (!refund.receipt?.publicId || refund.receipt.settlementId !== refund.settlement.id)) fail(409, "Prepare the refund account and upload proof of this payment before marking it sent.");
+      if (refund.receipt?.publicId && refund.receipt.settlementId !== refund.settlement.id) fail(409, "Uploaded payment proof does not match the current refund preparation.");
       if (isManualBooking) {
         Object.assign(refund, {
           status: "CONFIRMED",
@@ -121,6 +139,18 @@ function applyOperation(booking, record, payload, actor, now = new Date()) {
       damageNotes: String(payload.damageNotes || "").slice(0, 2000), overtimeMinutes: payload.overtimeMinutes, actor
     };
     next.handovers = [...next.handovers.filter(item => item.sessionId !== session.sessionId), handover];
+  } else if (payload.action === "RETAIN_CANCELLATION_FEE") {
+    if (!isManualBooking || booking.status !== "CANCELLED") fail(400, "Cancellation fees can only be retained on cancelled manual bookings.");
+    if (!reason) fail(400, "Enter a reason for the retained cancellation fee.");
+    const amountMinor = minor(payload.amount);
+    const summary = paymentSummary(booking, next);
+    const approvedMinor = next.refunds.filter(r => r.status === "APPROVED").reduce((n, r) => n + r.amountMinor, 0);
+    const maxRetainable = Math.max(0, summary.paidMinor - approvedMinor);
+    if (!Number.isSafeInteger(amountMinor) || amountMinor < 0 || amountMinor > maxRetainable) fail(400, "Retained cancellation fee cannot exceed unallocated paid funds.");
+    next.cancellationFeeMinor = amountMinor;
+    next.cancellationFeeReason = reason;
+    next.cancellationFeeRecordedAt = now;
+    next.cancellationFeeRecordedBy = actor;
   } else fail(400, "Unknown booking action.");
   next.revision = (record.revision || 0) + 1;
   next.audit.push({ action: payload.action, actor, at: now, reason: reason || "Booking details updated" });
@@ -137,7 +167,7 @@ async function saveOperation(venueId, booking, payload, actor) {
   const Model = require("../models/client/bookingOperations.schema");
   return require("mongoose").connection.transaction(async session => {
     // Read the current manual schedule inside the same transaction as its ledger.
-    if (booking.bookingType === "MANUAL" && ["PAYMENT", "REFUND_APPROVE", "REFUND_CONFIRM"].includes(payload.action)) {
+    if (booking.bookingType === "MANUAL" && ["PAYMENT", "REFUND_APPROVE", "REFUND_CONFIRM", "RETAIN_CANCELLATION_FEE"].includes(payload.action)) {
       const Venue = require("../models/client/eventCenter.schema");
       const venue = await Venue.findById(venueId).session(session).lean();
       if (!venue) fail(404, "Venue not found.");
@@ -193,7 +223,7 @@ async function saveOperation(venueId, booking, payload, actor) {
     if (mongoose.connection.readyState === 1) {
       const guestLabel = booking.guestName || booking.guestDetails?.fullName || record.bookingSnapshot?.guestName || "Guest";
       const currency = booking.totalPrice?.currency || record.agreedPrice?.currency || "NGN";
-      if (["PAYMENT", "REFUND_APPROVE", "REFUND_CONFIRM"].includes(payload.action)) {
+      if (["PAYMENT", "REFUND_APPROVE", "REFUND_CONFIRM", "RETAIN_CANCELLATION_FEE"].includes(payload.action)) {
         const History = require("../models/client/bookingHistory.schema");
         await History.create([{
           eventCenter: venueId,
@@ -225,6 +255,7 @@ async function saveOperation(venueId, booking, payload, actor) {
                   : "MANUAL_PAYMENT_RECORDED",
         REFUND_APPROVE: "MANUAL_REFUND_RECORDED",
         REFUND_CONFIRM: "MANUAL_REFUND_RECORDED",
+        RETAIN_CANCELLATION_FEE: "BOOKING_DETAILS_UPDATED",
         HANDOVER: "HANDOVER_RECORDED",
         DETAILS: "BOOKING_DETAILS_UPDATED",
       };
@@ -240,9 +271,11 @@ async function saveOperation(venueId, booking, payload, actor) {
         summary:
           payload.action === "HANDOVER"
             ? `Recorded session handover for ${guestLabel}${payload.overtimeMinutes ? ` (${payload.overtimeMinutes}m overtime)` : ""}`
-            : payload.action === "DETAILS"
-              ? `Updated operational booking details for ${guestLabel}`
-              : `Recorded ${String(payload.kind || payload.action).toLowerCase().replace(/_/g, " ")} for ${guestLabel}`,
+            : payload.action === "RETAIN_CANCELLATION_FEE"
+              ? `Recorded retained cancellation fee for ${guestLabel}`
+              : payload.action === "DETAILS"
+                ? `Updated operational booking details for ${guestLabel}`
+                : `Recorded ${String(payload.kind || payload.action).toLowerCase().replace(/_/g, " ")} for ${guestLabel}`,
         reason: typeof payload.reason === "string" ? payload.reason.trim().slice(0, 500) : "",
         metadata: { action: payload.action, kind: payload.kind, method: payload.method },
         session,
@@ -256,76 +289,265 @@ async function saveOperation(venueId, booking, payload, actor) {
         { $set: { [`availability.${field}.$[booking].depositAmount`]: summary.paidMinor / 100, [`availability.${field}.$[booking].paymentStatus`]: status } },
         { arrayFilters: [{ "booking.bookingId": String(booking._id) }], session });
     }
-    if ((booking.bookingType === "MANUAL" || record.rescheduleAdjustment) && ["PAYMENT", "REFUND_APPROVE", "REFUND_CONFIRM"].includes(payload.action)) {
-      const venue = await require("../models/client/eventCenter.schema").findById(venueId).session(session).lean();
-      const venueLabel = venue?.venueName || "Venue";
-      const hostRecipients = [...new Set([venue?.createdBy, ...(venue?.coOrganisers || [])].filter(Boolean).map(String))];
-      const customerRecipient = record.customerId ? String(record.customerId) : null;
-      const currency = booking.totalPrice?.currency || "NGN";
-      const formattedAmount = payload.amount != null
-        ? `${currency} ${Number(payload.amount).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-        : "";
+    if ((booking.bookingType === "MANUAL" || record.rescheduleAdjustment) && ["PAYMENT", "REFUND_APPROVE", "REFUND_CONFIRM", "RETAIN_CANCELLATION_FEE", "DETAILS", "HANDOVER"].includes(payload.action)) {
+      const bookingEmailSvc = require("./manualBookingEmail.service");
       const isManualBooking = booking.bookingType === "MANUAL" || String(booking._id || booking.bookingId || "").startsWith("manual-");
-      const customerScreen = isManualBooking ? "ManualVenueBooking" : "TicketDetails";
-      const notices = [];
-      if (payload.action === "REFUND_APPROVE" && customerRecipient) {
-        notices.push({
-          key: `manual-finance:${record._id}:${saved.revision}:${customerRecipient}`,
-          recipient: customerRecipient,
-          type: "SYSTEM",
-          title: isManualBooking ? "Refund approved" : "Reschedule refund approved",
-          message: isManualBooking
-            ? `${venueLabel}: a refund of ${formattedAmount} has been approved for your booking.`
-            : `${venueLabel}: a refund of ${formattedAmount} was approved. Open your ticket to share your bank details if you haven't already.`,
-          data: { screen: customerScreen, ticketId: String(booking._id), venueId: String(venueId), bookingId: String(booking._id) },
-        });
-      } else if (payload.action === "PAYMENT" && payload.kind === "REFUND" && customerRecipient) {
-        notices.push({
-          key: `manual-finance:${record._id}:${saved.revision}:${customerRecipient}`,
-          recipient: customerRecipient,
-          type: "SYSTEM",
-          title: isManualBooking ? "Refund recorded" : "Refund marked as sent",
-          message: isManualBooking
-            ? `${venueLabel}: a refund of ${formattedAmount} has been recorded for your booking.`
-            : `${venueLabel}: your refund of ${formattedAmount} was marked as sent. Open your ticket to check payment proof and confirm receipt.`,
-          data: { screen: customerScreen, ticketId: String(booking._id), venueId: String(venueId), bookingId: String(booking._id) },
-        });
-      } else if (payload.action === "PAYMENT" && payload.kind === "PAYMENT" && customerRecipient) {
-        notices.push({
-          key: `manual-finance:${record._id}:${saved.revision}:${customerRecipient}`,
-          recipient: customerRecipient,
-          type: "SYSTEM",
-          title: "Payment recorded",
-          message: `${venueLabel}: your payment of ${formattedAmount} was recorded.`,
-          data: { screen: customerScreen, ticketId: String(booking._id), venueId: String(venueId), bookingId: String(booking._id) },
-        });
-      } else if (payload.action === "REFUND_CONFIRM") {
-        for (const recipient of hostRecipients) {
-          notices.push({
-            key: `manual-finance:${record._id}:${saved.revision}:${recipient}`,
-            recipient,
-            type: "SYSTEM",
-            title: "Refund receipt confirmed",
-            message: `${venueLabel}: the client confirmed receiving their refund.`,
-            data: { screen: "VenueBookingOperations", ticketId: String(booking._id), venueId: String(venueId), bookingId: String(booking._id) },
-          });
+      const clientEmail = String(
+        booking.guestDetails?.email ||
+        booking.guestEmail ||
+        saved.bookingSnapshot?.guestDetails?.email ||
+        record.bookingSnapshot?.guestDetails?.email ||
+        "",
+      ).trim();
+      const hasValidClientEmail = isManualBooking && bookingEmailSvc.isValidEmail(clientEmail);
+      const shouldNotifyInApp = ["PAYMENT", "REFUND_APPROVE", "REFUND_CONFIRM"].includes(payload.action);
+      const venue = (shouldNotifyInApp || hasValidClientEmail)
+        ? await require("../models/client/eventCenter.schema").findById(venueId).session(session).lean()
+        : null;
+      const venueLabel = venue?.venueName || booking.eventCenter?.venueName || "Venue";
+      const currency = booking.totalPrice?.currency || record.agreedPrice?.currency || "NGN";
+      const clientName = booking.guestName || booking.guestDetails?.fullName || saved.bookingSnapshot?.guestName || "Guest";
+      let clientEmailQueued = false;
+
+      if (hasValidClientEmail) {
+        const updatedSummary = paymentSummary(booking, saved);
+        const amountMinor = payload.amount != null ? minor(payload.amount) : 0;
+        const formattedAmt = payload.amount != null ? bookingEmailSvc.formatMinorMoney(amountMinor, currency) : "";
+        const methodLabel = bookingEmailSvc.formatPaymentMethod(payload.method);
+        let emailSpec = null;
+
+        if (payload.action === "PAYMENT" && payload.kind === "PAYMENT") {
+          emailSpec = {
+            subject: `Payment received — ${venueLabel}`,
+            heading: "Payment Recorded",
+            intro: `A payment of ${formattedAmt} has been recorded for your booking at ${venueLabel}.`,
+            details: [
+              { label: "Booking reference", value: String(booking._id) },
+              { label: "Amount paid now", value: formattedAmt },
+              ...(methodLabel ? [{ label: "Payment method", value: methodLabel }] : []),
+              ...(payload.reference ? [{ label: "Reference", value: payload.reference }] : []),
+              { label: "Agreed price", value: bookingEmailSvc.formatMinorMoney(updatedSummary.totalMinor, currency) },
+              { label: "Total paid to date", value: bookingEmailSvc.formatMinorMoney(updatedSummary.paidMinor, currency) },
+              { label: "Remaining balance", value: bookingEmailSvc.formatMinorMoney(updatedSummary.balanceMinor, currency) },
+            ],
+          };
+        } else if (payload.action === "PAYMENT" && payload.kind === "SECURITY_DEPOSIT") {
+          emailSpec = {
+            subject: `Security deposit received — ${venueLabel}`,
+            heading: "Security Deposit Recorded",
+            intro: `A security deposit of ${formattedAmt} has been recorded for your booking at ${venueLabel}.`,
+            details: [
+              { label: "Booking reference", value: String(booking._id) },
+              { label: "Deposit recorded", value: formattedAmt },
+              ...(methodLabel ? [{ label: "Payment method", value: methodLabel }] : []),
+              ...(payload.reference ? [{ label: "Reference", value: payload.reference }] : []),
+              { label: "Security deposit held", value: bookingEmailSvc.formatMinorMoney(updatedSummary.securityMinor, currency) },
+            ],
+          };
+        } else if (payload.action === "PAYMENT" && payload.kind === "SECURITY_RETURN") {
+          emailSpec = {
+            subject: `Security deposit returned — ${venueLabel}`,
+            heading: "Security Deposit Returned",
+            intro: `A security deposit return of ${formattedAmt} has been recorded for your booking at ${venueLabel}.`,
+            details: [
+              { label: "Booking reference", value: String(booking._id) },
+              { label: "Amount returned", value: formattedAmt },
+              ...(methodLabel ? [{ label: "Payment method", value: methodLabel }] : []),
+              ...(payload.reference ? [{ label: "Reference", value: payload.reference }] : []),
+              ...(payload.reason ? [{ label: "Note", value: payload.reason }] : []),
+              { label: "Remaining deposit held", value: bookingEmailSvc.formatMinorMoney(updatedSummary.securityMinor, currency) },
+            ],
+          };
+        } else if (payload.action === "PAYMENT" && payload.kind === "SECURITY_FORFEIT") {
+          emailSpec = {
+            subject: `Security deposit deduction — ${venueLabel}`,
+            heading: "Security Deposit Deduction Recorded",
+            intro: `A deduction of ${formattedAmt} from your security deposit has been recorded for your booking at ${venueLabel}.`,
+            details: [
+              { label: "Booking reference", value: String(booking._id) },
+              { label: "Amount deducted", value: formattedAmt },
+              ...(payload.reason ? [{ label: "Reason", value: payload.reason }] : []),
+              { label: "Remaining deposit held", value: bookingEmailSvc.formatMinorMoney(updatedSummary.securityMinor, currency) },
+            ],
+          };
+        } else if (payload.action === "REFUND_APPROVE") {
+          emailSpec = {
+            subject: `Refund approved — ${venueLabel}`,
+            heading: "Refund Approved",
+            intro: `A refund of ${formattedAmt} has been approved for your booking at ${venueLabel}.`,
+            details: [
+              { label: "Booking reference", value: String(booking._id) },
+              { label: "Approved refund", value: formattedAmt },
+              ...(payload.reason ? [{ label: "Reason", value: payload.reason }] : []),
+            ],
+            note: "You will receive another email once the refund transfer is prepared and sent.",
+          };
+        } else if (payload.action === "RETAIN_CANCELLATION_FEE") {
+          emailSpec = {
+            subject: `Cancellation fee updated — ${venueLabel}`,
+            heading: "Cancellation Fee Updated",
+            intro: `The cancellation fee retained for your cancelled booking at ${venueLabel} has been updated.`,
+            details: [
+              { label: "Booking reference", value: String(booking._id) },
+              { label: "Retained cancellation fee", value: bookingEmailSvc.formatMinorMoney(updatedSummary.retainedFeeMinor, currency) },
+              { label: "Refundable balance", value: bookingEmailSvc.formatMinorMoney(updatedSummary.refundDueMinor, currency) },
+              ...(payload.reason ? [{ label: "Reason", value: payload.reason }] : []),
+            ],
+          };
+        } else if (payload.action === "PAYMENT" && payload.kind === "REFUND") {
+          const targetRefund = (saved.refunds || []).find(r => r.id === payload.refundId);
+          const bankDetails = targetRefund?.settlement?.bankDetails;
+          const maskedAcc = bookingEmailSvc.maskAccountNumber(bankDetails?.accountNumber);
+          emailSpec = {
+            subject: `Refund sent — ${venueLabel}`,
+            heading: "Refund Sent",
+            intro: `A refund of ${formattedAmt} for your booking at ${venueLabel} has been recorded as sent.`,
+            details: [
+              { label: "Booking reference", value: String(booking._id) },
+              { label: "Refund amount", value: formattedAmt },
+              ...(methodLabel ? [{ label: "Payment method", value: methodLabel }] : []),
+              ...(payload.reference ? [{ label: "Transfer reference", value: payload.reference }] : []),
+              ...(bankDetails?.bankName || bankDetails?.bankCode
+                ? [{ label: "Destination bank", value: bankDetails.bankName || bankDetails.bankCode }]
+                : []),
+              ...(bankDetails?.accountName
+                ? [{ label: "Account holder", value: bankDetails.accountName }]
+                : []),
+              ...(maskedAcc ? [{ label: "Account number", value: maskedAcc }] : []),
+              ...(payload.reason ? [{ label: "Reason", value: payload.reason }] : []),
+              { label: "Net paid to date", value: bookingEmailSvc.formatMinorMoney(updatedSummary.paidMinor, currency) },
+            ],
+          };
+        } else if (payload.action === "DETAILS") {
+          const prevDue = record.paymentDueDate ? dayOf(record.paymentDueDate, resolveVenueTimeZone(booking)) : "";
+          const nextDue = saved.paymentDueDate ? dayOf(saved.paymentDueDate, resolveVenueTimeZone(booking)) : "";
+          const publicFieldsChanged =
+            (saved.eventPurpose || "") !== (record.eventPurpose || "") ||
+            (saved.seating || "") !== (record.seating || "") ||
+            (saved.clientRequests || "") !== (record.clientRequests || "") ||
+            (saved.guestCount ?? null) !== (record.guestCount ?? null) ||
+            prevDue !== nextDue;
+          if (publicFieldsChanged) {
+            emailSpec = {
+              subject: `Booking details updated — ${venueLabel}`,
+              heading: "Booking Details Updated",
+              intro: `The event details for your booking at ${venueLabel} have been updated.`,
+              details: [
+                { label: "Booking reference", value: String(booking._id) },
+                ...(saved.eventPurpose ? [{ label: "Event purpose", value: saved.eventPurpose }] : []),
+                ...(saved.guestCount != null ? [{ label: "Expected guests", value: String(saved.guestCount) }] : []),
+                ...(saved.seating ? [{ label: "Seating arrangement", value: saved.seating }] : []),
+                ...(nextDue ? [{ label: "Payment due date", value: nextDue }] : []),
+                ...(saved.clientRequests ? [{ label: "Notes & requests", value: saved.clientRequests }] : []),
+              ],
+            };
+          }
+        } else if (payload.action === "HANDOVER") {
+          const matchedSession = bookingSessions(booking).find(item => item.sessionId === payload.sessionId);
+          const sessionText = matchedSession
+            ? (bookingEmailSvc.formatSchedule([matchedSession], booking.bookingUnit || "day")[0] || matchedSession.date)
+            : payload.sessionId;
+          emailSpec = {
+            subject: `Session handover recorded — ${venueLabel}`,
+            heading: "Session Handover Recorded",
+            intro: `The check-out and handover summary for your booking session at ${venueLabel} has been recorded.`,
+            details: [
+              { label: "Booking reference", value: String(booking._id) },
+              { label: "Session", value: sessionText },
+              { label: "Venue checked clean", value: payload.cleaned === true ? "Yes" : "Needs attention" },
+              ...(payload.overtimeMinutes > 0
+                ? [{ label: "Overtime", value: `${payload.overtimeMinutes} minutes` }]
+                : []),
+              ...(payload.reason ? [{ label: "Handover note", value: payload.reason }] : []),
+              ...(payload.damageNotes ? [{ label: "Condition / damage notes", value: payload.damageNotes }] : []),
+            ],
+          };
+        }
+
+        if (emailSpec) {
+          clientEmailQueued = await bookingEmailSvc.queueManualBookingEmail({
+            key: `manual-email:op:${record._id}:${saved.revision}`,
+            email: clientEmail,
+            name: clientName,
+            venue: venue || { venueName: venueLabel },
+            bookingId: String(booking._id),
+            ...emailSpec,
+          }, session);
         }
       }
-      if (notices.length) {
-        await require("./eventCenterRefundNotifications.service").queueNotices(notices, session);
+
+      if (shouldNotifyInApp && venue) {
+        const hostRecipients = [...new Set([venue?.createdBy, ...(venue?.coOrganisers || [])].filter(Boolean).map(String))];
+        const customerRecipient = record.customerId ? String(record.customerId) : null;
+        const formattedAmount = payload.amount != null
+          ? `${currency} ${Number(payload.amount).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+          : "";
+        const customerScreen = isManualBooking ? "ManualVenueBooking" : "TicketDetails";
+        const customerChannelOverride = clientEmailQueued ? { channels: ["in_app", "push"] } : {};
+        const notices = [];
+        if (payload.action === "REFUND_APPROVE" && customerRecipient) {
+          notices.push({
+            key: `manual-finance:${record._id}:${saved.revision}:${customerRecipient}`,
+            recipient: customerRecipient,
+            type: "SYSTEM",
+            title: isManualBooking ? "Refund approved" : "Reschedule refund approved",
+            message: isManualBooking
+              ? `${venueLabel}: a refund of ${formattedAmount} has been approved for your booking.`
+              : `${venueLabel}: a refund of ${formattedAmount} was approved. Open your ticket to share your bank details if you haven't already.`,
+            ...customerChannelOverride,
+            data: { screen: customerScreen, ticketId: String(booking._id), venueId: String(venueId), bookingId: String(booking._id) },
+          });
+        } else if (payload.action === "PAYMENT" && payload.kind === "REFUND" && customerRecipient) {
+          notices.push({
+            key: `manual-finance:${record._id}:${saved.revision}:${customerRecipient}`,
+            recipient: customerRecipient,
+            type: "SYSTEM",
+            title: isManualBooking ? "Refund recorded" : "Refund marked as sent",
+            message: isManualBooking
+              ? `${venueLabel}: a refund of ${formattedAmount} has been recorded for your booking.`
+              : `${venueLabel}: your refund of ${formattedAmount} was marked as sent. Open your ticket to check payment proof and confirm receipt.`,
+            ...customerChannelOverride,
+            data: { screen: customerScreen, ticketId: String(booking._id), venueId: String(venueId), bookingId: String(booking._id) },
+          });
+        } else if (payload.action === "PAYMENT" && payload.kind === "PAYMENT" && customerRecipient) {
+          notices.push({
+            key: `manual-finance:${record._id}:${saved.revision}:${customerRecipient}`,
+            recipient: customerRecipient,
+            type: "SYSTEM",
+            title: "Payment recorded",
+            message: `${venueLabel}: your payment of ${formattedAmount} was recorded.`,
+            ...customerChannelOverride,
+            data: { screen: customerScreen, ticketId: String(booking._id), venueId: String(venueId), bookingId: String(booking._id) },
+          });
+        } else if (payload.action === "REFUND_CONFIRM") {
+          for (const recipient of hostRecipients) {
+            notices.push({
+              key: `manual-finance:${record._id}:${saved.revision}:${recipient}`,
+              recipient,
+              type: "SYSTEM",
+              title: "Refund receipt confirmed",
+              message: `${venueLabel}: the client confirmed receiving their refund.`,
+              data: { screen: "VenueBookingOperations", ticketId: String(booking._id), venueId: String(venueId), bookingId: String(booking._id) },
+            });
+          }
+        }
+        if (notices.length) {
+          await require("./eventCenterRefundNotifications.service").queueNotices(notices, session);
+        }
       }
     }
     return saved;
   });
 }
 function confirmationText(booking, record, venueName) {
+  const tz = resolveVenueTimeZone(booking);
   const summary = paymentSummary(booking, record);
   const money = amount => `${summary.currency} ${(amount / 100).toFixed(2)}`;
   return ["Munasaba booking confirmation", venueName || booking.eventCenter?.venueName || "Venue",
     `Reference: ${booking._id}`, `Guest: ${booking.guestName || booking.guestDetails?.fullName || "Guest"}`, `Status: ${booking.status}`,
-    ...bookingSessions(booking).map(s => `${s.date}${s.allDay ? " (all day)" : ` ${s.startTime}-${s.endTime}`}`),
+    ...bookingSessions(booking, tz).map(s => `${s.date}${s.allDay ? " (all day)" : ` ${s.startTime}-${s.endTime}`}`),
     `Agreed price: ${money(summary.totalMinor)}`, `Paid: ${money(summary.paidMinor)}`, `Balance due: ${money(summary.balanceMinor)}`,
-    record.paymentDueDate ? `Payment due: ${dayOf(record.paymentDueDate)}` : "",
+    record.paymentDueDate ? `Payment due: ${dayOf(record.paymentDueDate, tz)}` : "",
     record.eventPurpose ? `Event: ${record.eventPurpose}` : "",
     record.guestCount ? `Expected guests: ${record.guestCount}` : "",
     "Attendance and payment are tracked separately. Contact the venue for changes.",

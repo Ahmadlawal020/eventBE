@@ -2,6 +2,7 @@ const mongoose = require("mongoose");
 const Booking = require("../models/client/eventCenterBooking.schema");
 const Venue = require("../models/client/eventCenter.schema");
 const { bookingSessions } = require("./bookingAttendance.service");
+const { resolveVenueTimeZone } = require("./locationTimeZone");
 const { fail } = require("./venueAccess.service");
 async function reserveVenueCheckout(venueId, expectedUpdatedAt, data) {
   return mongoose.connection.transaction(async session => {
@@ -9,12 +10,13 @@ async function reserveVenueCheckout(venueId, expectedUpdatedAt, data) {
       { $inc: { bookingVersion: 1 } }, { new: true, session });
     if (!venue) throw fail(409, "The venue changed. Refresh and retry checkout.");
     require("./checkoutSafety.service").venueQuote(venue, data);
-    const first = bookingSessions(data)[0];
+    const venueTz = resolveVenueTimeZone(venue);
+    const first = bookingSessions(data, venueTz)[0];
     const boundary = new Date(data.bookingUnit === "hour" || data.bookingMode === "REVIEW" ? first.startsAt : first.endsAt);
     const expiresAt = new Date(Math.min(Date.now() + 30 * 60000, +boundary));
     if (expiresAt <= new Date()) throw fail(409, "This booking can no longer be paid for.");
     const { buildVenueBookingSnapshot } = require("./listingBookingGuard.service");
-    const [booking] = await Booking.create([{ ...data, eventCenter: venueId, venueSnapshot: buildVenueBookingSnapshot(venue), cancellationPolicy: { maxReschedules: 1, ...venue.cancellationPolicy?.toObject() }, rescheduleCount: 0,
+    const [booking] = await Booking.create([{ ...data, eventCenter: venueId, bookingTimeZone: venueTz, venueSnapshot: buildVenueBookingSnapshot(venue), cancellationPolicy: { maxReschedules: 1, cancellationFeePercentage: 0, ...(venue.cancellationPolicy?.toObject?.() || venue.cancellationPolicy || {}) }, rescheduleCount: 0,
       reservationExpiresAt: expiresAt, inventoryReserved: true }], { session });
     const field = data.bookingUnit === "hour" ? "unavailableSlots" : "unavailableDates";
     await Venue.updateOne({ _id: venueId }, { $push: { [`availability.${field}`]: { $each: data.selectedDates.map(d => ({ ...d, type: "BOOKED", bookingId: String(booking._id), pendingCheckout: true })) } } }, { session });
@@ -61,7 +63,7 @@ async function completePastVenueBookings() {
   const checkpoints = mongoose.connection.collection("worker_scan_checkpoints");
   const completionCursor = (await checkpoints.findOne({ _id: "venue-completion" }))?.cursor;
   const candidates = await Booking.find({ ...(completionCursor ? { _id: { $gt: completionCursor } } : {}), paymentStatus: "COMPLETED", status: { $in: ["ACTIVE", "CONFIRMED"] }, paymentResolutionRequired: { $ne: true },
-    "selectedDates.date": { $lte: new Date() } }).sort({ _id: 1 }).limit(100).select("_id selectedDates bookingUnit").lean();
+    "selectedDates.date": { $lte: new Date() } }).sort({ _id: 1 }).limit(100).select("_id selectedDates bookingUnit bookingTimeZone venueSnapshot.timeZone venueSnapshot.location").lean();
   let completed = 0;
   for (const candidate of candidates) {
     const sessions = bookingSessions(candidate);

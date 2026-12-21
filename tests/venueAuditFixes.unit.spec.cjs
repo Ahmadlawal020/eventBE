@@ -18,6 +18,22 @@ test("venue editors cannot mutate ownership, internal state or dotted/operator f
   assert.throws(() => venueEditablePayload({ availability: { "$unset": {} } }), { status: 400 });
   assert.deepEqual(venueEditablePayload({ venueName: "Hall", availability: { minDuration: 2 } }), { venueName: "Hall", availability: { minDuration: 2 } });
 });
+test("venueEditablePayload accepts boolean clearPartialBlockedSlots and strips it from returned fields", () => {
+  const basePrice = { amount: 25000, currency: "NGN", unit: "hour" };
+  const expectedUpdatedAt = "2026-12-21T08:00:00.000Z";
+  for (const clearPartialBlockedSlots of [false, true]) {
+    const result = venueEditablePayload({
+      basePrice,
+      expectedUpdatedAt,
+      clearPartialBlockedSlots,
+    });
+    assert.equal("clearPartialBlockedSlots" in result, false);
+    assert.deepEqual(result, { basePrice, expectedUpdatedAt });
+  }
+  for (const invalid of ["true", 1, {}, null]) {
+    assert.throws(() => venueEditablePayload({ clearPartialBlockedSlots: invalid }), { status: 400 });
+  }
+});
 test("guest booking serialization strips other guests contacts and venue operations", () => {
   const booking = { _id: "one", guestDetails: { fullName: "Me" }, eventCenter: {
     venueName: "Hall", staff: ["secret"], performance: { revenue: 999 },

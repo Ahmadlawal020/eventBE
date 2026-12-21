@@ -82,16 +82,25 @@ async function submit(id, dates, actor, { reviewToken, reason }) {
    return { requested: true, review };
   }
   if (review.payNowMinor === 0) return apply(booking, venue, record, review, actor, reason, session);
-  const owner = await require("../models/client/user.schema").findById(booking.organiser).select("vendorAccountCode").session(session);
-  if (booking.bookingMode !== "REVIEW" && !owner?.vendorAccountCode) throw fail(409, "The organiser must connect a payout account before accepting this reschedule payment.");
-  const first = require("./bookingAttendance.service").bookingSessions(booking)[0];
-  const targetFirst = require("./bookingAttendance.service").bookingSessions({ selectedDates: review.dates, bookingUnit: booking.bookingUnit })[0];
+  const owner = await require("../models/client/user.schema").findById(booking.organiser).select("vendorAccountCode bankDetails").session(session);
+  const settlement = require("./settlementRouting.service").resolveVenueCheckoutSettlement({
+    venue,
+    owner,
+    bookingMode: booking.bookingMode || "INSTANT",
+    currency: review.currency,
+  });
+  const venueTz = require("./locationTimeZone").resolveVenueTimeZone(venue, require("./locationTimeZone").resolveVenueTimeZone(booking));
+  const first = require("./bookingAttendance.service").bookingSessions(booking, venueTz)[0];
+  const targetFirst = require("./bookingAttendance.service").bookingSessions({ selectedDates: review.dates, bookingUnit: booking.bookingUnit }, venueTz)[0];
   const expiry = new Date(Math.min(Date.now() + 30 * 60000, +new Date(first.startsAt), +new Date(booking.bookingUnit === "hour" ? targetFirst.startsAt : targetFirst.endsAt)));
   if (expiry <= new Date()) throw fail(409, "There is no longer enough time to complete this reschedule.");
   const [attempt] = await Attempt.create([{ booking: id, buyer: actor, organiser: booking.organiser, eventCenter: venue._id,
    paymentReference: `MNS-RS-${randomUUID()}`, totalPrice: { amount: review.payNowMinor / 100, currency: review.currency },
    platformFeeAmount: review.additionalFeeMinor / 100, bookingMode: booking.bookingMode || "INSTANT",
-   checkoutSubaccount: booking.bookingMode === "REVIEW" ? undefined : owner.vendorAccountCode,
+   checkoutSubaccount: settlement.checkoutSubaccount,
+   settlementModel: settlement.settlementModel,
+   verificationTierSnapshot: settlement.verificationTierSnapshot,
+   payoutDestination: settlement.payoutDestination,
    guestDetails: { email: booking.guestDetails?.email }, reservationExpiresAt: expiry,
    review, reason, originalCount: booking.rescheduleCount || 0, ledgerRevision: record.revision,
   }], { session });

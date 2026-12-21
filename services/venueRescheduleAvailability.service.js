@@ -1,11 +1,13 @@
 const { dayOf } = require("./bookingAttendance.service");
+const { resolveVenueTimeZone } = require("./locationTimeZone");
 const { lastBookableDay } = require("./venueBookingRules.service");
 const { venueQuote } = require("./checkoutSafety.service");
 const { minimumDuration } = require("./venuePricingRules.service");
 const { fail } = require("./venueAccess.service");
 const clock = hour => String(hour).padStart(2, "0") + ":00";
 function rescheduleAvailability(booking, venue, settings, month, now = new Date()) {
-  const today = dayOf(now);
+  const timeZone = resolveVenueTimeZone(venue, resolveVenueTimeZone(booking));
+  const today = dayOf(now, timeZone);
   if (typeof month !== "string" || !/^\d{4}-(0[1-9]|1[0-2])$/.test(month || "")) throw fail(400, "Choose a calendar month in YYYY-MM format.");
   const platformEnd = settings.booking.maximumBookingDate || lastBookableDay(today, settings.booking.maximumBookingWindowMonths || 12);
   const venueEnd = lastBookableDay(today, venue.availability?.bookingWindow || 12);
@@ -34,8 +36,8 @@ function rescheduleAvailability(booking, venue, settings, month, now = new Date(
     }
     days.push({ date, available, hours, rateMinor, minimumHours: booking.bookingUnit === "hour" ? minimumDuration(venue, date) : 1 });
   }
-  return { month, minDate: today, maxDate, timeZone: "Africa/Lagos", bookingUnit: booking.bookingUnit,
+  return { month, minDate: today, maxDate, timeZone, bookingUnit: booking.bookingUnit,
     requiredDuration: booking.duration, subtotalMinor: Math.round(booking.subtotalPrice.amount * 100), currency: booking.totalPrice.currency,
-    originalDates: booking.selectedDates.map(row => ({ date: dayOf(row.date), ...(booking.bookingUnit === "hour" ? { startTime: row.startTime, endTime: row.endTime === "00:00" ? "24:00" : row.endTime } : {}) })), days };
+    originalDates: booking.selectedDates.map(row => ({ date: dayOf(row.date, timeZone), ...(booking.bookingUnit === "hour" ? { startTime: row.startTime, endTime: row.endTime === "00:00" ? "24:00" : row.endTime } : {}) })), days };
 }
 module.exports = { rescheduleAvailability };

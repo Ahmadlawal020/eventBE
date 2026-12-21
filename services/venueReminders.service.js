@@ -29,10 +29,11 @@ function reminderCandidates(venue, bookings, records = [], now = new Date()) {
         add(booking, venue.createdBy, "VENUE_ATTENDANCE_FOLLOWUP", session.sessionId, `${venue.venueName}: confirm attendance for the session on ${session.date}.`);
       }
     }
+    const venueTz = require("./locationTimeZone").resolveVenueTimeZone(venue);
     const record = records.find(r => r.bookingId === String(booking._id)) || {};
     const summary = paymentSummary(booking, record);
-    if (summary.balanceMinor > 0 && record.paymentDueDate && dayOf(record.paymentDueDate) <= dayOf(now)) {
-      add(booking, venue.createdBy, "VENUE_PAYMENT_DUE", dayOf(record.paymentDueDate), `${venue.venueName}: ${summary.currency} ${(summary.balanceMinor / 100).toFixed(2)} is due for booking ${booking._id}.`);
+    if (summary.balanceMinor > 0 && record.paymentDueDate && dayOf(record.paymentDueDate, venueTz) <= dayOf(now, venueTz)) {
+      add(booking, venue.createdBy, "VENUE_PAYMENT_DUE", dayOf(record.paymentDueDate, venueTz), `${venue.venueName}: ${summary.currency} ${(summary.balanceMinor / 100).toFixed(2)} is due for booking ${booking._id}.`);
     }
   }
   return result;

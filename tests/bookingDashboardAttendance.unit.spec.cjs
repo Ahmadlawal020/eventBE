@@ -75,6 +75,12 @@ function loadController({
         if (query.rescheduleAdjustment === true) {
           rows = rows.filter((r) => r.rescheduleAdjustment === true);
         }
+        if (query.partialCancellationAdjustment === true) {
+          rows = rows.filter((r) => r.partialCancellationAdjustment === true);
+        }
+        if (query.rescheduleAdjustment?.$ne !== undefined) {
+          rows = rows.filter((r) => r.rescheduleAdjustment !== query.rescheduleAdjustment.$ne);
+        }
         if (query.bookingId?.$in) {
           const allowed = new Set(query.bookingId.$in.map(String));
           rows = rows.filter((r) => allowed.has(String(r.bookingId)));
@@ -85,9 +91,11 @@ function loadController({
     "../../services/rescheduleBalances.service": {
       outstanding: () => null,
     },
+    "../../services/bookingOperations.service": require("../services/bookingOperations.service"),
     "../../models/client/eventCenterRefund.schema": {
       find: () => chain(eventCenterRefunds),
     },
+    "../../services/locationTimeZone": require("../services/locationTimeZone"),
     mongoose: { isValidObjectId: () => false },
   };
 

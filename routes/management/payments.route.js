@@ -21,6 +21,13 @@ const {
   listOperationalAlerts,
   sendCanaryAlert,
 } = require("../../controllers/management/venuePayouts.controller");
+const {
+  getPaystackBalance,
+  listEventPayouts,
+  getEventPayoutDetail,
+  getEventPayoutReceiptAdmin,
+  updateEventPayout,
+} = require("../../controllers/management/eventPayouts.controller");
 const paymentExceptions = require("../../controllers/management/paymentExceptions.controller");
 const ticketVoidReviews = require("../../controllers/management/ticketVoidReviews.controller");
 const {
@@ -63,6 +70,11 @@ router.get("/accounting-summary/export.csv", verifyAdmin, requireFinanceAccess, 
 router.get("/", verifyAdmin, requireFinanceAccess, getPayments);
 router.get("/export.csv", verifyAdmin, requireFinanceAccess, exportPaymentsCsv);
 router.get("/verify/:reference", verifyAdmin, requireFinanceAccess, verifyPaymentReference);
+router.get("/paystack-balance", verifyAdmin, requireFinanceAccess, getPaystackBalance);
+router.get("/event-payouts", verifyAdmin, requireFinanceAccess, listEventPayouts);
+router.get("/event-payouts/:id/receipt", verifyAdmin, requireFinanceAccess, getEventPayoutReceiptAdmin);
+router.get("/event-payouts/:id", verifyAdmin, requireFinanceAccess, getEventPayoutDetail);
+router.post("/event-payouts/:id", verifyAdmin, updateEventPayout);
 router.get("/venue-payouts", verifyAdmin, requireFinanceAccess, listVenuePayouts);
 router.get("/venue-payouts/:id/receipt", verifyAdmin, requireFinanceAccess, getVenuePayoutReceiptAdmin);
 router.get("/venue-payouts/:id", verifyAdmin, requireFinanceAccess, getVenuePayoutDetail);

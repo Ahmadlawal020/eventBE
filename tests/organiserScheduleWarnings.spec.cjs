@@ -30,3 +30,60 @@ test('acceptance binds warning details, dates and venue revision', () => {
  assert.throws(() => requireAcceptance({ ...v, updatedAt: 'two' }, changes, w, token));
  assert.throws(() => requireAcceptance(v, [{ date: '2030-06-21' }], w, token));
 });
+test('new manual booking retry succeeds across regenerated bookingId while still binding venue state, slot details, and warnings', () => {
+ const v = { _id: 'venue-1', updatedAt: '2026-12-21T10:00:00.000Z' };
+ const rowBase = { date: '2026-12-22', startTime: '00:00', endTime: '04:00', type: 'MANUAL', bookingUnit: 'hour', clientName: 'Ada', totalPrice: 4000, depositAmount: 0, paymentStatus: 'pending' };
+ const warningBase = { code: 'OPERATING_HOURS', date: '2026-12-22', message: '2026-12-22 00:00-04:00 is outside operating hours (06:00-24:00).' };
+
+ const attempt1Id = 'manual-aaaaaaaaaaaaaaaa';
+ const attempt2Id = 'manual-bbbbbbbbbbbbbbbb';
+ const strip = rows => rows.map(({ bookingId: _ignored, ...rest }) => rest);
+
+ const attempt1Rows = [{ ...rowBase, bookingId: attempt1Id }];
+ const attempt1Warnings = [{ ...warningBase, bookingId: attempt1Id }];
+ let reviewToken;
+ assert.throws(
+  () => requireAcceptance(v, [{ bookingId: attempt1Id, rows: attempt1Rows }], attempt1Warnings, undefined, {
+   hashChanges: [{ rows: strip(attempt1Rows) }],
+   hashWarnings: [{ ...warningBase }],
+  }),
+  e => {
+   reviewToken = e.reviewToken;
+   return e.code === 'SCHEDULE_REVIEW_REQUIRED' && e.warnings[0].bookingId === attempt1Id;
+  },
+ );
+
+ // Retry with a freshly generated random bookingId succeeds
+ const attempt2Rows = [{ ...rowBase, bookingId: attempt2Id }];
+ const attempt2Warnings = [{ ...warningBase, bookingId: attempt2Id }];
+ assert.doesNotThrow(() =>
+  requireAcceptance(v, [{ bookingId: attempt2Id, rows: attempt2Rows }], attempt2Warnings, reviewToken, {
+   hashChanges: [{ rows: strip(attempt2Rows) }],
+   hashWarnings: [{ ...warningBase }],
+  }),
+ );
+
+ // Changing venue updatedAt, slot time, or warning still rejects
+ assert.throws(() =>
+  requireAcceptance({ ...v, updatedAt: '2026-12-21T10:01:00.000Z' }, [{ bookingId: attempt2Id, rows: attempt2Rows }], attempt2Warnings, reviewToken, {
+   hashChanges: [{ rows: strip(attempt2Rows) }],
+   hashWarnings: [{ ...warningBase }],
+  }),
+  { code: 'SCHEDULE_REVIEW_REQUIRED' },
+ );
+ const changedRows = [{ ...rowBase, endTime: '05:00', bookingId: attempt2Id }];
+ assert.throws(() =>
+  requireAcceptance(v, [{ bookingId: attempt2Id, rows: changedRows }], attempt2Warnings, reviewToken, {
+   hashChanges: [{ rows: strip(changedRows) }],
+   hashWarnings: [{ ...warningBase }],
+  }),
+  { code: 'SCHEDULE_REVIEW_REQUIRED' },
+ );
+ assert.throws(() =>
+  requireAcceptance(v, [{ bookingId: attempt2Id, rows: attempt2Rows }], attempt2Warnings, reviewToken, {
+   hashChanges: [{ rows: strip(attempt2Rows) }],
+   hashWarnings: [{ ...warningBase, message: 'changed' }],
+  }),
+  { code: 'SCHEDULE_REVIEW_REQUIRED' },
+ );
+});

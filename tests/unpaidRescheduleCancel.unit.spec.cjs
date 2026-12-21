@@ -318,15 +318,48 @@ test("manualRefundSettlement CANCEL_REFUND on prepared APPROVED refund requires 
   });
 });
 
-test("manualRefundSettlement CANCEL_REFUND rejects refunds with uploaded proof, SENT status, or already CANCELLED status", async () => {
+test("manualRefundSettlement CANCEL_REFUND allows cancelling an unpaid APPROVED refund with uploaded proof when reason is given, and still rejects SENT or CANCELLED", async () => {
+  const withProof = {
+    _id: "507f1f77bcf86cd799439012:manual-3p",
+    eventCenter: "507f1f77bcf86cd799439012",
+    bookingId: "manual-3p",
+    revision: 1,
+    refunds: [
+      {
+        id: "ref-proof",
+        amountMinor: 5000,
+        status: "APPROVED",
+        settlement: { id: "s1", method: "BANK_TRANSFER" },
+        receipt: { uploadedAt: new Date("2030-05-01"), publicId: "pub-1", settlementId: "s1" },
+      },
+    ],
+    audit: [],
+  };
+  await withStubbedSettlementEnv(withProof, async ({ venueId, actorId }) => {
+    await assert.rejects(
+      () =>
+        manualRefundSettlement.update(venueId, "manual-3p", actorId, {
+          action: "CANCEL_REFUND",
+          refundId: "ref-proof",
+          confirmNoPayment: true,
+          reason: "   ",
+          expectedRevision: 1,
+        }),
+      (err) => err?.status === 409,
+    );
+    const details = await manualRefundSettlement.update(venueId, "manual-3p", actorId, {
+      action: "CANCEL_REFUND",
+      refundId: "ref-proof",
+      confirmNoPayment: true,
+      reason: "Transfer bounced",
+      expectedRevision: 1,
+    });
+    assert.equal(details.refunds[0].status, "CANCELLED");
+    assert.equal(details.refunds[0].settlement, undefined);
+    assert.equal(details.refunds[0].receipt, undefined);
+  });
+
   for (const refund of [
-    {
-      id: "ref-proof",
-      amountMinor: 5000,
-      status: "APPROVED",
-      settlement: { id: "s1", method: "BANK_TRANSFER" },
-      receipt: { uploadedAt: new Date("2030-05-01"), publicId: "pub-1", settlementId: "s1" },
-    },
     { id: "ref-sent", amountMinor: 5000, status: "SENT" },
     { id: "ref-cancelled", amountMinor: 5000, status: "CANCELLED" },
   ]) {

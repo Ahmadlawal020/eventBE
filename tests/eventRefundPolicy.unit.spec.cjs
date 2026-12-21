@@ -36,6 +36,7 @@ function harness({ owner = true, permissions = [], missing = false, status = "IN
       },
     };
     if (name.endsWith("/listingPatch")) return require("../utils/listingPatch");
+    if (name.endsWith("/locationTimeZone")) return require("../services/locationTimeZone");
     if (name.endsWith("/eventSettings.service")) return { ...service, getEffectiveEventSettings: async () => new Settings().toObject() };
     if (name.endsWith("/ticketSalesWindow.service")) return { realignTicketSalesWindows: async () => { realignments++; return 0; } };
     if (name.endsWith("/coOrganiserInvitation.schema")) return { findOne: () => ({ lean: async () => ({ permissions }) }) };
@@ -183,4 +184,40 @@ test("invalid structured deadlines cannot reach persistence", async () => {
     assert.equal((await f.update({ cancellationRefundDays: days })).code, 400);
     assert.equal(f.writes(), 0);
   }
+});
+
+test("structured deadline ranges persist min and max days with formatted range timeline", async () => {
+  const f = harness();
+  const result = await f.update({
+    cancellationRefundMinDays: 2,
+    cancellationRefundDays: 10,
+    cancellationRefundProcess: "Send to your verified account",
+  });
+  assert.equal(result.code, 200, JSON.stringify(result.body));
+  assert.equal(result.body.data.cancellationRefundMinDays, 2);
+  assert.equal(result.body.data.cancellationRefundDays, 10);
+  assert.equal(result.body.data.ticketGuide.cancellationRefundMinDays, 2);
+  assert.equal(result.body.data.ticketGuide.cancellationRefundDays, 10);
+  assert.equal(
+    result.body.data.cancellationRefundTimeline,
+    "Eligible ticket-price refunds are due within 2–10 calendar days from event cancellation.",
+  );
+  assert.equal(
+    result.body.data.ticketGuide.cancellationRefundTimeline,
+    result.body.data.cancellationRefundTimeline,
+  );
+});
+
+test("invalid structured minimum days or inverted ranges cannot reach persistence", async () => {
+  for (const minDays of [0, 31, 1.5, "2", null]) {
+    const f = harness();
+    assert.equal((await f.update({ cancellationRefundMinDays: minDays })).code, 400);
+    assert.equal(f.writes(), 0);
+  }
+  const inverted = harness();
+  assert.equal(
+    (await inverted.update({ cancellationRefundMinDays: 12, cancellationRefundDays: 7 })).code,
+    400,
+  );
+  assert.equal(inverted.writes(), 0);
 });

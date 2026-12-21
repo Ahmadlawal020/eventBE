@@ -1,21 +1,53 @@
-// Venues currently use Nigeria local time; configure explicitly rather than
-// depending on the API host's timezone. All attendance timestamps are UTC.
+// Venues use their location-derived IANA time zone (defaulting to Africa/Lagos);
+// configure explicitly rather than depending on the API host's timezone. All attendance timestamps are UTC.
 const TIME_ZONE = process.env.BOOKING_TIME_ZONE || "Africa/Lagos";
-const dateFormatter = new Intl.DateTimeFormat("en-GB", {
-  timeZone: TIME_ZONE, year: "numeric", month: "2-digit", day: "2-digit",
-  hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
-});
-const parts = value => Object.fromEntries(dateFormatter.formatToParts(new Date(value)).map(part => [part.type, part.value]));
-function dayOf(value) {
+const locationTz = typeof __dirname === "string" ? require("./locationTimeZone") : null;
+const formatterCache = new Map();
+function getFormatter(timeZone = TIME_ZONE) {
+  const tz = typeof timeZone === "string" && timeZone.trim() ? timeZone.trim() : TIME_ZONE;
+  let fmt = formatterCache.get(tz);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat("en-GB", {
+      timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+    });
+    formatterCache.set(tz, fmt);
+  }
+  return fmt;
+}
+function isValidTimeZone(value) {
+  if (locationTz) return locationTz.isValidTimeZone(value);
+  if (typeof value !== "string" || !value.trim()) return false;
+  try {
+    getFormatter(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function resolveTimeZone(source, fallback = TIME_ZONE) {
+  const safeFallback = isValidTimeZone(fallback) ? fallback.trim() : TIME_ZONE;
+  if (locationTz) return locationTz.resolveVenueTimeZone(source, safeFallback);
+  const explicit = [
+    source?.bookingTimeZone,
+    source?.timeZone,
+    source?.venueSnapshot?.timeZone,
+    source?.eventCenter?.timeZone,
+  ].find(isValidTimeZone);
+  return explicit ? explicit.trim() : safeFallback;
+}
+const parts = (value, timeZone = TIME_ZONE) =>
+  Object.fromEntries(getFormatter(timeZone).formatToParts(new Date(value)).map(part => [part.type, part.value]));
+function dayOf(value, timeZone = TIME_ZONE) {
   if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
-  const p = parts(value);
+  const p = parts(value, timeZone);
   return `${p.year}-${p.month}-${p.day}`;
 }
-function instant(day, minute) {
+function instant(day, minute, timeZone = TIME_ZONE) {
   const wall = new Date(`${day}T00:00:00Z`).getTime() + minute * 60000;
   let utc = wall;
   for (let i = 0; i < 3; i++) {
-    const p = parts(utc);
+    const p = parts(utc, timeZone);
     const local = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second);
     utc += wall - local;
   }
@@ -28,17 +60,18 @@ function minutes(time, end = false) {
   return h * 60 + m;
 }
 const clock = value => `${String(Math.floor(value / 60)).padStart(2, "0")}:${String(value % 60).padStart(2, "0")}`;
-function bookingSessions(booking) {
+function bookingSessions(booking, timeZone) {
+  const tz = isValidTimeZone(timeZone) ? timeZone.trim() : resolveTimeZone(booking, TIME_ZONE);
   const days = new Map();
   for (const item of booking.selectedDates || booking.dates || []) {
     if (!item.date || Number.isNaN(new Date(item.date).getTime())) continue;
-    const day = dayOf(item.date);
+    const day = dayOf(item.date, tz);
     let start = 0, end = 1440;
     if (booking.bookingUnit === "hour" || item.startTime) {
       if (item.startTime && item.endTime) {
         start = minutes(item.startTime); end = minutes(item.endTime, true);
       } else {
-        const p = parts(item.date);
+        const p = parts(item.date, tz);
         start = +p.hour * 60 + +p.minute; end = start + 60;
       }
       if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start || end > 1440) continue;
@@ -57,14 +90,45 @@ function bookingSessions(booking) {
     for (const range of merged) sessions.push({
       sessionId: `${day}:${range.start}-${range.end}`, date: day,
       startTime: clock(range.start), endTime: clock(range.end),
-      startsAt: instant(day, range.start), endsAt: instant(day, range.end),
+      startsAt: instant(day, range.start, tz), endsAt: instant(day, range.end, tz),
       allDay: booking.bookingUnit !== "hour",
     });
   }
   return sessions;
 }
-function attendanceFor(booking, records = [], now = new Date()) {
-  const isManual = booking.bookingType === "MANUAL" || String(booking._id || booking.bookingId || "").startsWith("manual-");
+function isManualBooking(booking, bookingId) {
+  return (
+    booking?.bookingType === "MANUAL" ||
+    String(booking?._id || booking?.bookingId || bookingId || "").startsWith("manual-")
+  );
+}
+function manualPaymentFor(booking, { includeAmounts = false } = {}) {
+  const isManual = isManualBooking(booking);
+  if (!isManual) return undefined;
+  const normalizedRaw = typeof booking.paymentStatus === "string" ? booking.paymentStatus.trim().toLowerCase() : "";
+  const rawStatus = normalizedRaw === "paid" || normalizedRaw === "completed"
+    ? "COMPLETED"
+    : normalizedRaw === "partially_paid"
+      ? "PARTIALLY_PAID"
+      : normalizedRaw === "pending"
+        ? "PENDING"
+        : null;
+  const toMinor = value => Math.round(Number(value || 0) * 100);
+  const totalMinor = toMinor(booking.rescheduledPrice?.amount ?? booking.totalPrice?.amount);
+  const paidMinor = Number.isFinite(booking.manualFinance?.netCollectedMinor)
+    ? booking.manualFinance.netCollectedMinor
+    : (rawStatus === "COMPLETED" ? totalMinor : toMinor(booking.depositAmount));
+  const balanceMinor = booking.status === "CANCELLED" ? 0 : Math.max(0, totalMinor - paidMinor);
+  const status = totalMinor > 0
+    ? (balanceMinor === 0 ? "COMPLETED" : paidMinor > 0 ? "PARTIALLY_PAID" : "PENDING")
+    : (rawStatus || "COMPLETED");
+  return includeAmounts
+    ? { status, currency: booking.totalPrice?.currency || "NGN", totalMinor, paidMinor, balanceMinor }
+    : { status };
+}
+function attendanceFor(booking, records = [], now = new Date(), timeZone, options = {}) {
+  const tz = isValidTimeZone(timeZone) ? timeZone.trim() : resolveTimeZone(booking, TIME_ZONE);
+  const isManual = isManualBooking(booking);
   const paymentEligible = isManual || (
     (booking.paymentStatus == null || booking.paymentStatus === "COMPLETED") &&
     !booking.paymentResolutionRequired &&
@@ -74,7 +138,7 @@ function attendanceFor(booking, records = [], now = new Date()) {
   const eligible = ["ACTIVE", "CONFIRMED", "COMPLETED"].includes(booking.status) && paymentEligible;
   const legacy = booking.checkIn?.isCheckedIn && booking.checkIn.checkedInAt ? booking.checkIn : null;
   let legacyMatched = false;
-  const sessions = bookingSessions(booking).map(session => {
+  const sessions = bookingSessions(booking, tz).map(session => {
     const record = records.find(row => row.sessionId === session.sessionId);
     const phase = now < new Date(session.startsAt) ? "UPCOMING" : now >= new Date(session.endsAt) ? "ENDED" : "ONGOING";
     const legacyApplies = legacy && new Date(legacy.checkedInAt) >= new Date(session.startsAt) && new Date(legacy.checkedInAt) < new Date(session.endsAt);
@@ -85,7 +149,8 @@ function attendanceFor(booking, records = [], now = new Date()) {
       : rawStatus;
     return { ...session, phase, status, revision: record?.revision || 0,
       audit: record?.audit || (legacyApplies ? [{ status: "ATTENDED", actor: legacy.checkedInBy, at: legacy.checkedInAt, method: legacy.method || "MANUAL", reason: "Previous check-in matched to this session" }] : []),
-      canMarkAttended: eligible && phase !== "UPCOMING" && status !== "ATTENDED",
+      canMarkAttended: isManual && eligible && phase !== "UPCOMING" && status !== "ATTENDED",
+      canScanCheckIn: !isManual && eligible && phase === "ONGOING" && status !== "ATTENDED",
       canMarkNoShow: eligible && phase === "ENDED" && status !== "NO_SHOW",
       canUndoCheckIn: eligible && phase === "ONGOING" && status === "ATTENDED",
     };
@@ -93,26 +158,35 @@ function attendanceFor(booking, records = [], now = new Date()) {
   const summary = { attended: 0, noShow: 0, unconfirmed: 0, awaiting: 0, upcoming: 0, total: sessions.length };
   const keys = { ATTENDED: "attended", NO_SHOW: "noShow", UNCONFIRMED: "unconfirmed", AWAITING_CHECK_IN: "awaiting", UPCOMING: "upcoming" };
   sessions.forEach(session => summary[keys[session.status]]++);
-  return { sessions, summary, legacyUnassigned: !!legacy && !legacyMatched, timeZone: TIME_ZONE, eligible };
+  const manualPayment = manualPaymentFor(booking, { includeAmounts: Boolean(options?.includePaymentAmounts) });
+  return { sessions, summary, legacyUnassigned: !!legacy && !legacyMatched, timeZone: tz, eligible, requiresTicketScan: !isManual, ...(manualPayment ? { manualPayment } : {}) };
 }
 function fail(status, message) { const error = new Error(message); error.status = status; throw error; }
 async function loadBooking(eventCenterId, bookingId) {
   const mongoose = require("mongoose");
+  const venue = await require("../models/client/eventCenter.schema").findById(eventCenterId).lean();
   if (mongoose.Types.ObjectId.isValid(bookingId)) {
     const booking = await require("../models/client/eventCenterBooking.schema").findOne({ _id: bookingId, eventCenter: eventCenterId }).lean();
-    if (booking) return booking;
+    if (booking) {
+      return venue && !booking.bookingTimeZone
+        ? { ...booking, bookingTimeZone: resolveTimeZone(booking, resolveTimeZone(venue)) }
+        : booking;
+    }
   }
-  const venue = await require("../models/client/eventCenter.schema").findById(eventCenterId).lean();
   if (!venue) fail(404, "Venue not found.");
   const booking = (await require("./manualBookingRead.service").getManualBookings([venue])).find(item => item.bookingId === bookingId);
   if (!booking) fail(404, "Booking not found for this venue.");
-  return booking;
+  return booking.bookingTimeZone ? booking : { ...booking, bookingTimeZone: resolveTimeZone(venue) };
 }
 async function saveAttendance({ eventCenterId, bookingId, sessionId, status, expectedRevision, reason, proofVerified, actor, method = "MANUAL", booking, now = new Date() }) {
   const Attendance = require("../models/client/bookingAttendance.schema");
   if (!["ATTENDED", "NO_SHOW", "UNCHECKED_IN"].includes(status)) fail(400, "Choose attended, no-show, or undo check-in.");
   if (!Number.isInteger(expectedRevision) || expectedRevision < 0) fail(400, "Refresh attendance before saving.");
   booking ||= await loadBooking(eventCenterId, bookingId);
+  const isManual = isManualBooking(booking, bookingId);
+  if (status === "ATTENDED" && !isManual && method !== "QR") {
+    fail(403, "Platform bookings cannot be checked in manually. Scan the guest's ticket QR code to check in.");
+  }
   const records = await Attendance.find({ eventCenter: eventCenterId, bookingId }).lean();
   const attendance = attendanceFor(booking, records, now);
   if (!attendance.eligible) fail(400, "Attendance cannot be changed for this booking status.");
@@ -120,9 +194,12 @@ async function saveAttendance({ eventCenterId, bookingId, sessionId, status, exp
   if (!session) fail(409, "The booking dates changed. Refresh and select a current session.");
   if (session.revision !== expectedRevision) fail(409, "Attendance was changed by someone else. Refresh and try again.");
   if (session.status === status) fail(409, "This session already has that attendance status.");
+  const canAttendSession = isManual
+    ? session.canMarkAttended
+    : method === "QR" && attendance.eligible && session.phase === "ONGOING" && session.status !== "ATTENDED";
   if (
     status === "ATTENDED"
-      ? !session.canMarkAttended
+      ? !canAttendSession
       : status === "UNCHECKED_IN"
         ? !session.canUndoCheckIn
         : !session.canMarkNoShow
@@ -191,6 +268,15 @@ async function saveAttendance({ eventCenterId, bookingId, sessionId, status, exp
           reason: note || undefined,
           totalPrice: booking.totalPrice,
         }).catch(() => {});
+        if (
+          mongoose.Types.ObjectId.isValid(bookingId) &&
+          booking.bookingType !== "MANUAL" &&
+          !String(bookingId).startsWith("manual-")
+        ) {
+          require("./venuePayout.service")
+            .markVenuePayoutCheckedIn(bookingId, new Date())
+            .catch(() => {});
+        }
       }
       if (typeof recordVenueActivity === "function") {
         await recordVenueActivity({
@@ -209,6 +295,80 @@ async function saveAttendance({ eventCenterId, bookingId, sessionId, status, exp
           reason: note,
           metadata: { sessionId, method, status },
         }).catch(() => {});
+      }
+      if (booking.bookingType === "MANUAL" || String(bookingId).startsWith("manual-")) {
+        const bookingEmailSvc = require("./manualBookingEmail.service");
+        let clientEmail = String(booking.guestDetails?.email || booking.guestEmail || "").trim();
+        let clientName = booking.guestName || booking.guestDetails?.fullName || "Guest";
+        if (!bookingEmailSvc.isValidEmail(clientEmail)) {
+          const opDoc = await require("../models/client/bookingOperations.schema")
+            .findById(`${eventCenterId}:${bookingId}`)
+            .select("bookingSnapshot")
+            .lean()
+            .catch(() => null);
+          clientEmail = String(opDoc?.bookingSnapshot?.guestDetails?.email || "").trim();
+          if (clientName === "Guest" && opDoc?.bookingSnapshot?.guestName) {
+            clientName = opDoc.bookingSnapshot.guestName;
+          }
+        }
+        if (bookingEmailSvc.isValidEmail(clientEmail)) {
+          const venueDoc = booking.eventCenter?.venueName
+            ? booking.eventCenter
+            : await require("../models/client/eventCenter.schema")
+                .findById(eventCenterId)
+                .select("venueName location")
+                .lean()
+                .catch(() => null);
+          const venueName = venueDoc?.venueName || "Venue";
+          const sessionTimeText =
+            bookingEmailSvc.formatSchedule([session], booking.bookingUnit || "day")[0] ||
+            session.date;
+          let emailSpec;
+          if (status === "ATTENDED") {
+            emailSpec = {
+              subject: `Checked in — ${venueName}`,
+              heading: "Check-In Recorded",
+              intro: `Your check-in at ${venueName} has been recorded.`,
+              details: [
+                { label: "Booking reference", value: String(bookingId) },
+                { label: "Session", value: sessionTimeText },
+                { label: "Checked in at", value: new Date(now).toUTCString() },
+              ],
+            };
+          } else if (status === "NO_SHOW") {
+            emailSpec = {
+              subject: `Session marked as no-show — ${venueName}`,
+              heading: "Session Marked as No-Show",
+              intro: `A booking session at ${venueName} was marked as no-show.`,
+              details: [
+                { label: "Booking reference", value: String(bookingId) },
+                { label: "Session", value: sessionTimeText },
+                ...(note ? [{ label: "Reason", value: note }] : []),
+              ],
+            };
+          } else {
+            emailSpec = {
+              subject: `Check-in status updated — ${venueName}`,
+              heading: "Check-In Reverted",
+              intro: `The check-in status for your booking session at ${venueName} was updated back to unchecked in.`,
+              details: [
+                { label: "Booking reference", value: String(bookingId) },
+                { label: "Session", value: sessionTimeText },
+                ...(note ? [{ label: "Reason", value: note }] : []),
+              ],
+            };
+          }
+          await bookingEmailSvc
+            .queueManualBookingEmail({
+              key: `manual-email:att:${eventCenterId}:${bookingId}:${sessionId}:${expectedRevision + 1}`,
+              email: clientEmail,
+              name: clientName,
+              venue: venueDoc || { venueName },
+              bookingId: String(bookingId),
+              ...emailSpec,
+            })
+            .catch(() => {});
+        }
       }
     }
   }

@@ -8,6 +8,12 @@ const CoOrganiserInvitation = require("../../models/client/coOrganiserInvitation
 const User = require("../../models/client/user.schema");
 const { dispatchNotification, NOTIFICATION_TYPES } = require("../../services/notification");
 const mongoose = require("mongoose");
+const {
+  buildListingTeamRoleMap,
+  buildBatchListingTeamRoleMaps,
+  scrubUserRef,
+  attachSenderMeta,
+} = require("../../services/messageAttribution.service");
 
 // Helper function to check if a user is an authorized representative (Owner, Co-Organiser, or Staff with CUSTOMER_CARE permission)
 const checkCustomerCareAccess = async (userId, listingId, listingType) => {
@@ -273,13 +279,19 @@ const sendMessage = async (req, res) => {
       const snippet = content.length > 80 ? `${content.substring(0, 80)}...` : content;
 
       const targetRole = isSenderRepresentative ? "user" : "organiser";
+      const listingName =
+        context?.title ||
+        context?.venueName ||
+        (finalContextType === "EventCenter" ? "Event center" : "Event");
 
       await dispatchNotification({
         recipient: receiverId,
         sender: senderId,
         type: NOTIFICATION_TYPES.MESSAGE_RECEIVED,
         targetRole,
-        title: `Message from ${senderName}`,
+        title: isSenderRepresentative
+          ? `Message from ${listingName}`
+          : `Message from ${senderName}`,
         message: snippet,
         referenceId: conversation._id,
         referenceType: "Conversation",
@@ -302,10 +314,29 @@ const sendMessage = async (req, res) => {
       .populate("receiver", "firstName surname preferredFirstName profilePicture")
       .lean();
 
+    const teamRoleMap = await buildListingTeamRoleMap(
+      finalContextId,
+      finalContextType,
+      organiserId,
+    );
+    const participantIds = new Set(
+      (conversation.participants || []).map((p) => String(p)),
+    );
+    const enrichedMessage = attachSenderMeta(
+      populatedMessage || savedMessage.toObject(),
+      teamRoleMap,
+      participantIds,
+      {
+        isSupport: false,
+        redactPersonalIdentity: !isSenderRepresentative,
+        viewerId: senderId,
+      },
+    );
+
     res.status(201).json({
       success: true,
       message: "Message sent successfully",
-      data: populatedMessage || savedMessage,
+      data: enrichedMessage,
     });
   } catch (err) {
     console.error("[SEND MESSAGE ERROR]", err);
@@ -358,6 +389,10 @@ const getConversations = async (req, res) => {
       .populate({
         path: "lastMessage",
         select: "content createdAt sender read",
+        populate: {
+          path: "sender",
+          select: "firstName surname preferredFirstName profilePicture",
+        },
       })
       .populate({
         path: "contextId",
@@ -389,7 +424,41 @@ const getConversations = async (req, res) => {
     // Apply pagination after filtering
     const total = filteredConversations.length;
     const skip = (page - 1) * limit;
-    const paginatedConversations = filteredConversations.slice(skip, skip + limit);
+    const pageSlice = filteredConversations.slice(skip, skip + limit);
+
+    const roleMaps = await buildBatchListingTeamRoleMaps(
+      pageSlice.map((conv) => ({
+        listingId: conv.contextId?._id || conv.contextId,
+        ownerId: conv.contextId?.createdBy,
+      })),
+    );
+
+    const redactForGuest = role === "user";
+    const paginatedConversations = pageSlice.map((conv) => {
+      const lid = String(conv.contextId?._id || conv.contextId || "");
+      const roleMap = roleMaps.get(lid) || new Map();
+      const participantIds = new Set(
+        (conv.participants || []).map((p) => String(p?._id || p)),
+      );
+      const isViewerTeam =
+        !redactForGuest &&
+        (roleMap.has(String(userId)) || allOrganiserListingIds.includes(lid));
+      const redact = !isViewerTeam;
+
+      return {
+        ...conv,
+        participants: redact
+          ? (conv.participants || []).map((p) => scrubUserRef(p, userId))
+          : conv.participants,
+        lastMessage: conv.lastMessage
+          ? attachSenderMeta(conv.lastMessage, roleMap, participantIds, {
+              isSupport: false,
+              redactPersonalIdentity: redact,
+              viewerId: userId,
+            })
+          : conv.lastMessage,
+      };
+    });
 
     res.json({
       success: true,
@@ -492,10 +561,32 @@ const getMessages = async (req, res) => {
     conversation.unreadCount = unreadMap;
     await conversation.save();
 
+    const teamRoleMap = isSupportConversation
+      ? new Map()
+      : await buildListingTeamRoleMap(
+          conversation.contextId,
+          conversation.contextType,
+          contextListing?.createdBy,
+        );
+    const participantIds = new Set(
+      (conversation.participants || []).map((p) => String(p)),
+    );
+    const redactPersonalIdentity =
+      !isReaderRepresentative && !isSupportConversation;
+    const enrichedMessages = messages
+      .reverse()
+      .map((m) =>
+        attachSenderMeta(m, teamRoleMap, participantIds, {
+          isSupport: isSupportConversation,
+          redactPersonalIdentity,
+          viewerId: userId,
+        }),
+      );
+
     res.json({
       success: true,
       message: "Messages fetched successfully",
-      data: messages.reverse(), // Return in chronological order
+      data: enrichedMessages, // Return in chronological order
       pagination: { total, page, limit, pages: Math.ceil(total / limit) },
     });
   } catch (err) {

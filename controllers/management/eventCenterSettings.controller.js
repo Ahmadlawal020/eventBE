@@ -35,6 +35,10 @@ const SECTION_FIELDS = {
     "minimumBasePrice",
     "minimumBasePrices",
   ],
+  escrow: [
+    "releaseAfterCheckInHours",
+    "noShowFallbackHours",
+  ],
 };
 
 const serialise = (settings) => {

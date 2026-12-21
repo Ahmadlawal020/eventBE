@@ -109,6 +109,28 @@ const userSchema = new mongoose.Schema(
       type: String,
       default: null,
     },
+    merchantRefreshToken: {
+      type: String,
+      default: null,
+      select: false,
+    },
+    merchantProfile: {
+      businessName: { type: String, trim: true, default: "" },
+      outletAddress: { type: String, trim: true, default: "" },
+      merchantCode: {
+        type: String,
+        unique: true,
+        sparse: true,
+        uppercase: true,
+        trim: true,
+      },
+      status: {
+        type: String,
+        enum: ["ACTIVE", "SUSPENDED"],
+        default: "ACTIVE",
+      },
+      activatedAt: { type: Date, default: null },
+    },
     // Additional fields for better user management
     isEmailVerified: {
       type: Boolean,
@@ -282,4 +304,5 @@ userSchema.virtual("staffedEventCenters", {
   foreignField: "staff",
 });
 
+userSchema.index({ roles: 1, "merchantProfile.status": 1 });
 module.exports = mongoose.model("User", userSchema);

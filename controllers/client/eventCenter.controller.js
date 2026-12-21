@@ -10,6 +10,12 @@ const {
   ownerMeetsPublishingRequirements,
   validateVenuePayload,
 } = require("../../services/eventCenterSettings.service");
+const {
+  DEFAULT_TIME_ZONE,
+  hasLocationCountry,
+  isValidTimeZone,
+  resolveTimeZoneFromLocation,
+} = require("../../services/locationTimeZone");
 
 // ===================== CREATE EVENT CENTER =====================
 const createEventCenter = async (req, res) => {
@@ -64,17 +70,34 @@ const createEventCenter = async (req, res) => {
         : "ACTION_REQUIRED"
       : "IN_PROGRESS";
 
-    const newCenter = new EventCenter({
-      ...fields,
-      bookingSettings: effectiveBookingSettings,
-      basePrice: normalizedBasePrice,
-      ...(normalizedWeekendPrice ? { weekendPrice: normalizedWeekendPrice } : {}),
-      status: computedStatus,
-      createdBy: req.user.id,
-    });
+    if (fields.timeZone !== undefined && !isValidTimeZone(fields.timeZone)) {
+      return res.status(400).json({
+        success: false,
+        message: "Choose a valid IANA timezone.",
+      });
+    }
+    const effectiveTimeZone = hasLocationCountry(fields.location)
+      ? resolveTimeZoneFromLocation(fields.location)
+      : isValidTimeZone(fields.timeZone)
+        ? fields.timeZone.trim()
+        : DEFAULT_TIME_ZONE;
+
+    const centerId = new mongoose.Types.ObjectId();
 
     const savedCenter = await mongoose.connection.transaction(async session => {
-      await require("../../services/venueMedia.service").attachVenueMedia(fields.images, null, newCenter._id, req.user.id, session);
+      // Construct inside the transaction callback so Mongoose keeps isNew: true
+      // if MongoDB retries the transaction after a transient error.
+      const newCenter = new EventCenter({
+        _id: centerId,
+        ...fields,
+        timeZone: effectiveTimeZone,
+        bookingSettings: effectiveBookingSettings,
+        basePrice: normalizedBasePrice,
+        ...(normalizedWeekendPrice ? { weekendPrice: normalizedWeekendPrice } : {}),
+        status: computedStatus,
+        createdBy: req.user.id,
+      });
+      await require("../../services/venueMedia.service").attachVenueMedia(fields.images, null, centerId, req.user.id, session);
       if ((fields.availability?.unavailableDates || []).length || (fields.availability?.unavailableSlots || []).length) throw Object.assign(new Error("Save the venue draft before adding bookings."), { status: 400 });
       const created = await newCenter.save({ session });
       const { recordVenueActivity } = require("../../services/recordAudit.service");
@@ -239,13 +262,25 @@ const getEventCenterRemovalEligibility = async (req, res) => {
 
 const deleteEventCenter = async (req, res) => {
   try {
-    await require("../../services/venueLifecycle.service").archiveVenue(
+    const result = await require("../../services/venueLifecycle.service").removeVenue(
       req.params.id,
       req.user.id,
       { reasons: req.body?.reasons },
     );
+    if (result?.deleted) {
+      res.json({
+        success: true,
+        deleted: true,
+        message: "Draft event center deleted permanently.",
+      });
+      if (result.mediaCleanupQueued > 0 && process.env.NODE_ENV !== "test") {
+        require("../../services/eventMedia.service").cleanupEventMedia().catch(() => {});
+      }
+      return;
+    }
     res.json({
       success: true,
+      archived: true,
       message: "Venue removed. Booking and financial records have been retained for compliance and disputes.",
     });
   } catch (error) {
@@ -285,6 +320,15 @@ const updateEventCenter = async (req, res) => {
 
     const editablePayload = require("../../services/venueEditableFields.service").venueEditablePayload(req.body);
     if (prevCenter.archivedAt) return res.status(409).json({ message: "Archived venues cannot be edited." });
+    if (
+      (editablePayload.status === "IN_PROGRESS" || req.body?.isDraft === true) &&
+      prevCenter.status !== "IN_PROGRESS"
+    ) {
+      return res.status(409).json({
+        success: false,
+        message: "Published event centers cannot return to draft. Unlist the venue instead.",
+      });
+    }
 
     // Permission check: co-organisers need MANAGE_LISTING, staff need MANAGE_CALENDAR (or ALL_ACCESS)
     const isOwner = prevCenter.createdBy?.toString() === req.user.id;
@@ -373,6 +417,30 @@ const updateEventCenter = async (req, res) => {
     delete updatePayload.updatedAt;
     delete updatePayload.__v;
     delete updatePayload.priceHistory;
+    if (updatePayload.timeZone !== undefined && !isValidTimeZone(updatePayload.timeZone)) {
+      return res.status(400).json({
+        success: false,
+        message: "Choose a valid IANA timezone.",
+      });
+    }
+    if (updatePayload.location) {
+      const prevLoc = prevCenter.location?.toObject
+        ? prevCenter.location.toObject()
+        : prevCenter.location || {};
+      const mergedLocation = {
+        ...prevLoc,
+        ...updatePayload.location,
+        coordinates: {
+          ...(prevLoc.coordinates || {}),
+          ...(updatePayload.location.coordinates || {}),
+        },
+      };
+      if (hasLocationCountry(mergedLocation)) {
+        updatePayload.timeZone = resolveTimeZoneFromLocation(mergedLocation);
+      }
+    } else if (!prevCenter.timeZone && !updatePayload.timeZone && hasLocationCountry(prevCenter.location)) {
+      updatePayload.timeZone = resolveTimeZoneFromLocation(prevCenter.location);
+    }
     if (Object.prototype.hasOwnProperty.call(updatePayload, "cancellationPolicy")) {
       updatePayload.cancellationPolicy = require("../../services/venuePolicyUpdate.service").mergePolicyUpdate(prevCenter, updatePayload.cancellationPolicy, expectedUpdatedAt);
     }
@@ -496,18 +564,64 @@ const updateEventCenter = async (req, res) => {
         ...(updatePayload.availability.unavailableSlots || []),
       ];
       const errors = [];
+      const entryDurationMinutes = (entry) => {
+        if (entry?.startTime && entry?.endTime) {
+          const toMin = (t, isEnd) => {
+            if (isEnd && (t === "00:00" || t === "24:00")) return 1440;
+            const [h = 0, m = 0] = String(t).split(":").map(Number);
+            return h * 60 + m;
+          };
+          return Math.max(0, toMin(entry.endTime, true) - toMin(entry.startTime, false));
+        }
+        return entry?.startTime ? 60 : 1440;
+      };
+      const prevManualDuration = new Map();
+      const prevManualPrice = new Map();
+      for (const entry of [
+        ...(prevCenter.availability?.unavailableDates || []),
+        ...(prevCenter.availability?.unavailableSlots || []),
+      ]) {
+        if (entry?.type === "MANUAL" && entry.bookingId) {
+          const bid = String(entry.bookingId);
+          prevManualDuration.set(bid, (prevManualDuration.get(bid) || 0) + entryDurationMinutes(entry));
+          if (!prevManualPrice.has(bid) && entry.totalPrice != null) {
+            prevManualPrice.set(bid, entry.totalPrice);
+          }
+        }
+      }
+      const nextManualDuration = new Map();
+      for (const entry of newDates) {
+        if (entry?.type === "MANUAL" && entry.bookingId) {
+          const bid = String(entry.bookingId);
+          nextManualDuration.set(bid, (nextManualDuration.get(bid) || 0) + entryDurationMinutes(entry));
+        }
+      }
       const manualIds = [...new Set(newDates.filter(entry => entry?.type === "MANUAL" && entry.bookingId).map(entry => String(entry.bookingId)))];
       const ledgers = manualIds.length ? await require("../../models/client/bookingOperations.schema").find({ eventCenter: id, bookingId: { $in: manualIds } }).lean() : [];
       // Recorded collections can only change through the finance-authorized ledger API.
       for (const entry of newDates) {
         if (entry?.type !== "MANUAL") continue;
-        const ledger = ledgers.find(record => record.bookingId === String(entry.bookingId));
+        const bid = String(entry.bookingId);
+        const ledger = ledgers.find(record => record.bookingId === bid);
         if (!ledger) continue;
+        const isShrinking = (prevManualDuration.get(bid) || 0) > (nextManualDuration.get(bid) || 0);
         const summary = require("../../services/bookingOperations.service").paymentSummary({ totalPrice: { amount: entry.totalPrice } }, ledger);
-        if (!ledger.rescheduleAdjustment && summary.totalMinor < summary.paidMinor) errors.push("The agreed price cannot be lower than recorded payments. Record a refund first.");
+        const targetMinor = Math.round(Number(entry.totalPrice || 0) * 100);
+        const balanceMinor = Math.max(0, targetMinor - summary.paidMinor);
+        const prevAgreed = ledger.agreedPrice?.amount ?? prevManualPrice.get(bid);
+        if (!ledger.rescheduleAdjustment && !isShrinking && targetMinor < summary.paidMinor && (!ledger.partialCancellationAdjustment || entry.totalPrice < prevAgreed)) errors.push("The agreed price cannot be lower than recorded payments. Record a refund first.");
         entry.depositAmount = summary.paidMinor / 100;
-        entry.paymentStatus = summary.balanceMinor === 0 ? "paid" : summary.paidMinor > 0 ? "partially_paid" : "pending";
+        entry.paymentStatus = balanceMinor === 0 ? "paid" : summary.paidMinor > 0 ? "partially_paid" : "pending";
       }
+
+      const venueTz = require("../../services/locationTimeZone").resolveVenueTimeZone(prevCenter);
+      const attendanceSvc = require("../../services/bookingAttendance.service");
+      const toDateKey = (val) => {
+        if (typeof attendanceSvc?.dayOf === "function") return attendanceSvc.dayOf(val, venueTz);
+        return typeof val === "string" && /^\d{4}-\d{2}-\d{2}/.test(val)
+          ? val.slice(0, 10)
+          : new Date(val).toISOString().slice(0, 10);
+      };
 
       for (let i = 0; i < newDates.length; i++) {
         const entry = newDates[i];
@@ -547,13 +661,6 @@ const updateEventCenter = async (req, res) => {
           errors.push(`Entry ${i + 1}: a valid time range is required`);
           continue;
         }
-        const toDateKey = (val) => {
-          const attendanceSvc = require("../../services/bookingAttendance.service");
-          if (typeof attendanceSvc.dayOf === "function") return attendanceSvc.dayOf(val);
-          return typeof val === "string" && /^\d{4}-\d{2}-\d{2}/.test(val)
-            ? val.slice(0, 10)
-            : new Date(val).toISOString().slice(0, 10);
-        };
         const entryDateKey = toDateKey(entry.date);
         const hasConflict = existingBooked.some((booked) => {
           const bookedDateKey = toDateKey(booked.date);
@@ -578,7 +685,7 @@ const updateEventCenter = async (req, res) => {
         if (Number.isNaN(new Date(a.date).getTime()) || Number.isNaN(new Date(b.date).getTime())) continue;
         if (a.type === "BOOKED" && b.type === "BOOKED") continue;
         if (a.bookingId && a.bookingId === b.bookingId) continue;
-        if (new Date(a.date).toISOString().slice(0, 10) !== new Date(b.date).toISOString().slice(0, 10)) continue;
+        if (toDateKey(a.date) !== toDateKey(b.date)) continue;
         if (!a.startTime || !b.startTime || (a.startTime < (b.endTime === "00:00" ? "24:00" : b.endTime) && b.startTime < (a.endTime === "00:00" ? "24:00" : a.endTime))) {
           errors.push("A selected date or time overlaps another booking or blocked period.");
         }
@@ -594,9 +701,13 @@ const updateEventCenter = async (req, res) => {
 
     // ===== Availability atomic update =====
     if (updatePayload.availability) {
+      const prevAvail =
+        prevCenter.availability && typeof prevCenter.availability.toObject === "function"
+          ? prevCenter.availability.toObject()
+          : prevCenter.availability || {};
       const avail = updatePayload.availability;
       updatePayload.availability = {
-        ...prevCenter.availability,
+        ...prevAvail,
         ...avail,
       };
     }
@@ -679,7 +790,11 @@ const updateEventCenter = async (req, res) => {
       updatePayload.status = canAutoPublish ? "LISTED" : "ACTION_REQUIRED";
     }
 
-    const updatedCenter = await require("../../services/venueCalendarMutation.service").commitVenueUpdate(id, updatePayload, prevCenter.updatedAt, req.user.id, { scheduleOverrideToken: req.body.scheduleOverrideToken, reason: typeof req.body.calendarChangeReason === "string" ? req.body.calendarChangeReason.trim().slice(0, 1000) : undefined });
+    const updatedCenter = await require("../../services/venueCalendarMutation.service").commitVenueUpdate(id, updatePayload, prevCenter.updatedAt, req.user.id, {
+      scheduleOverrideToken: req.body.scheduleOverrideToken,
+      clearPartialBlockedSlots: req.body.clearPartialBlockedSlots,
+      reason: typeof req.body.calendarChangeReason === "string" ? req.body.calendarChangeReason.trim().slice(0, 1000) : undefined,
+    });
     if (!updatedCenter && updatePayload.availability) return res.status(409).json({ success: false, message: "The calendar changed while saving. Refresh and try again." });
 
     if (!updatedCenter) return res.status(409).json({ success: false, message: "A moderator must restore this listing before its status can change." });
@@ -790,6 +905,26 @@ const getPersonalEventCenterListings = async (req, res) => {
   }
 };
 
+// ===================== PRICING UNIT SWITCH PREVIEW =====================
+const getPricingUnitSwitchPreview = async (req, res) => {
+  try {
+    const data = await require("../../services/venuePricingUnitSwitch.service").previewPricingUnitSwitch(
+      req.params.id,
+      req.query.targetUnit,
+      req.user.id,
+    );
+    return res.json({ success: true, data });
+  } catch (error) {
+    return res.status(error.status || error.statusCode || 500).json({
+      success: false,
+      message:
+        error.status || error.statusCode
+          ? error.message
+          : "Could not preview pricing unit switch.",
+    });
+  }
+};
+
 // ===================== SYNC EVENT CENTERS ON VERIFICATION =====================
 const syncUserEventCenters = async (userId, { throwOnError = false } = {}) => {
   try {
@@ -822,6 +957,7 @@ module.exports = {
   getMyDraftEventCenters,
   updateEventCenter,
   getEventCenterRemovalEligibility,
+  getPricingUnitSwitchPreview,
   deleteEventCenter,
   deleteEventCenterImage,
   reorderEventCenterImages,

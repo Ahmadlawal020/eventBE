@@ -65,10 +65,11 @@ async function runNotificationChecks() {
     }
   }
   await upcoming2h.commit();
-  const review = await page("review-reminders", Booking, { status: "PENDING_REVIEW", reviewDeadline: { $gt: now, $lte: new Date(+now + 6 * 3600000) } }, "organiser eventCenter reviewDeadline", ["eventCenter", "coOrganisers"]);
+  const review = await page("review-reminders", Booking, { status: "PENDING_REVIEW", reviewDeadline: { $gt: now, $lte: new Date(+now + 6 * 3600000) } }, "organiser eventCenter reviewDeadline bookingTimeZone venueSnapshot.timeZone venueSnapshot.location", ["eventCenter", "coOrganisers timeZone location"]);
   for (const booking of review.rows) {
+    const venueTz = require("./locationTimeZone").resolveVenueTimeZone(booking.eventCenter || booking);
     const deadlineText = new Intl.DateTimeFormat("en-GB", {
-      timeZone: process.env.BOOKING_TIME_ZONE || "Africa/Lagos",
+      timeZone: venueTz,
       day: "numeric",
       month: "short",
       year: "numeric",

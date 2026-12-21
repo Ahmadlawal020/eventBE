@@ -8,6 +8,7 @@ const {
   getMyDraftEventCenters,
   updateEventCenter,
   getEventCenterRemovalEligibility,
+  getPricingUnitSwitchPreview,
   deleteEventCenter,
   getMyEventCenters,
   getPersonalEventCenterListings,
@@ -41,8 +42,15 @@ router.patch("/:id/images/reorder", verifyJWT, reorderEventCenterImages);
 router.patch("/:id/images/delete", verifyJWT, deleteEventCenterImage);
 
 router.patch("/:id", verifyJWT, require("../../middleware/protectModerationFields"), updateEventCenter);
+router.get("/:id/pricing-unit-switch-preview", verifyJWT, getPricingUnitSwitchPreview);
 router.get("/:id/removal-eligibility", verifyJWT, getEventCenterRemovalEligibility);
 router.delete("/:id", verifyJWT, deleteEventCenter);
+
+const manualBookingCrud = require("../../controllers/client/manualBookingCrud.controller");
+router.post("/:id/manual-bookings", verifyJWT, manualBookingCrud.create);
+router.patch("/:id/manual-bookings/:bookingId", verifyJWT, manualBookingCrud.update);
+router.post("/:id/manual-bookings/:bookingId/cancel", verifyJWT, manualBookingCrud.cancel);
+router.delete("/:id/manual-bookings/:bookingId", verifyJWT, manualBookingCrud.cancel);
 
 // ====================
 // PUBLIC ROUTES

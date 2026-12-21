@@ -1,6 +1,8 @@
 const EventCenterBooking = require("../../models/client/eventCenterBooking.schema");
 const VenueRescheduleCheckout = require("../../models/client/venueRescheduleCheckout.schema");
 const BookingHistory = require("../../models/client/bookingHistory.schema");
+const BookingOperations = require("../../models/client/bookingOperations.schema");
+const { paymentSummary } = require("../../services/bookingOperations.service");
 const User = require("../../models/client/user.schema");
 const EventCenter = require("../../models/client/eventCenter.schema");
 
@@ -15,7 +17,7 @@ const positiveInt = (value, fallback, max) => {
 
 const getReschedules = async (req, res) => {
   try {
-    const tab = ["requests", "checkouts", "history"].includes(req.query.tab)
+    const tab = ["requests", "checkouts", "adjustments", "history"].includes(req.query.tab)
       ? req.query.tab
       : "requests";
     const status = typeof req.query.status === "string" ? req.query.status.trim() : "";
@@ -48,6 +50,7 @@ const getReschedules = async (req, res) => {
       activeCheckouts,
       paymentAttention,
       completedReschedules,
+      manualAdjustmentsPending,
     ] = await Promise.all([
       EventCenterBooking.countDocuments({ "rescheduleRequest.status": "PENDING" }),
       EventCenterBooking.countDocuments({ "rescheduleRequest.status": { $exists: true, $ne: null } }),
@@ -59,7 +62,12 @@ const getReschedules = async (req, res) => {
           { "refund.state": "NEEDS_ATTENTION" },
         ],
       }),
-      BookingHistory.countDocuments({ action: "RESCHEDULED" }),
+      BookingHistory.countDocuments({ action: "RESCHEDULED", bookingType: "PLATFORM" }),
+      BookingOperations.countDocuments({
+        rescheduleAdjustment: true,
+        bookingId: { $not: /^manual-/ },
+        "refunds.status": { $in: ["APPROVED", "SENT"] },
+      }),
     ]);
 
     const metrics = {
@@ -68,6 +76,7 @@ const getReschedules = async (req, res) => {
       activeCheckouts,
       paymentAttention,
       completedReschedules,
+      manualAdjustmentsPending,
     };
 
     if (tab === "requests") {
@@ -162,11 +171,111 @@ const getReschedules = async (req, res) => {
       });
     }
 
-    // tab === "history"
-    const filter = { action: "RESCHEDULED" };
-    if (["PLATFORM", "MANUAL"].includes(status)) {
-      filter.bookingType = status;
+    if (tab === "adjustments") {
+      // Strictly platform-bought venue bookings only — never expose organiser manual-* bookings or privateNotes.
+      const opsRecords = await BookingOperations.find({
+        rescheduleAdjustment: true,
+        bookingId: { $not: /^manual-/ },
+      })
+        .select("-privateNotes")
+        .populate("eventCenter", "venueName")
+        .populate("customerId", "firstName surname email")
+        .sort({ updatedAt: -1 })
+        .lean();
+
+      const validIds = opsRecords
+        .map((r) => r.bookingId)
+        .filter((bid) => require("mongoose").isValidObjectId(bid));
+      const platformBookings = validIds.length
+        ? await EventCenterBooking.find({ _id: { $in: validIds } })
+            .select("ticketNumber status paymentStatus selectedDates bookingUnit totalPrice rescheduledPrice buyer guestDetails organiser eventCenter depositAmount platformFeeAmount subtotalPrice")
+            .populate("buyer", "firstName surname email")
+            .populate("organiser", "firstName surname email")
+            .lean()
+        : [];
+      const bookingMap = new Map(platformBookings.map((b) => [String(b._id), b]));
+
+      let rows = opsRecords
+        .map((record) => {
+          const booking = bookingMap.get(String(record.bookingId));
+          if (!booking) return null;
+          const summary = paymentSummary(booking, record);
+          const buyerName = [booking.buyer?.firstName, booking.buyer?.surname]
+            .filter(Boolean)
+            .join(" ")
+            .trim();
+          return {
+            _id: record._id,
+            bookingId: String(booking._id),
+            ticketNumber: booking.ticketNumber || String(booking._id),
+            bookingStatus: booking.status,
+            eventCenter: record.eventCenter || null,
+            buyer: booking.buyer || record.customerId || null,
+            organiser: booking.organiser || null,
+            guestName: booking.guestDetails?.fullName || buyerName || "Guest",
+            guestEmail: booking.guestDetails?.email || booking.buyer?.email || "",
+            summary: {
+              currency: summary.currency,
+              totalMinor: summary.totalMinor,
+              paidMinor: summary.paidMinor,
+              balanceMinor: summary.balanceMinor,
+              refundDueMinor: summary.refundDueMinor,
+            },
+            refundAccount: record.refundAccount
+              ? {
+                  accountName: record.refundAccount.accountName || "",
+                  accountNumber: record.refundAccount.accountNumber || "",
+                  bankCode: record.refundAccount.bankCode || "",
+                  bankName: record.refundAccount.bankName || "",
+                }
+              : null,
+            refunds: (record.refunds || []).map((f) => ({
+              id: f.id,
+              amountMinor: f.amountMinor,
+              reason: f.reason || "",
+              status: f.status,
+              sentAt: f.sentAt || null,
+              confirmedAt: f.confirmedAt || null,
+              hasReceipt: Boolean(f.receipt?.uploadedAt),
+              settlementMethod: f.settlement?.method || null,
+            })),
+            paymentsCount: (record.payments || []).filter((p) =>
+              ["PAYMENT", "REFUND"].includes(p.kind),
+            ).length,
+            updatedAt: record.updatedAt || null,
+          };
+        })
+        .filter(Boolean);
+
+      if (expr) {
+        rows = rows.filter((r) =>
+          [
+            r.ticketNumber,
+            r.bookingId,
+            r.guestName,
+            r.guestEmail,
+            r.eventCenter?.venueName,
+            r.organiser?.email,
+            r.buyer?.email,
+          ].some((value) => value && expr.test(String(value))),
+        );
+      }
+
+      const total = rows.length;
+      const items = rows.slice(skip, skip + limit);
+      return res.json({
+        success: true,
+        data: {
+          tab,
+          items,
+          metrics,
+          pagination: { total, page, limit, pages: Math.max(1, Math.ceil(total / limit)) },
+        },
+      });
     }
+
+    // tab === "history" — exclude organiser manual/off-platform bookings
+    const filter = { action: "RESCHEDULED", bookingType: "PLATFORM" };
     if (expr) {
       filter.$or = [
         { bookingId: expr },

@@ -1,6 +1,7 @@
 const Event = require("../../models/client/event.schema");
 const Ticket = require("../../models/client/eventTicketType.schema");
 const EventCenter = require("../../models/client/eventCenter.schema");
+const { isListingMunasabaVerified } = require("../../services/munasabaVerification.service");
 
 /**
  * Escape special regex characters to prevent ReDoS attacks
@@ -10,7 +11,8 @@ function escapeRegex(str) {
 }
 
 // 📋 Get Aggregated Listings (Events and Event Centers)
-const getListings = async (req, res) => {
+const getListings = async (req, res, options = {}) => {
+  const { munasabaVerifiedOnly = false } = options;
   try {
     const {
       q,
@@ -57,7 +59,11 @@ const getListings = async (req, res) => {
 
     // --- 1️⃣ Process Events ---
     if (showEvents) {
-      const eventQuery = { status: "LISTED", "moderation.status": { $nin: ["UNLISTED", "CANCELLED"] } };
+      const eventQuery = {
+        status: "LISTED",
+        "moderation.status": { $nin: ["UNLISTED", "CANCELLED"] },
+        ...(munasabaVerifiedOnly ? { "munasabaVerification.status": "VERIFIED" } : {}),
+      };
 
       if (q) eventQuery.title = { $regex: escapeRegex(q), $options: "i" };
       if (location) {
@@ -74,7 +80,10 @@ const getListings = async (req, res) => {
       }
       if (minCapacity) eventQuery.capacity = { $gte: Number(minCapacity) };
 
-      const events = await Event.find(eventQuery).lean();
+      const rawEvents = await Event.find(eventQuery).lean();
+      const events = munasabaVerifiedOnly
+        ? rawEvents.filter((event) => isListingMunasabaVerified(event, "event"))
+        : rawEvents;
 
       // Batch fetch all tickets for all events (fixes N+1 query)
       const eventIds = events.map(e => e._id);
@@ -140,7 +149,12 @@ const getListings = async (req, res) => {
 
     // --- 2️⃣ Process Event Centers ---
     if (showCenters) {
-      const centerQuery = { status: "LISTED", archivedAt: null, "moderation.status": { $nin: ["UNLISTED", "CANCELLED"] } };
+      const centerQuery = {
+        status: "LISTED",
+        archivedAt: null,
+        "moderation.status": { $nin: ["UNLISTED", "CANCELLED"] },
+        ...(munasabaVerifiedOnly ? { "munasabaVerification.status": "VERIFIED" } : {}),
+      };
 
       if (q) centerQuery.venueName = { $regex: escapeRegex(q), $options: "i" };
       if (location) {
@@ -164,7 +178,10 @@ const getListings = async (req, res) => {
       if (minCapacity) centerQuery["capacity.max"] = { $gte: Number(minCapacity) };
       if (bookingType) centerQuery.bookingSettings = bookingType;
 
-      const eventCenters = await EventCenter.find(centerQuery).lean();
+      const rawEventCenters = await EventCenter.find(centerQuery).lean();
+      const eventCenters = munasabaVerifiedOnly
+        ? rawEventCenters.filter((center) => isListingMunasabaVerified(center, "event-center"))
+        : rawEventCenters;
 
       enrichedEventCenters = eventCenters.filter(center => availability.available(center, selection)).map((center) => {
         const prices = [];

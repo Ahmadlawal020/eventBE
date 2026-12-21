@@ -3,10 +3,12 @@ const Booking = require("../models/client/eventCenterBooking.schema");
 const Venue = require("../models/client/eventCenter.schema");
 const { assertVenueSchedule } = require("./venueBookingRules.service");
 const { dayOf } = require("./bookingAttendance.service");
+const { resolveVenueTimeZone } = require("./locationTimeZone");
 const { queueNotices } = require("./eventCenterRefundNotifications.service");
 const clock = hour => String(hour).padStart(2, "0") + ":00";
 function requestedAvailability(booking, venue, now = new Date()) {
   if (!venue) throw Error("Cannot check availability without the venue.");
+  const venueTz = resolveVenueTimeZone(venue, resolveVenueTimeZone(booking));
   const request = booking.rescheduleRequest;
   const check = row => {
     try {
@@ -18,7 +20,7 @@ function requestedAvailability(booking, venue, now = new Date()) {
     }
   };
   const dates = (request?.dates || []).map(row => {
-    const date = dayOf(row.date);
+    const date = dayOf(row.date, venueTz);
     if (booking.bookingUnit !== "hour") return { date, ...check({ date }), hours: [] };
     const start = Number(row.startTime.slice(0, 2));
     const end = row.endTime === "00:00" ? 24 : Number(row.endTime.slice(0, 2));

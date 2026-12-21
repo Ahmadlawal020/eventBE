@@ -61,6 +61,21 @@ const TicketSchema = new Schema(
 
     // GROUPING
     groupName: { type: String },
+
+    occurrence: { type: Number, default: 0, min: 0 },
+    occurrenceHistory: {
+      type: [
+        {
+          _id: false,
+          occurrence: { type: Number, required: true },
+          schedule: { from: Date, to: Date },
+          soldQuantity: { type: Number, default: 0 },
+          totalQuantity: { type: Number, default: 0 },
+          rolledAt: { type: Date },
+        },
+      ],
+      default: [],
+    },
   },
   { timestamps: true }
 );

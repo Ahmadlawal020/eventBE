@@ -18,10 +18,22 @@ const EventCenterRefund = require("../models/client/eventCenterRefund.schema");
 const BookingOperations = require("../models/client/bookingOperations.schema");
 const VenueRescheduleCheckout = require("../models/client/venueRescheduleCheckout.schema");
 const TicketTransferRequest = require("../models/client/ticketTransferRequest.schema");
+const EventMedia = require("../models/client/eventMedia.schema");
+const StaffInvitation = require("../models/client/staffInvitation.schema");
+const VenueReview = require("../models/client/venueReview.schema");
+const BookingAttendance = require("../models/client/bookingAttendance.schema");
+const ManualBookingCheckIn = require("../models/client/manualBookingCheckIn.schema");
+const { Behavior: DiscoveryBehavior } = require("../models/client/discovery.schema");
+const Ticket = require("../models/client/eventTicketType.schema");
+const EventBooking = require("../models/client/eventBooking.schema");
+const EventRefund = require("../models/client/eventRefund.schema");
+const UserEventTicket = require("../models/client/userEventTicket.schema");
 const recordAudit = require("../services/recordAudit.service");
 const geo = require("../services/management/geography.service");
 
-const { getVenueRemovalEligibility, archiveVenue } = require("../services/venueLifecycle.service");
+const { getVenueRemovalEligibility, archiveVenue, removeVenue } = require("../services/venueLifecycle.service");
+const { deleteEventCenter, updateEventCenter } = require("../controllers/client/eventCenter.controller");
+const { deleteEvent } = require("../controllers/client/event.controller");
 const { getListings, updateListingStatus } = require("../controllers/management/listings.controller");
 const { getOrganiserListingStats } = require("../controllers/client/listingDashboard.controller");
 const { inviteCoOrganiser } = require("../controllers/client/coOrganiser.controller");
@@ -289,4 +301,297 @@ test("archived event centers are excluded from organiser listing stats and block
   });
   assert.equal(msgRes.status, 409);
   assert.match(msgRes.body.message, /no longer accepting new inquiries/i);
+});
+
+function createRes() {
+  return {
+    statusCode: 200,
+    body: null,
+    status(code) {
+      this.statusCode = code;
+      return this;
+    },
+    json(payload) {
+      this.body = payload;
+      return this;
+    },
+  };
+}
+
+test("removeVenue permanently deletes unused IN_PROGRESS draft EventCenter and cleans up media/references", async () => {
+  const draftVenue = makeVenueDoc({ status: "IN_PROGRESS" });
+  mock.method(mongoose.connection, "transaction", async (fn) => fn({ id: "tx" }));
+  mock.method(Venue, "findById", () => chain(draftVenue));
+  mock.method(Booking, "exists", () => chain(null));
+  mock.method(EventCenterRefund, "exists", () => chain(null));
+  mock.method(BookingOperations, "exists", () => chain(null));
+  mock.method(History, "exists", () => chain(null));
+  mock.method(VenueRescheduleCheckout, "exists", () => chain(null));
+  mock.method(VenueReview, "exists", () => chain(null));
+  mock.method(BookingAttendance, "exists", () => chain(null));
+  mock.method(ManualBookingCheckIn, "exists", () => chain(null));
+
+  let mediaUpdate = null;
+  mock.method(EventMedia, "updateMany", async (filter, update) => {
+    mediaUpdate = { filter, update };
+    return { modifiedCount: 2 };
+  });
+  let coInvitePull = null;
+  mock.method(CoOrganiserInvitation, "updateMany", async (filter, update) => {
+    coInvitePull = { filter, update };
+    return { modifiedCount: 1 };
+  });
+  let staffInvitePull = null;
+  mock.method(StaffInvitation, "updateMany", async (filter, update) => {
+    staffInvitePull = { filter, update };
+    return { modifiedCount: 1 };
+  });
+  let wishlistPull = null;
+  mock.method(User, "updateMany", async (filter, update) => {
+    wishlistPull = { filter, update };
+    return { modifiedCount: 1 };
+  });
+  let discoveryDelete = null;
+  mock.method(DiscoveryBehavior, "deleteMany", async (filter) => {
+    discoveryDelete = filter;
+    return { deletedCount: 1 };
+  });
+
+  let deleteFilter = null;
+  mock.method(Venue, "deleteOne", async (filter) => {
+    deleteFilter = filter;
+    return { deletedCount: 1 };
+  });
+  let auditCalls = 0;
+  mock.method(recordAudit, "recordVenueActivity", async () => {
+    auditCalls += 1;
+  });
+
+  const result = await removeVenue(String(draftVenue._id), String(draftVenue.createdBy));
+  assert.equal(result.deleted, true);
+  assert.equal(result.archived, false);
+  assert.equal(result.venueId, String(draftVenue._id));
+  assert.equal(result.mediaCleanupQueued, 2);
+  assert.equal(draftVenue.saveCalls, 0);
+  assert.equal(auditCalls, 0);
+  assert.equal(String(deleteFilter._id), String(draftVenue._id));
+  assert.equal(deleteFilter.status, "IN_PROGRESS");
+  assert.equal(mediaUpdate.update.$set.eventCenterId, null);
+  assert.ok(mediaUpdate.update.$set.cleanupAfter instanceof Date);
+  assert.deepEqual(coInvitePull.update, { $pull: { listings: { listingId: draftVenue._id } } });
+  assert.deepEqual(staffInvitePull.update, { $pull: { listings: { listingId: draftVenue._id } } });
+  assert.deepEqual(wishlistPull.update, { $pull: { wishlistEventCenters: draftVenue._id } });
+  assert.deepEqual(discoveryDelete, { entityType: "EventCenter", entityId: draftVenue._id });
+});
+
+test("removeVenue rejects IN_PROGRESS draft EventCenter with booking history or legal hold", async () => {
+  const draftWithHistory = makeVenueDoc({ status: "IN_PROGRESS" });
+  mock.method(mongoose.connection, "transaction", async (fn) => fn({ id: "tx" }));
+  mock.method(Venue, "findById", () => chain(draftWithHistory));
+  mock.method(Booking, "exists", () => chain({ _id: "b1" }));
+  mock.method(EventCenterRefund, "exists", () => chain(null));
+  mock.method(BookingOperations, "exists", () => chain(null));
+  mock.method(History, "exists", () => chain(null));
+  mock.method(VenueRescheduleCheckout, "exists", () => chain(null));
+  mock.method(VenueReview, "exists", () => chain(null));
+  mock.method(BookingAttendance, "exists", () => chain(null));
+  mock.method(ManualBookingCheckIn, "exists", () => chain(null));
+
+  let deleteCalls = 0;
+  mock.method(Venue, "deleteOne", async () => {
+    deleteCalls += 1;
+    return { deletedCount: 1 };
+  });
+
+  await assert.rejects(
+    removeVenue(String(draftWithHistory._id), String(draftWithHistory.createdBy)),
+    (err) => err.statusCode === 409 && /unused drafts/i.test(err.message),
+  );
+  assert.equal(deleteCalls, 0);
+
+  mock.restoreAll();
+  const heldDraft = makeVenueDoc({ status: "IN_PROGRESS", legalHold: { active: true } });
+  mock.method(mongoose.connection, "transaction", async (fn) => fn({ id: "tx" }));
+  mock.method(Venue, "findById", () => chain(heldDraft));
+  mock.method(Venue, "deleteOne", async () => {
+    deleteCalls += 1;
+    return { deletedCount: 1 };
+  });
+
+  await assert.rejects(
+    removeVenue(String(heldDraft._id), String(heldDraft.createdBy)),
+    (err) => err.statusCode === 409 && /legal hold/i.test(err.message),
+  );
+  assert.equal(deleteCalls, 0);
+});
+
+test("removeVenue archives non-draft EventCenter without hard deletion", async () => {
+  const listedVenue = makeVenueDoc({ status: "LISTED" });
+  mock.method(mongoose.connection, "transaction", async (fn) => fn({ id: "tx" }));
+  mock.method(Venue, "findById", () => chain(listedVenue));
+  mock.method(Booking, "countDocuments", () => chain(0));
+  mock.method(VenueRescheduleCheckout, "countDocuments", () => chain(0));
+  mock.method(EventCenterRefund, "countDocuments", () => chain(0));
+  mock.method(BookingOperations, "find", () => chain([]));
+  mock.method(History, "find", () => chain([]));
+  mock.method(Booking, "find", () => chain([]));
+  mock.method(recordAudit, "recordVenueActivity", async () => {});
+
+  let deleteCalls = 0;
+  mock.method(Venue, "deleteOne", async () => {
+    deleteCalls += 1;
+    return { deletedCount: 1 };
+  });
+
+  const result = await removeVenue(String(listedVenue._id), String(listedVenue.createdBy), {
+    reasons: ["Closing venue"],
+  });
+  assert.equal(result.deleted, false);
+  assert.equal(result.archived, true);
+  assert.equal(listedVenue.saveCalls, 1);
+  assert.equal(deleteCalls, 0);
+});
+
+test("deleteEventCenter controller returns deleted flag for drafts and archived flag for non-drafts", async () => {
+  const lifecycle = require("../services/venueLifecycle.service");
+  mock.method(lifecycle, "removeVenue", async () => ({
+    deleted: true,
+    archived: false,
+    venueId: "507f1f77bcf86cd799439022",
+    mediaCleanupQueued: 0,
+  }));
+
+  const draftRes = createRes();
+  await deleteEventCenter(
+    { params: { id: "507f1f77bcf86cd799439022" }, user: { id: "507f1f77bcf86cd799439011" }, body: {} },
+    draftRes,
+  );
+  assert.equal(draftRes.statusCode, 200);
+  assert.equal(draftRes.body.deleted, true);
+
+  mock.restoreAll();
+  mock.method(lifecycle, "removeVenue", async () => ({
+    deleted: false,
+    archived: true,
+    venue: { _id: "507f1f77bcf86cd799439022" },
+  }));
+  const liveRes = createRes();
+  await deleteEventCenter(
+    { params: { id: "507f1f77bcf86cd799439022" }, user: { id: "507f1f77bcf86cd799439011" }, body: { reasons: ["Done"] } },
+    liveRes,
+  );
+  assert.equal(liveRes.statusCode, 200);
+  assert.equal(liveRes.body.archived, true);
+});
+
+test("updateEventCenter rejects downgrading a published EventCenter back to IN_PROGRESS", async () => {
+  const venueId = new mongoose.Types.ObjectId("507f1f77bcf86cd799439022");
+  const ownerId = new mongoose.Types.ObjectId("507f1f77bcf86cd799439011");
+  mock.method(Venue, "findById", async () => makeVenueDoc({ _id: venueId, createdBy: ownerId, status: "LISTED" }));
+
+  const res = createRes();
+  await updateEventCenter(
+    { params: { id: String(venueId) }, user: { id: String(ownerId) }, body: { status: "IN_PROGRESS" } },
+    res,
+  );
+  assert.equal(res.statusCode, 409);
+  assert.match(res.body.message, /cannot return to draft/i);
+});
+
+test("deleteEvent permanently deletes unused IN_PROGRESS draft Event and blocks drafts with tickets or legal hold", async () => {
+  const eventId = new mongoose.Types.ObjectId("507f1f77bcf86cd799439044");
+  const ownerId = new mongoose.Types.ObjectId("507f1f77bcf86cd799439011");
+  const draftEvent = { _id: eventId, createdBy: ownerId, status: "IN_PROGRESS", legalHold: { active: false } };
+
+  mock.method(Event, "findById", async () => draftEvent);
+  mock.method(mongoose.connection, "transaction", async (fn) => fn({ id: "tx" }));
+  mock.method(Event, "findOneAndUpdate", async () => draftEvent);
+  mock.method(EventBooking, "exists", () => chain(null));
+  mock.method(EventRefund, "exists", () => chain(null));
+  mock.method(UserEventTicket, "exists", () => chain(null));
+
+  let ticketDeleteFilter = null;
+  mock.method(Ticket, "deleteMany", async (filter) => {
+    ticketDeleteFilter = filter;
+    return { deletedCount: 2 };
+  });
+  let mediaUpdate = null;
+  mock.method(EventMedia, "updateMany", async (filter, update) => {
+    mediaUpdate = { filter, update };
+    return { modifiedCount: 1 };
+  });
+  let coInvitePull = null;
+  mock.method(CoOrganiserInvitation, "updateMany", async (filter, update) => {
+    coInvitePull = { filter, update };
+    return { modifiedCount: 0 };
+  });
+  let staffInvitePull = null;
+  mock.method(StaffInvitation, "updateMany", async (filter, update) => {
+    staffInvitePull = { filter, update };
+    return { modifiedCount: 0 };
+  });
+  let wishlistPull = null;
+  mock.method(User, "updateMany", async (filter, update) => {
+    wishlistPull = { filter, update };
+    return { modifiedCount: 0 };
+  });
+  let discoveryDelete = null;
+  mock.method(DiscoveryBehavior, "deleteMany", async (filter) => {
+    discoveryDelete = filter;
+    return { deletedCount: 0 };
+  });
+  let eventDeleteFilter = null;
+  mock.method(Event, "deleteOne", async (filter) => {
+    eventDeleteFilter = filter;
+    return { deletedCount: 1 };
+  });
+
+  const okRes = createRes();
+  await deleteEvent({ params: { id: String(eventId) }, user: { id: String(ownerId) } }, okRes);
+  assert.equal(okRes.statusCode, 200);
+  assert.equal(okRes.body.deleted, true);
+  assert.deepEqual(ticketDeleteFilter, { eventId: String(eventId) });
+  assert.equal(mediaUpdate.update.$set.eventId, null);
+  assert.ok(mediaUpdate.update.$set.cleanupAfter instanceof Date);
+  assert.deepEqual(coInvitePull.update, { $pull: { listings: { listingId: String(eventId) } } });
+  assert.deepEqual(staffInvitePull.update, { $pull: { listings: { listingId: String(eventId) } } });
+  assert.deepEqual(wishlistPull.update, { $pull: { wishlistEvents: String(eventId) } });
+  assert.deepEqual(discoveryDelete, { entityType: "Event", entityId: String(eventId) });
+  assert.deepEqual(eventDeleteFilter, { _id: String(eventId) });
+
+  // Reject draft with issued UserEventTicket
+  mock.restoreAll();
+  mock.method(Event, "findById", async () => draftEvent);
+  mock.method(mongoose.connection, "transaction", async (fn) => fn({ id: "tx" }));
+  mock.method(Event, "findOneAndUpdate", async () => draftEvent);
+  mock.method(EventBooking, "exists", () => chain(null));
+  mock.method(EventRefund, "exists", () => chain(null));
+  mock.method(UserEventTicket, "exists", () => chain({ _id: "uet-1" }));
+  let blockedDeleteCalls = 0;
+  mock.method(Event, "deleteOne", async () => {
+    blockedDeleteCalls += 1;
+    return { deletedCount: 1 };
+  });
+
+  const ticketBlockedRes = createRes();
+  await deleteEvent({ params: { id: String(eventId) }, user: { id: String(ownerId) } }, ticketBlockedRes);
+  assert.equal(ticketBlockedRes.statusCode, 409);
+  assert.equal(blockedDeleteCalls, 0);
+
+  // Reject draft under legal hold
+  mock.restoreAll();
+  const heldEvent = { _id: eventId, createdBy: ownerId, status: "IN_PROGRESS", legalHold: { active: true } };
+  mock.method(Event, "findById", async () => heldEvent);
+  mock.method(mongoose.connection, "transaction", async (fn) => fn({ id: "tx" }));
+  mock.method(Event, "findOneAndUpdate", async () => heldEvent);
+  mock.method(Event, "deleteOne", async () => {
+    blockedDeleteCalls += 1;
+    return { deletedCount: 1 };
+  });
+
+  const holdBlockedRes = createRes();
+  await deleteEvent({ params: { id: String(eventId) }, user: { id: String(ownerId) } }, holdBlockedRes);
+  assert.equal(holdBlockedRes.statusCode, 409);
+  assert.match(holdBlockedRes.body.message, /legal hold/i);
+  assert.equal(blockedDeleteCalls, 0);
 });

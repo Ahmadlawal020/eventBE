@@ -317,7 +317,7 @@ const handleLogout = asyncHandler(async (req, res) => {
   const { refreshToken, pushToken } = req.body || {};
   if (refreshToken === undefined) return res.sendStatus(204);
   if (typeof refreshToken !== "string" || !refreshToken.trim() || refreshToken.length > 8192 ||
-      (pushToken !== undefined && (typeof pushToken !== "string" || !pushToken.trim() || pushToken.length > 4096))) {
+    (pushToken !== undefined && (typeof pushToken !== "string" || !pushToken.trim() || pushToken.length > 4096))) {
     return res.status(400).json({ success: false, message: "Invalid logout token." });
   }
   // Match a literal token and clear it atomically, without overwriting a concurrent refresh.
@@ -754,7 +754,7 @@ const handleUpdatePassword = asyncHandler(async (req, res) => {
     const result = await otpService.verifyOTP(normalizedEmail, code, "password_change", { consume: true, session });
     if (!result.success) return result;
     const user = await User.findOneAndUpdate({ email: normalizedEmail }, {
-      $set: { password: hashedPassword, refreshToken: "" }, $inc: { sessionVersion: 1 },
+      $set: { password: hashedPassword, refreshToken: "", merchantRefreshToken: "" }, $inc: { sessionVersion: 1 },
     }, { new: true, session });
     return user ? { success: true } : { success: false, message: "Could not reset this account." };
   });

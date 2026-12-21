@@ -5,6 +5,7 @@ const Payout = require("../models/client/venuePayout.schema");
 const History = require("../models/client/bookingHistory.schema");
 const { fail, venueQuote } = require("./checkoutSafety.service");
 const { bookingSessions } = require("./bookingAttendance.service");
+const { resolveVenueTimeZone } = require("./locationTimeZone");
 function assertFutureBooking(booking) {
   const sessions = bookingSessions(booking);
   if (!sessions.length || sessions.some(s => new Date(s.startsAt) <= new Date()) || booking.checkIn?.isCheckedIn)
@@ -43,13 +44,15 @@ async function cancelVenueBooking(id, { actor = null, mode = "cancel", reason, e
     }
     const payout = await Payout.findOne({ booking: id }).session(session);
     if (payout && payout.status !== "CANCELLED") {
-      if (payout.status !== "READY" || payout.leaseUntil > new Date()) throw fail("Payout has started. Contact support to reconcile the payout before cancellation.", 409);
+      if (!["HOLDING", "READY", "FROZEN"].includes(payout.status) || (payout.leaseUntil && payout.leaseUntil > new Date())) {
+        throw fail("Payout has started. Contact support to reconcile the payout before cancellation.", 409);
+      }
       payout.status = "CANCELLED";
       await payout.save({ session });
     }
     const userActor = adminOverride ? null : actor;
     const refundMinor = booking.paymentStatus === "COMPLETED" && booking.paymentReference ? Math.round(booking.totalPrice.amount * 100) : 0;
-    const canAutoRefundEscrow = refundMinor > 0 && !booking.checkoutSubaccount;
+    const canAutoRefundEscrow = refundMinor > 0 && require("./settlementRouting.service").resolveBookingSettlementModel(booking) === "ESCROW";
     if (expectedRefundMinor !== undefined && expectedRefundMinor !== refundMinor) throw fail("The refund amount changed. Review cancellation again.", 409);
     booking.status = "CANCELLED";
     booking.cancellation = {
@@ -352,7 +355,8 @@ async function getVenueRemovalEligibility(id, actor, { session = null } = {}) {
     const record = records.find((r) => r.bookingId === booking.bookingId);
     const money = require("./venueMoney.service").manualMoney(booking, record);
     const security = require("./bookingOperations.service").paymentSummary(booking, record).securityMinor;
-    if (booking.status === "CANCELLED" && money.netCollectedMinor > 0) unsettledManualBalances += 1;
+    if (booking.status === "CANCELLED" && Math.max(0, money.netCollectedMinor - (money.retainedFeeMinor || 0)) > 0) unsettledManualBalances += 1;
+    if (booking.status !== "CANCELLED" && money.refundDueMinor > 0) unsettledManualBalances += 1;
     if (security > 0) heldSecurityDeposits += 1;
   }
 
@@ -376,13 +380,14 @@ async function getVenueRemovalEligibility(id, actor, { session = null } = {}) {
   }
 
   const now = new Date();
+  const venueTz = resolveVenueTimeZone(venue);
   const entries = [...(venue.availability?.unavailableDates || []), ...(venue.availability?.unavailableSlots || [])];
   const upcomingManualKeys = new Set();
   entries.forEach((entry, idx) => {
     if (
       entry.type === "MANUAL" &&
       !entry.holdId &&
-      bookingSessions({ selectedDates: [entry], bookingUnit: entry.startTime ? "hour" : "day" }).some((item) => new Date(item.endsAt) > now)
+      bookingSessions({ selectedDates: [entry], bookingUnit: entry.startTime ? "hour" : "day" }, venueTz).some((item) => new Date(item.endsAt) > now)
     ) {
       upcomingManualKeys.add(entry.bookingId || String(entry._id || idx));
     }
@@ -434,33 +439,159 @@ async function getVenueRemovalEligibility(id, actor, { session = null } = {}) {
   return { venue, canRemove: blockers.length === 0, blockers };
 }
 
+async function archiveVenueInSession(id, actor, { reasons = [] } = {}, session) {
+  const { venue, canRemove, blockers } = await getVenueRemovalEligibility(id, actor, { session });
+  if (!canRemove) {
+    throw Object.assign(fail(blockers[0].message, 409), { blockers });
+  }
+  const cleanReasons = Array.isArray(reasons)
+    ? reasons.map((r) => String(r || "").trim().slice(0, 200)).filter(Boolean).slice(0, 10)
+    : [];
+  venue.status = "UNLISTED";
+  venue.archivedAt = new Date();
+  venue.archivedBy = actor;
+  venue.archiveReasons = cleanReasons;
+  await venue.save({ session });
+  const { recordVenueActivity } = require("./recordAudit.service");
+  await recordVenueActivity({
+    eventCenter: venue._id,
+    venueDoc: venue,
+    action: "VENUE_ARCHIVED",
+    actorId: actor,
+    actorRole: "ORGANISER",
+    summary: `Archived venue "${venue.venueName || "Untitled venue"}"`,
+    reason: cleanReasons.join("; ") || undefined,
+    newValue: { status: "UNLISTED", archivedAt: venue.archivedAt, archiveReasons: cleanReasons },
+    session,
+  });
+  return venue;
+}
+
 async function archiveVenue(id, actor, { reasons = [] } = {}) {
+  return mongoose.connection.transaction(async session =>
+    archiveVenueInSession(id, actor, { reasons }, session),
+  );
+}
+
+async function removeVenue(id, actor, { reasons = [] } = {}) {
+  if (!mongoose.isValidObjectId(id)) throw fail("Invalid event center ID.", 400);
   return mongoose.connection.transaction(async session => {
-    const { venue, canRemove, blockers } = await getVenueRemovalEligibility(id, actor, { session });
-    if (!canRemove) {
-      throw Object.assign(fail(blockers[0].message, 409), { blockers });
+    const venue = await Venue.findById(id).session(session);
+    if (!venue) throw fail("Venue not found.", 404);
+    if (String(venue.createdBy) !== String(actor)) throw fail("Only the owner can remove this listing.", 403);
+    if (venue.archivedAt) throw fail("This venue has already been removed.", 409);
+
+    if (venue.status === "IN_PROGRESS") {
+      if (venue.legalHold?.active) {
+        throw fail("This venue is under an active legal hold and cannot be deleted.", 409);
+      }
+
+      const EventCenterRefund = require("../models/client/eventCenterRefund.schema");
+      const BookingOperations = require("../models/client/bookingOperations.schema");
+      const VenueRescheduleCheckout = require("../models/client/venueRescheduleCheckout.schema");
+      const VenueReview = require("../models/client/venueReview.schema");
+      const BookingAttendance = require("../models/client/bookingAttendance.schema");
+      const ManualBookingCheckIn = require("../models/client/manualBookingCheckIn.schema");
+
+      const [
+        hasBooking,
+        hasRefund,
+        hasOperations,
+        hasHistory,
+        hasRescheduleCheckout,
+        hasReview,
+        hasAttendance,
+        hasManualCheckIn,
+      ] = await Promise.all([
+        Booking.exists({ eventCenter: venue._id }).session(session),
+        EventCenterRefund.exists({ eventCenterId: venue._id }).session(session),
+        BookingOperations.exists({ eventCenter: venue._id }).session(session),
+        History.exists({ eventCenter: venue._id }).session(session),
+        VenueRescheduleCheckout.exists({ eventCenter: venue._id }).session(session),
+        VenueReview.exists({ venue: venue._id }).session(session),
+        BookingAttendance.exists({ eventCenter: venue._id }).session(session),
+        ManualBookingCheckIn.exists({ eventCenter: venue._id }).session(session),
+      ]);
+
+      const hasReservationEntries = [
+        ...(venue.availability?.unavailableDates || []),
+        ...(venue.availability?.unavailableSlots || []),
+      ].some((entry) => entry && (entry.type === "BOOKED" || entry.type === "MANUAL"));
+
+      if (
+        hasBooking ||
+        hasRefund ||
+        hasOperations ||
+        hasHistory ||
+        hasRescheduleCheckout ||
+        hasReview ||
+        hasAttendance ||
+        hasManualCheckIn ||
+        hasReservationEntries
+      ) {
+        throw fail(
+          "Only unused drafts can be deleted permanently. Unlist or archive venues with booking history.",
+          409,
+        );
+      }
+
+      const EventMedia = require("../models/client/eventMedia.schema");
+      const CoOrganiserInvitation = require("../models/client/coOrganiserInvitation.schema");
+      const StaffInvitation = require("../models/client/staffInvitation.schema");
+      const User = require("../models/client/user.schema");
+      const { Behavior: DiscoveryBehavior } = require("../models/client/discovery.schema");
+
+      const mediaRes = await EventMedia.updateMany(
+        { eventCenterId: venue._id, state: { $ne: "DELETED" } },
+        { $set: { cleanupAfter: new Date(), eventCenterId: null } },
+        { session },
+      );
+
+      await Promise.all([
+        CoOrganiserInvitation.updateMany(
+          { "listings.listingId": venue._id },
+          { $pull: { listings: { listingId: venue._id } } },
+          { session },
+        ),
+        StaffInvitation.updateMany(
+          { "listings.listingId": venue._id },
+          { $pull: { listings: { listingId: venue._id } } },
+          { session },
+        ),
+        User.updateMany(
+          { wishlistEventCenters: venue._id },
+          { $pull: { wishlistEventCenters: venue._id } },
+          { session },
+        ),
+        DiscoveryBehavior.deleteMany(
+          { entityType: "EventCenter", entityId: venue._id },
+          { session },
+        ),
+      ]);
+
+      const del = await Venue.deleteOne(
+        { _id: venue._id, status: "IN_PROGRESS", createdBy: actor, archivedAt: null },
+        { session },
+      );
+      if (!del || del.deletedCount === 0) {
+        throw fail("This draft changed and could not be deleted. Refresh and try again.", 409);
+      }
+
+      return {
+        deleted: true,
+        archived: false,
+        venueId: String(venue._id),
+        mediaCleanupQueued: mediaRes?.modifiedCount || 0,
+      };
     }
-    const cleanReasons = Array.isArray(reasons)
-      ? reasons.map((r) => String(r || "").trim().slice(0, 200)).filter(Boolean).slice(0, 10)
-      : [];
-    venue.status = "UNLISTED";
-    venue.archivedAt = new Date();
-    venue.archivedBy = actor;
-    venue.archiveReasons = cleanReasons;
-    await venue.save({ session });
-    const { recordVenueActivity } = require("./recordAudit.service");
-    await recordVenueActivity({
-      eventCenter: venue._id,
-      venueDoc: venue,
-      action: "VENUE_ARCHIVED",
-      actorId: actor,
-      actorRole: "ORGANISER",
-      summary: `Archived venue "${venue.venueName || "Untitled venue"}"`,
-      reason: cleanReasons.join("; ") || undefined,
-      newValue: { status: "UNLISTED", archivedAt: venue.archivedAt, archiveReasons: cleanReasons },
-      session,
-    });
-    return venue;
+
+    const archivedVenue = await archiveVenueInSession(id, actor, { reasons }, session);
+    return {
+      deleted: false,
+      archived: true,
+      venue: archivedVenue,
+    };
   });
 }
-module.exports = { cancelVenueBooking, rescheduleVenueBooking, archiveVenue, getVenueRemovalEligibility, assertFutureBooking, quoteReschedule };
+
+module.exports = { cancelVenueBooking, rescheduleVenueBooking, archiveVenue, removeVenue, getVenueRemovalEligibility, assertFutureBooking, quoteReschedule };

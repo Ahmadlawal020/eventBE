@@ -9,4 +9,5 @@ module.exports = {
   otpVerify: make(20, 15 * 60000), quote: make(60),
   checkout: make(10, 60000, req => String(req.user.id)),
   transfer: make(15, 60000, req => String(req.user.id)),
+  report: make(10, 15 * 60000, req => String(req.user?.id || req.ip)),
 };

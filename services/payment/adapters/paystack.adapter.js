@@ -6,6 +6,7 @@ class PaystackAdapter extends PaymentGateway {
   constructor() {
     super();
     this.secretKey = process.env.PAYMENT_SECRET_KEY || process.env.PAYSTACK_SECRET_KEY;
+    this.webhookSecret = process.env.PAYSTACK_WEBHOOK_SECRET || process.env.PAYMENT_WEBHOOK_SECRET || null;
     this.baseUrl = "https://api.paystack.co";
   }
 
@@ -30,25 +31,31 @@ class PaystackAdapter extends PaymentGateway {
   // CORE PAYMENT
   // ────────────────────────────────────────────────────────────────
 
-  async initializePayment({ email, amount, reference, metadata, subaccount, callbackUrl, transactionCharge, bearer, currency = "NGN" }) {
+  async initializePayment({ email, amount, reference, metadata, subaccount, callbackUrl, transactionCharge, bearer, channels, splitCode, split, currency = "NGN" }) {
     this._ensureKey();
+
+    const hasSubaccount = Boolean(subaccount);
+    const payload = {
+      email,
+      currency,
+      amount: Math.round(amount * 100), // Convert to kobo
+      reference,
+      callback_url: callbackUrl,
+      metadata,
+      subaccount: hasSubaccount ? subaccount : undefined,
+      transaction_charge:
+        hasSubaccount && Number.isInteger(transactionCharge)
+          ? transactionCharge
+          : undefined,
+      bearer: hasSubaccount ? (bearer || "subaccount") : undefined,
+      channels: Array.isArray(channels) && channels.length ? channels : undefined,
+      split_code: splitCode || undefined,
+      split: split || undefined,
+    };
 
     const response = await axios.post(
       `${this.baseUrl}/transaction/initialize`,
-      {
-        email,
-        currency,
-        amount: Math.round(amount * 100), // Convert to kobo
-        reference,
-        callback_url: callbackUrl,
-        metadata,
-        subaccount: subaccount || undefined,
-        transaction_charge:
-          subaccount && Number.isInteger(transactionCharge)
-            ? transactionCharge
-            : undefined,
-        bearer: subaccount && bearer ? bearer : undefined,
-      },
+      payload,
       { headers: this._headers(), timeout: 30000 }
     );
 
@@ -59,16 +66,27 @@ class PaystackAdapter extends PaymentGateway {
     return response.data.data;
   }
 
-  async createTransferRecipient({accountName,accountNumber,bankCode,currency}) {
+  async createTransferRecipient({ accountName, accountNumber, bankCode, currency, type = "nuban" }) {
     this._ensureKey();
-    const response=await axios.post(`${this.baseUrl}/transferrecipient`,{type:"nuban",name:accountName,account_number:accountNumber,bank_code:bankCode,currency},{headers:this._headers(),timeout:30000});
-    if(!response.data.status)throw new Error(response.data.message || "Recipient creation failed");
+    const response = await axios.post(
+      `${this.baseUrl}/transferrecipient`,
+      { type, name: accountName, account_number: accountNumber, bank_code: bankCode, currency },
+      { headers: this._headers(), timeout: 30000 }
+    );
+    if (!response.data.status) throw new Error(response.data.message || "Recipient creation failed");
     return response.data.data;
   }
-  async transferToOrganiser({amount,currency,recipient,reference}) {
+  async transferToOrganiser({ amount, currency, recipient, reference, reason = "Approved venue booking" }) {
     this._ensureKey();
-    const response=await axios.post(`${this.baseUrl}/transfer`,{source:"balance",amount,currency,recipient,reference,reason:"Approved venue booking"},{headers:this._headers(),timeout:30000});
-    if(!response.data.status)throw new Error(response.data.message || "Payout request failed");
+    if (typeof reference !== "string" || !/^[a-z0-9_-]{16,50}$/.test(reference)) {
+      throw Object.assign(new Error("Invalid Paystack transfer reference format. Must be 16-50 chars using lowercase a-z, 0-9, _ or -."), { statusCode: 400 });
+    }
+    const response = await axios.post(
+      `${this.baseUrl}/transfer`,
+      { source: "balance", amount, currency, recipient, reference, reason },
+      { headers: this._headers(), timeout: 30000 }
+    );
+    if (!response.data.status) throw new Error(response.data.message || "Payout request failed");
     return response.data.data;
   }
   async verifyTransfer(reference) {
@@ -106,17 +124,65 @@ class PaystackAdapter extends PaymentGateway {
     if (!response.data.status || !Array.isArray(response.data.data)) throw new Error("Refund lookup failed");
     return response.data.data;
   }
-  async refundPayment(reference) {
+  async refundPayment(reference, { amountMinor, currency, customerNote, merchantNote } = {}) {
     this._ensureKey();
+
+    const payload = { transaction: reference };
+    if (amountMinor !== undefined && amountMinor !== null) {
+      if (!Number.isInteger(amountMinor) || amountMinor <= 0) {
+        throw Object.assign(new Error("Refund amountMinor must be a positive integer."), { statusCode: 400 });
+      }
+      payload.amount = amountMinor;
+    }
+    if (currency) payload.currency = currency;
+    if (customerNote) payload.customer_note = customerNote;
+    if (merchantNote) payload.merchant_note = merchantNote;
 
     const response = await axios.post(
       `${this.baseUrl}/refund`,
-      { transaction: reference },
+      payload,
       { headers: this._headers(), timeout: 30000 }
     );
 
     if (!response.data.status) {
       throw new Error(response.data.message || "Refund failed.");
+    }
+
+    return response.data.data;
+  }
+
+  async retryRefundWithCustomerDetails(refundId, { currency = "NGN", accountNumber, bankId } = {}) {
+    this._ensureKey();
+
+    const response = await axios.post(
+      `${this.baseUrl}/refund/retry_with_customer_details/${encodeURIComponent(refundId)}`,
+      {
+        refund_account_details: {
+          currency,
+          account_number: accountNumber,
+          bank_id: bankId,
+        },
+      },
+      { headers: this._headers(), timeout: 30000 }
+    );
+
+    if (!response.data.status) {
+      throw new Error(response.data.message || "Refund retry failed.");
+    }
+
+    return response.data.data;
+  }
+
+  async getBalance() {
+    this._ensureKey();
+
+    const response = await axios.get(`${this.baseUrl}/balance`, {
+      headers: this._headers(),
+      timeout: 30000,
+    });
+
+    if (!response.data.status) {
+      throw new Error(response.data.message || "Could not fetch Paystack balance.");
     }
 
     return response.data.data;
@@ -137,7 +203,7 @@ class PaystackAdapter extends PaymentGateway {
         account_number: accountNumber,
         percentage_charge: platformFeePercent,
       },
-      { headers: this._headers() }
+      { headers: this._headers(), timeout: 30000 }
     );
 
     if (!response.data.status) {
@@ -156,7 +222,7 @@ class PaystackAdapter extends PaymentGateway {
     const response = await axios.put(
       `${this.baseUrl}/subaccount/${vendorCode}`,
       { active: false },
-      { headers: this._headers() }
+      { headers: this._headers(), timeout: 30000 }
     );
 
     if (!response.data.status) {
@@ -175,7 +241,7 @@ class PaystackAdapter extends PaymentGateway {
 
     const response = await axios.get(
       `${this.baseUrl}/bank?country=${country}`,
-      { headers: this._headers() }
+      { headers: this._headers(), timeout: 30000 }
     );
 
     return response.data.data;
@@ -186,7 +252,7 @@ class PaystackAdapter extends PaymentGateway {
 
     const response = await axios.get(
       `${this.baseUrl}/bank/resolve?account_number=${accountNumber}&bank_code=${bankCode}`,
-      { headers: this._headers() }
+      { headers: this._headers(), timeout: 30000 }
     );
 
     return response.data.data;
@@ -196,11 +262,64 @@ class PaystackAdapter extends PaymentGateway {
   // WEBHOOK
   // ────────────────────────────────────────────────────────────────
 
-  validateWebhookSignature(rawBody, headers) {
-    this._ensureKey();
+  validateWebhookSignature(rawBody, headers = {}) {
+    if (!rawBody) return false;
 
-    const signature = headers["x-paystack-signature"];
-    if (!signature || !rawBody) return false;
+    const getHeader = (name) => {
+      const lower = name.toLowerCase();
+      for (const [k, v] of Object.entries(headers)) {
+        if (k.toLowerCase() === lower) return v;
+      }
+      return undefined;
+    };
+
+    const paystackSigHeader = getHeader("paystack-signature");
+    const legacySigHeader = getHeader("x-paystack-signature");
+    const webhookSecret =
+      this.webhookSecret ||
+      process.env.PAYSTACK_WEBHOOK_SECRET ||
+      process.env.PAYMENT_WEBHOOK_SECRET ||
+      null;
+
+    if (paystackSigHeader && webhookSecret) {
+      const parts = String(paystackSigHeader)
+        .split(",")
+        .map((part) => part.trim())
+        .filter(Boolean);
+      let timestamp = null;
+      const v1Signatures = [];
+      for (const part of parts) {
+        const eqIdx = part.indexOf("=");
+        if (eqIdx === -1) continue;
+        const key = part.slice(0, eqIdx).trim();
+        const value = part.slice(eqIdx + 1).trim();
+        if (key === "t") {
+          const parsed = Number(value);
+          if (Number.isInteger(parsed)) timestamp = parsed;
+        } else if (key === "v1" && value) {
+          const colonIdx = value.indexOf(":");
+          v1Signatures.push(colonIdx === -1 ? value : value.slice(colonIdx + 1));
+        }
+      }
+      if (timestamp === null || !v1Signatures.length) return false;
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (Math.abs(nowSec - timestamp) > 300) return false;
+
+      const rawText = Buffer.isBuffer(rawBody) ? rawBody.toString("utf8") : String(rawBody);
+      const expected = crypto
+        .createHmac("sha512", webhookSecret)
+        .update(`${timestamp}.${rawText}`)
+        .digest("hex");
+      const expectedBuf = Buffer.from(expected, "utf8");
+
+      return v1Signatures.some((sig) => {
+        const sigBuf = Buffer.from(sig, "utf8");
+        return sigBuf.length === expectedBuf.length && crypto.timingSafeEqual(expectedBuf, sigBuf);
+      });
+    }
+
+    if (!legacySigHeader) return false;
+    this._ensureKey();
 
     const hash = crypto
       .createHmac("sha512", this.secretKey)
@@ -208,7 +327,7 @@ class PaystackAdapter extends PaymentGateway {
       .digest("hex");
 
     const hashBuf = Buffer.from(hash, "utf8");
-    const sigBuf = Buffer.from(signature, "utf8");
+    const sigBuf = Buffer.from(String(legacySigHeader), "utf8");
 
     if (hashBuf.length !== sigBuf.length) return false;
 
@@ -216,12 +335,16 @@ class PaystackAdapter extends PaymentGateway {
   }
 
   parseWebhookEvent(body) {
-    const { event, data } = body;
+    const { event, data } = body || {};
     const { reference, status, amount, currency, customer, metadata } = data || {};
 
     return {
       event,                          // e.g., 'charge.success'
-      reference,                      // Transaction reference
+      id: data?.id ?? null,
+      reference,                      // Transaction / transfer reference
+      transferCode: data?.transfer_code || null,
+      transactionReference: data?.transaction_reference || data?.transaction?.reference || reference || null,
+      reason: data?.reason || data?.message || null,
       status,                         // 'success', 'failed', etc.
       amount: amount ? amount / 100 : 0, // Convert from kobo to main unit
       currency: currency || "NGN",

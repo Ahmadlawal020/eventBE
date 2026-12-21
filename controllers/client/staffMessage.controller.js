@@ -4,8 +4,12 @@ const Event = require("../../models/client/event.schema");
 const EventCenter = require("../../models/client/eventCenter.schema");
 const StaffInvitation = require("../../models/client/staffInvitation.schema");
 const User = require("../../models/client/user.schema");
-const { dispatchNotification, NOTIFICATION_TYPES } = require("../../services/notification");
-const { logActivity } = require("./staffDashboard.controller");
+const notificationService = require("../../services/notification");
+const staffDashboard = require("./staffDashboard.controller");
+const {
+  buildListingTeamRoleMap,
+  attachSenderMeta,
+} = require("../../services/messageAttribution.service");
 
 // Helper function to check if a staff is authorized for CUSTOMER_CARE
 const checkStaffCareAccess = async (userId, listingId) => {
@@ -40,10 +44,14 @@ const getStaffConversations = async (req, res) => {
     const conversations = await Conversation.find({
       contextId: listingId,
     })
-      .populate("participants", "firstName surname profilePicture")
+      .populate("participants", "firstName surname preferredFirstName profilePicture")
       .populate({
         path: "lastMessage",
         select: "content createdAt sender read",
+        populate: {
+          path: "sender",
+          select: "firstName surname preferredFirstName profilePicture",
+        },
       })
       .populate({
         path: "contextId",
@@ -52,10 +60,33 @@ const getStaffConversations = async (req, res) => {
       .sort({ updatedAt: -1 })
       .lean();
 
+    const firstContext = conversations.find((c) => c.contextId)?.contextId;
+    const firstContextType = conversations.find((c) => c.contextType)?.contextType || "EventCenter";
+    const teamRoleMap = firstContext
+      ? await buildListingTeamRoleMap(
+          firstContext._id || listingId,
+          firstContextType,
+          firstContext.createdBy,
+        )
+      : new Map();
+
+    const enrichedConversations = conversations.map((conv) => {
+      if (!conv.lastMessage) return conv;
+      const participantIds = new Set(
+        (conv.participants || []).map((p) => String(p?._id || p)),
+      );
+      return {
+        ...conv,
+        lastMessage: attachSenderMeta(conv.lastMessage, teamRoleMap, participantIds, {
+          redactPersonalIdentity: false,
+        }),
+      };
+    });
+
     res.json({
       success: true,
       message: "Staff conversations fetched successfully",
-      data: conversations,
+      data: enrichedConversations,
     });
   } catch (err) {
     console.error("[GET STAFF CONVERSATIONS ERROR]", err);
@@ -77,8 +108,8 @@ const getStaffMessages = async (req, res) => {
     const [messages, conversation] = await Promise.all([
       Message.find({ conversationId, contextId: listingId })
         .sort({ createdAt: 1 })
-        .populate("sender", "firstName surname profilePicture")
-        .populate("receiver", "firstName surname profilePicture")
+        .populate("sender", "firstName surname preferredFirstName profilePicture")
+        .populate("receiver", "firstName surname preferredFirstName profilePicture")
         .lean(),
       Conversation.findOne({ _id: conversationId, contextId: listingId }),
     ]);
@@ -111,10 +142,24 @@ const getStaffMessages = async (req, res) => {
     conversation.unreadCount = unreadMap;
     await conversation.save();
 
+    const teamRoleMap = await buildListingTeamRoleMap(
+      listingId,
+      conversation.contextType,
+      contextListing?.createdBy,
+    );
+    const participantIds = new Set(
+      (conversation.participants || []).map((p) => String(p)),
+    );
+    const enrichedMessages = messages.map((m) =>
+      attachSenderMeta(m, teamRoleMap, participantIds, {
+        redactPersonalIdentity: false,
+      }),
+    );
+
     res.json({
       success: true,
       message: "Staff messages fetched successfully",
-      data: messages,
+      data: enrichedMessages,
     });
   } catch (err) {
     console.error("[GET STAFF MESSAGES ERROR]", err);
@@ -207,18 +252,20 @@ const sendStaffMessage = async (req, res) => {
 
     await conversation.save();
 
-    // Dispatch notification to guest
+    // Dispatch notification to guest (use listing name, never staff personal name)
     try {
-      const staffUser = await User.findById(staffId).select("firstName surname profilePicture").lean();
-      const staffName = `${staffUser?.firstName || ""} ${staffUser?.surname || ""}`.trim() || "Support Staff";
       const snippet = content.length > 80 ? `${content.substring(0, 80)}...` : content;
+      const listingName =
+        context?.title ||
+        context?.venueName ||
+        (finalContextType === "EventCenter" ? "Event center" : "Event");
 
-      await dispatchNotification({
+      await notificationService.dispatchNotification({
         recipient: receiverId,
         sender: staffId,
-        type: NOTIFICATION_TYPES.MESSAGE_RECEIVED,
+        type: notificationService.NOTIFICATION_TYPES.MESSAGE_RECEIVED,
         targetRole: "user",
-        title: `Message from ${staffName}`,
+        title: `Message from ${listingName}`,
         message: snippet,
         referenceId: conversation._id,
         referenceType: "Conversation",
@@ -237,18 +284,33 @@ const sendStaffMessage = async (req, res) => {
     }
 
     const populatedMessage = await Message.findById(savedMessage._id)
-      .populate("sender", "firstName surname profilePicture")
-      .populate("receiver", "firstName surname profilePicture")
+      .populate("sender", "firstName surname preferredFirstName profilePicture")
+      .populate("receiver", "firstName surname preferredFirstName profilePicture")
       .lean();
+
+    const teamRoleMap = await buildListingTeamRoleMap(
+      finalContextId,
+      finalContextType,
+      organiserId,
+    );
+    const participantIds = new Set(
+      (conversation.participants || []).map((p) => String(p)),
+    );
+    const enrichedMessage = attachSenderMeta(
+      populatedMessage || savedMessage.toObject(),
+      teamRoleMap,
+      participantIds,
+      { redactPersonalIdentity: false },
+    );
 
     res.status(201).json({
       success: true,
       message: "Message sent successfully by staff",
-      data: populatedMessage || savedMessage,
+      data: enrichedMessage,
     });
 
     // Log activity (fire-and-forget)
-    logActivity(
+    staffDashboard.logActivity(
       staffId,
       context.createdBy,
       "TASK_COMPLETE",

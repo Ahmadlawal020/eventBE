@@ -30,7 +30,7 @@ const bookingHistorySchema = new mongoose.Schema(
     },
     action: {
       type: String,
-      enum: ["CREATED", "RESCHEDULED", "CANCELLED", "EXPIRED", "WITHDRAWN", "CHECKED_IN", "PAYMENT_UPDATED", "ACCEPTED", "DECLINED", "UPDATED", "COMPLETED"],
+      enum: ["CREATED", "RESCHEDULED", "CANCELLED", "PARTIALLY_CANCELLED", "EXPIRED", "WITHDRAWN", "CHECKED_IN", "PAYMENT_UPDATED", "ACCEPTED", "DECLINED", "UPDATED", "COMPLETED"],
       required: true,
     },
     performedBy: {
@@ -56,6 +56,13 @@ const bookingHistorySchema = new mongoose.Schema(
       },
     ],
     previousDates: [
+      {
+        date: { type: Date, required: true },
+        startTime: { type: String },
+        endTime: { type: String },
+      },
+    ],
+    cancelledDates: [
       {
         date: { type: Date, required: true },
         startTime: { type: String },

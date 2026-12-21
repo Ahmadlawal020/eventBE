@@ -8,10 +8,16 @@ async function recordVenueEvent(booking, action, actor, session, extra = {}) {
       ["ACTIVE", "CONFIRMED"].includes(booking.status) && booking.paymentStatus === "COMPLETED") {
     await require("./venueRescheduleConflict.service").cancelConflictingRequests(booking.eventCenter, session);
   }
+  let venueDoc = null;
+  if (booking.eventCenter) {
+    const Venue = require("../models/client/eventCenter.schema");
+    venueDoc = await Venue.findById(booking.eventCenter).select("coOrganisers timeZone location").session(session).lean();
+  }
+  const venueTz = require("./locationTimeZone").resolveVenueTimeZone(venueDoc || booking);
   const review = booking.status === "PENDING_REVIEW";
   const deadlineText = booking.reviewDeadline
     ? new Intl.DateTimeFormat("en-GB", {
-        timeZone: process.env.BOOKING_TIME_ZONE || "Africa/Lagos",
+        timeZone: venueTz,
         day: "numeric",
         month: "short",
         year: "numeric",
@@ -28,12 +34,7 @@ async function recordVenueEvent(booking, action, actor, session, extra = {}) {
   const organiserDescription = action === "CREATED" && review
     ? `A guest paid for a booking request. Accept or decline before ${deadlineText}.`
     : guestDescription;
-  let coOrganisers = [];
-  if (action === "CREATED" && review && booking.eventCenter) {
-    const Venue = require("../models/client/eventCenter.schema");
-    const venueDoc = await Venue.findById(booking.eventCenter).select("coOrganisers").session(session).lean();
-    coOrganisers = (venueDoc?.coOrganisers || []).map(String);
-  }
+  const coOrganisers = action === "CREATED" && review ? (venueDoc?.coOrganisers || []).map(String) : [];
   await queueNotices([...new Set([String(booking.buyer), String(booking.organiser), ...coOrganisers])].map(recipient => {
     const isBuyer = recipient === String(booking.buyer);
     return {

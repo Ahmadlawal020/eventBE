@@ -12,13 +12,15 @@ const validId = (id) => mongoose.Types.ObjectId.isValid(id);
 async function cancellationPreview(req, res) {
   try {
     if (!validId(req.params.id)) return res.status(400).json({ success: false, message: "Invalid event ID." });
-    const event = await Event.findById(req.params.id).select("title createdBy status occurrence cancellationRefundDays ticketGuide.cancellationRefundDays").lean();
+    const event = await Event.findById(req.params.id).select("title createdBy status occurrence cancellationRefundMinDays cancellationRefundDays ticketGuide.cancellationRefundMinDays ticketGuide.cancellationRefundDays").lean();
     if (!event) return res.status(404).json({ success: false, message: "Event not found." });
     if (!isOwner(event, req.user.id)) return res.status(403).json({ success: false, message: "Only the original organiser can cancel this event." });
 
     const bookings = await EventBooking.find({ eventId: event._id, paymentStatus: "COMPLETED" })
-      .select("subtotalAmount totalAmount items currency buyer paymentStatus saleChannel walkInBuyer").lean();
+      .select("subtotalAmount totalAmount platformFeeAmount organiserPayoutAmount items currency buyer paymentStatus saleChannel walkInBuyer settlementModel").lean();
     const paid = bookings.filter((booking) => Number(booking.totalAmount || 0) > 0);
+    const escrowOrders = paid.filter((booking) => booking.settlementModel === "ESCROW").length;
+    const manualOrders = paid.length - escrowOrders;
     const tickets = await UserEventTicket.find({ eventId: event._id }).lean();
     const refunds = require("../../services/ticketRefundAllocation.service").cancellationRefunds(paid, tickets, event, new Date());
     const refundsByCurrency = refunds.reduce((result, refund) => {
@@ -26,13 +28,23 @@ async function cancellationPreview(req, res) {
       return result;
     }, {});
     const ticketCount = tickets.filter(ticket => ticket.status === "UNREDEEMED" && !ticket.refundHold && (ticket.occurrence || 0) === (event.occurrence || 0)).length;
+    const refundDueDays = event.cancellationRefundDays ?? event.ticketGuide?.cancellationRefundDays ?? 7;
+    const rawMinDays = event.cancellationRefundMinDays ?? event.ticketGuide?.cancellationRefundMinDays;
+    const refundMinDays = Number.isInteger(rawMinDays) && rawMinDays >= 1 ? Math.min(rawMinDays, refundDueDays) : refundDueDays;
     return res.json({ success: true, data: {
       event: { id: event._id, title: event.title, status: event.status },
-      refundDueDays: event.cancellationRefundDays ?? event.ticketGuide?.cancellationRefundDays ?? 7,
+      refundDueDays,
+      refundMinDays,
       paidOrders: new Set(refunds.map(refund => String(refund.bookingId))).size,
+      escrowOrders,
+      manualOrders,
       ticketCount,
       refundLiabilityMinorByCurrency: refundsByCurrency,
-      note: "Refund liability is ticket price only. Munasaba platform fees are not refunded and Munasaba does not process these payments.",
+      note: escrowOrders > 0 && manualOrders > 0
+        ? "Escrow orders are staged for management-triggered Paystack refunds (ticket price minus platform fee). Verified split orders require direct organiser refunds."
+        : escrowOrders > 0
+          ? "Refunds for escrowed orders are staged for management to trigger via Paystack (ticket price minus platform fee)."
+          : "Refund liability is ticket price only. Munasaba platform fees are not refunded and Munasaba does not process these payments.",
     }});
   } catch (error) {
     console.error("[EVENT CANCELLATION PREVIEW]", error);
@@ -59,9 +71,31 @@ async function cancelEvent(req, res) {
       const dueAt = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
       const bookings = await EventBooking.find({ eventId: event._id, paymentStatus: { $in: ["COMPLETED", "REFUNDED"] } }).session(session);
       const refundable = bookings.filter((booking) => booking.paymentStatus === "COMPLETED" && Number(booking.totalAmount || 0) > 0);
+      const escrowRefundable = refundable.filter((booking) => booking.settlementModel === "ESCROW");
+      let manualRefundable = refundable.filter((booking) => booking.settlementModel !== "ESCROW");
       const tickets = await UserEventTicket.find({ eventId: event._id }).session(session).lean();
-      const { allocateTicketRefunds } = require("../../services/ticketRefundAllocation.service");
-      const refundDocs = require("../../services/ticketRefundAllocation.service").cancellationRefunds(refundable, tickets, event, dueAt);
+
+      let escrowStagedCount = 0;
+      let escrowBatchIds = [];
+      if (escrowRefundable.length > 0) {
+        // Lazy require keeps strict vm unit-test sandboxes for legacy manual flows untouched.
+        const { stageEscrowEventRefunds } = require("../../services/eventEscrowRefund.service");
+        const staged = await stageEscrowEventRefunds({
+          event,
+          bookings: escrowRefundable,
+          tickets,
+          session,
+        });
+        escrowStagedCount = staged.stagedBookings.length;
+        escrowBatchIds = staged.batches.map((b) => String(b._id));
+        if (staged.fallbackManualBookings.length > 0) {
+          manualRefundable = [...manualRefundable, ...staged.fallbackManualBookings];
+        }
+      }
+
+      const refundDocs = manualRefundable.length
+        ? require("../../services/ticketRefundAllocation.service").cancellationRefunds(manualRefundable, tickets, event, dueAt)
+        : [];
       if (refundDocs.length) await EventRefund.insertMany(refundDocs, { session, ordered: true });
 
       event.status = "CANCELLED";
@@ -93,16 +127,26 @@ async function cancelEvent(req, res) {
           actorId: req.user.id,
           summary: `Cancelled event "${event.title}" (${refundable.length} paid order(s))`,
           reason: message.trim(),
-          metadata: { paidOrders: refundable.length, refundDueAt: dueAt },
+          metadata: {
+            paidOrders: refundable.length,
+            escrowOrders: escrowStagedCount,
+            manualOrders: refundDocs.length,
+            escrowBatchIds,
+            refundDueAt: dueAt,
+          },
           req,
           session,
         });
       }
-      return { event, dueAt, paidOrders: refundable.length, recipients };
+      return { event, dueAt, paidOrders: refundable.length, escrowStagedCount, manualRefundCount: refundDocs.length, escrowBatchIds, recipients };
     });
 
     return res.json({ success: true, message: "Event cancelled. Buyer notices are queued for delivery.", data: {
-      paidOrders: outcome.paidOrders, refundDueAt: outcome.dueAt,
+      paidOrders: outcome.paidOrders,
+      escrowStagedCount: outcome.escrowStagedCount,
+      manualRefundCount: outcome.manualRefundCount,
+      escrowBatchIds: outcome.escrowBatchIds,
+      refundDueAt: outcome.dueAt,
       notifications: { queued: outcome.recipients.length },
     } });
   } catch (error) {

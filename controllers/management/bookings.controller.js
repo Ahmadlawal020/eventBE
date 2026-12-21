@@ -7,6 +7,7 @@ const EventCenter = require("../../models/client/eventCenter.schema");
 const {
   recordAdminAction,
 } = require("../../services/management/adminAudit.service");
+const { resolveVenueTimeZone } = require("../../services/locationTimeZone");
 
 const BOOKING_STATUSES = {
   event: ["ACTIVE", "CANCELLED", "COMPLETED"],
@@ -718,169 +719,65 @@ const getVenueCalendar = async (req, res) => {
       return res.status(400).json({ success: false, message: "Choose a valid venue and month." });
     const start = new Date(`${yearMonth}-01T00:00:00Z`), end = new Date(start);
     end.setUTCMonth(end.getUTCMonth() + 1);
+    const queryStart = new Date(start.getTime() - 86400000);
+    const queryEnd = new Date(end.getTime() + 86400000);
     const [bookings, venues, choices] = await Promise.all([
       EventCenterBooking.find({
         ...(venueId ? { eventCenter: venueId } : {}),
         status: { $in: ["ACTIVE", "CONFIRMED", "PENDING_REVIEW", "COMPLETED"] },
-        "selectedDates.date": { $gte: start, $lt: end },
+        "selectedDates.date": { $gte: queryStart, $lt: queryEnd },
         $or: [{ paymentStatus: "COMPLETED" }, { paymentStatus: "PENDING", inventoryReserved: true }],
-      }).populate("eventCenter", "venueName").populate("buyer", "firstName surname email").lean(),
+      }).populate("eventCenter", "venueName timeZone location").populate("buyer", "firstName surname email").lean(),
       EventCenter.find(venueId ? { _id: venueId } : {
         $or: [
-          { "availability.unavailableDates.date": { $gte: start, $lt: end } },
-          { "availability.unavailableSlots.date": { $gte: start, $lt: end } },
+          { "availability.unavailableDates.date": { $gte: queryStart, $lt: queryEnd } },
+          { "availability.unavailableSlots.date": { $gte: queryStart, $lt: queryEnd } },
         ]
-      }).select("venueName availability").lean(),
-      EventCenter.find({ archivedAt: null }).select("venueName").sort({ venueName: 1 }).lean(),
+      }).select("venueName timeZone location availability").lean(),
+      EventCenter.find({ archivedAt: null }).select("venueName timeZone location").sort({ venueName: 1 }).lean(),
     ]);
     const events = [];
-    for (const b of bookings) for (const [i, item] of (b.selectedDates || []).entries()) {
-      const date = dayOf(item.date);
-      if (!date.startsWith(yearMonth)) continue;
-      const buyerName = [b.buyer?.firstName, b.buyer?.surname].filter(Boolean).join(" ").trim();
-      const resolvedName = b.guestDetails?.fullName || buyerName || "Online booking";
-      const resolvedEmail = b.guestDetails?.email || b.buyer?.email || "";
-      events.push({
-        id: `${b._id}-${i}`, bookingId: String(b._id), venueId: String(b.eventCenter?._id || b.eventCenter),
-        venueName: b.eventCenter?.venueName || "Venue", title: resolvedName,
-        clientName: b.guestDetails?.fullName || buyerName || "Guest", clientEmail: resolvedEmail, date,
-        startTime: item.startTime || "00:00", endTime: item.endTime || "24:00",
-        type: b.paymentStatus === "COMPLETED" && b.status !== "PENDING_REVIEW" ? "BOOKING_CONFIRMED" : "BOOKING_PENDING",
-        bookingReference: b.ticketNumber || String(b._id)
-      });
-    }
-    for (const v of venues) for (const field of ["unavailableDates", "unavailableSlots"]) {
-      for (const [i, u] of (v.availability?.[field] || []).entries()) {
-        if (u.type === "BOOKED" || u.holdId) continue;
-        const date = dayOf(u.date || u);
+    for (const b of bookings) {
+      const bookingTz = resolveVenueTimeZone(b);
+      for (const [i, item] of (b.selectedDates || []).entries()) {
+        const date = dayOf(item.date, bookingTz);
         if (!date.startsWith(yearMonth)) continue;
-        const manual = u.type === "MANUAL";
+        const buyerName = [b.buyer?.firstName, b.buyer?.surname].filter(Boolean).join(" ").trim();
+        const resolvedName = b.guestDetails?.fullName || buyerName || "Online booking";
+        const resolvedEmail = b.guestDetails?.email || b.buyer?.email || "";
         events.push({
-          id: `${v._id}-${field}-${i}`, venueId: String(v._id), venueName: v.venueName,
-          title: manual ? `Manual: ${u.clientName || "Guest"}` : "Maintenance / Blackout",
-          clientName: u.clientName || "", clientEmail: u.clientEmail || "", date,
-          startTime: u.startTime || "00:00", endTime: u.endTime || "24:00",
-          type: manual ? "BOOKING_CONFIRMED" : "MAINTENANCE_BLACKOUT",
-          bookingReference: u.bookingId
+          id: `${b._id}-${i}`, bookingId: String(b._id), venueId: String(b.eventCenter?._id || b.eventCenter),
+          venueName: b.eventCenter?.venueName || "Venue", timeZone: bookingTz, title: resolvedName,
+          clientName: b.guestDetails?.fullName || buyerName || "Guest", clientEmail: resolvedEmail, date,
+          startTime: item.startTime || "00:00", endTime: item.endTime || "24:00",
+          type: b.paymentStatus === "COMPLETED" && b.status !== "PENDING_REVIEW" ? "BOOKING_CONFIRMED" : "BOOKING_PENDING",
+          bookingReference: b.ticketNumber || String(b._id)
         });
       }
     }
-    return res.json({ success: true, data: { events, venues: choices.map(v => ({ id: String(v._id), name: v.venueName })) } });
+    for (const v of venues) {
+      const venueTz = resolveVenueTimeZone(v);
+      for (const field of ["unavailableDates", "unavailableSlots"]) {
+        for (const [i, u] of (v.availability?.[field] || []).entries()) {
+          // Management must never access organiser manual/off-platform booking data.
+          if (u.type === "BOOKED" || u.type === "MANUAL" || u.holdId) continue;
+          const date = dayOf(u.date || u, venueTz);
+          if (!date.startsWith(yearMonth)) continue;
+          events.push({
+            id: `${v._id}-${field}-${i}`, venueId: String(v._id), venueName: v.venueName, timeZone: venueTz,
+            title: "Maintenance / Blackout",
+            clientName: "", clientEmail: "", date,
+            startTime: u.startTime || "00:00", endTime: u.endTime || "24:00",
+            type: "MAINTENANCE_BLACKOUT",
+            bookingReference: u.bookingId
+          });
+        }
+      }
+    }
+    return res.json({ success: true, data: { events, venues: choices.map(v => ({ id: String(v._id), name: v.venueName, timeZone: resolveVenueTimeZone(v) })) } });
   } catch (error) {
     console.error("[ADMIN VENUE CALENDAR]", error);
     return res.status(500).json({ success: false, message: "Could not load venue calendar." });
-  }
-};
-
-const getManualVenueBookings = async (req, res) => {
-  try {
-    const { search = "", status = "", paymentStatus = "", venueId = "" } = req.query;
-    const page = positiveInteger(req.query.page, 1);
-    const limit = positiveInteger(req.query.limit, 20, 100);
-
-    const venueFilter = venueId && mongoose.isValidObjectId(venueId)
-      ? { _id: venueId }
-      : {};
-    const venues = await EventCenter.find(venueFilter)
-      .select("venueName images location basePrice availability createdBy createdAt updatedAt")
-      .populate("createdBy", "firstName surname email")
-      .lean();
-
-    const { getManualBookings } = require("../../services/manualBookingRead.service");
-    const BookingOperations = require("../../models/client/bookingOperations.schema");
-
-    const allManual = await getManualBookings(venues);
-    const opsRecords = venues.length
-      ? await BookingOperations.find({
-          eventCenter: { $in: venues.map((v) => v._id) },
-        })
-          .populate("customerId", "firstName surname email")
-          .lean()
-      : [];
-
-    const opsMap = new Map(
-      opsRecords.map((op) => [`${String(op.eventCenter)}:${op.bookingId}`, op]),
-    );
-    const venueCreatorMap = new Map(
-      venues.map((v) => [String(v._id), v.createdBy || null]),
-    );
-
-    let enriched = allManual.map((item) => {
-      const key = `${String(item.eventCenter._id)}:${item.bookingId}`;
-      const ops = opsMap.get(key);
-      return {
-        ...item,
-        organiser: venueCreatorMap.get(String(item.eventCenter._id)) || null,
-        linkedCustomer: ops?.customerId || null,
-        claimPending: Boolean(
-          !ops?.customerId &&
-            ops?.claimExpiresAt &&
-            new Date(ops.claimExpiresAt) > new Date(),
-        ),
-        paymentsCount: ops?.payments?.length || 0,
-        refundsCount: ops?.refunds?.length || 0,
-        eventPurpose: ops?.eventPurpose || "",
-      };
-    });
-
-    if (status && ["ACTIVE", "COMPLETED", "CANCELLED"].includes(status)) {
-      enriched = enriched.filter((b) => b.status === status);
-    }
-    if (
-      paymentStatus &&
-      ["COMPLETED", "PARTIALLY_PAID", "PENDING"].includes(paymentStatus)
-    ) {
-      enriched = enriched.filter((b) => b.paymentStatus === paymentStatus);
-    }
-    if (typeof search === "string" && search.trim()) {
-      const q = search.trim().toLowerCase();
-      enriched = enriched.filter(
-        (b) =>
-          (b.guestName || "").toLowerCase().includes(q) ||
-          (b.guestEmail || "").toLowerCase().includes(q) ||
-          (b.bookingId || "").toLowerCase().includes(q) ||
-          (b.eventCenter?.venueName || "").toLowerCase().includes(q),
-      );
-    }
-
-    enriched.sort(
-      (a, b) =>
-        new Date(b.updatedAt || b.createdAt || 0) -
-        new Date(a.updatedAt || a.createdAt || 0),
-    );
-
-    const metrics = {
-      total: allManual.length,
-      active: allManual.filter((b) => b.status === "ACTIVE").length,
-      completed: allManual.filter((b) => b.status === "COMPLETED").length,
-      cancelled: allManual.filter((b) => b.status === "CANCELLED").length,
-      linkedCustomers: opsRecords.filter((o) => Boolean(o.customerId)).length,
-      checkedIn: allManual.filter((b) => b.checkIn?.isCheckedIn).length,
-    };
-
-    const total = enriched.length;
-    const start = (page - 1) * limit;
-    const items = enriched.slice(start, start + limit);
-
-    return res.status(200).json({
-      success: true,
-      data: {
-        bookings: items,
-        metrics,
-        pagination: {
-          total,
-          page,
-          limit,
-          pages: Math.max(1, Math.ceil(total / limit)),
-        },
-      },
-    });
-  } catch (error) {
-    console.error("[ADMIN MANUAL VENUE BOOKINGS ERROR]", error);
-    return res.status(500).json({
-      success: false,
-      message: "Could not load manual venue bookings",
-    });
   }
 };
 
@@ -889,5 +786,4 @@ module.exports = {
   getBookingDetail,
   updateBookingStatus,
   getVenueCalendar,
-  getManualVenueBookings,
 };

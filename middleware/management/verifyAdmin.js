@@ -27,6 +27,8 @@ const OWNER_ONLY_PREFIXES = new Set([
 // so per-staff pageOverrides are enforced on the server as well as the UI.
 const API_ROUTE_MAP = [
   ["/payments/venue-payouts", ["/payouts"]],
+  ["/payments/event-payouts", ["/payouts"]],
+  ["/payments/paystack-balance", ["/payouts"]],
   ["/payments", ["/ledgers-reports", "/finance-overview"]],
   ["/platform-fees", ["/fees-commissions"]],
   ["/referrals", ["/referrals-affiliates"]],
@@ -34,9 +36,11 @@ const API_ROUTE_MAP = [
   ["/event-center-refunds", ["/event-center-refunds"]],
   ["/event-center-reschedules", ["/event-center-reschedules"]],
   ["/kyc", ["/kyc"]],
+  ["/munasaba-verification", ["/munasaba-verification"]],
+  ["/merchants", ["/merchants-overview", "/merchants", "/merchant-sales"]],
   ["/users", ["/users"]],
   ["/content-moderation", ["/content-moderation"]],
-  ["/reviews", ["/reviews"]],
+  ["/reports", ["/incident-reports"]],
   ["/broadcasts", ["/broadcasts"]],
   ["/support", ["/customer-support-ticket", "/customer-messages"]],
   ["/transfers", ["/event-ticket-transfers", "/event-center-ticket-transfers"]],

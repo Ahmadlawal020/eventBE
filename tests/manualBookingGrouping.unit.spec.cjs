@@ -38,6 +38,7 @@ function controllerHarness(availability = { unavailableDates: [] }, options = {}
         updatedAt ? EventCenter.findOneAndUpdate({ _id: id, updatedAt }, patch) : EventCenter.findByIdAndUpdate(id, patch) };
       if (name.endsWith("/bookingOperations.schema")) return { find: () => ({ lean: async () => options.ledgers || [] }), updateOne: async () => ({ upsertedCount: 1 }) };
       if (name.endsWith("/bookingOperations.service")) return require("../services/bookingOperations.service");
+      if (name.endsWith("/locationTimeZone")) return require("../services/locationTimeZone");
       if (name === "crypto") return require("node:crypto");
       if (name === "mongoose") return { Types: { ObjectId: { isValid: () => true } } };
       if (name.endsWith("/eventCenterSettings.service")) {

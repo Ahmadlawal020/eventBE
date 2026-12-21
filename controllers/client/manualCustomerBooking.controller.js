@@ -48,8 +48,9 @@ exports.invite = handle(async (req,res) => {
   res.json({ data: { token, expiresAt: record.claimExpiresAt } });
 });
 exports.claim = handle(async (req,res) => {
-  if (typeof req.body.token !== "string" || !/^[a-f0-9]{48}$/.test(req.body.token.trim())) throw fail(400,"Enter the booking code shared by the organiser.");
-  const record = await Operations.findOneAndUpdate({ claimHash: hash(req.body.token.trim()), claimExpiresAt: { $gt: new Date() }, customerId: null }, {
+  const cleanToken = typeof req.body.token === "string" ? req.body.token.replace(/\s+/g, "").toLowerCase() : "";
+  if (!/^[a-f0-9]{48}$/.test(cleanToken)) throw fail(400,"Enter the booking code shared by the organiser.");
+  const record = await Operations.findOneAndUpdate({ claimHash: hash(cleanToken), claimExpiresAt: { $gt: new Date() }, customerId: null }, {
     $set: { customerId: req.user.id }, $unset: { claimHash: 1, claimExpiresAt: 1 }, $inc: { revision: 1 },
     $push: { audit: { action: "CUSTOMER_LINKED", actor: req.user.id, at: new Date(), reason: "Customer accepted the organiser's booking code" } },
   }, { new: true });
@@ -57,7 +58,7 @@ exports.claim = handle(async (req,res) => {
   res.json({ data: { bookingId: record.bookingId } });
 });
 exports.mine = handle(async (req,res) => {
-  const records = await Operations.find({ customerId: req.user.id }).lean();
+  const records = await Operations.find({ customerId: req.user.id, bookingId: /^manual-/ }).lean();
   const venues = await Venue.find({ _id: { $in: records.map(r => r.eventCenter) } }).lean();
   const bookings = await require("../../services/manualBookingRead.service").getManualBookings(venues);
   res.json({ data: records.map(record => {
@@ -65,8 +66,11 @@ exports.mine = handle(async (req,res) => {
     if (!b) return null;
     return { bookingId: b.bookingId, venueId: String(record.eventCenter), venueName: b.eventCenter.venueName,
       status: b.status, dates: b.selectedDates, summary: require("../../services/bookingOperations.service").paymentSummary(b,record),
+      cancellationPolicy: record.bookingSnapshot?.cancellationPolicy || {},
+      cancellationFeeReason: record.cancellationFeeReason || "",
       eventPurpose: record.eventPurpose, refunds: (record.refunds || []).map(f => ({ id: f.id, amountMinor: f.amountMinor, status: f.status, sentAt: f.sentAt, confirmedAt: f.confirmedAt })),
-      payments: (record.payments || []).map(p => ({ id: p.id, kind: p.kind, amountMinor: p.amountMinor, at: p.at, reference: p.reference })) };
+      payments: (record.payments || []).map(p => ({ id: p.id, kind: p.kind, amountMinor: p.amountMinor, at: p.at, reference: p.reference, reason: p.reason || "" })),
+      handovers: (record.handovers || []).map(h => ({ sessionId: h.sessionId, checkedOutAt: h.checkedOutAt, cleaned: Boolean(h.cleaned), damageNotes: h.damageNotes || "", overtimeMinutes: Number(h.overtimeMinutes || 0) })) };
   }).filter(Boolean) });
 });
 exports.confirmRefund = handle(async (req,res) => {

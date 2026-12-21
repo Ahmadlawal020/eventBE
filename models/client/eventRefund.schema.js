@@ -85,4 +85,14 @@ eventRefundSchema.index({ eventId: 1, bookingId: 1, ticketId: 1 }, { unique: tru
 eventRefundSchema.index({ ticketId: 1 }, { unique: true, partialFilterExpression: { ticketId: { $type: "objectId" } } });
 eventRefundSchema.index({ organiser: 1, status: 1, dueAt: 1 });
 
+eventRefundSchema.set("toJSON", {
+  transform(_doc, value) {
+    if (value.receipt) delete value.receipt.publicId;
+    delete value.pendingReceiptPublicId;
+    delete value.recoveryHistory;
+    delete value.managementCase;
+    return value;
+  },
+});
+
 module.exports = mongoose.model("EventRefund", eventRefundSchema);

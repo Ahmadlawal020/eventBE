@@ -1441,3 +1441,502 @@ test("venue creation and resubmission save action-required instead of rejecting 
     }
   }
 });
+
+test("relisting a completed event archives soldQuantity, reopens closed sales windows, allows new occurrence purchases, and ignores stale holds", async () => {
+  await validEventFixture();
+  const eventController = require("../controllers/client/event.controller");
+  const pastFrom = new Date("2025-12-20T10:00:00.000Z");
+  const pastTo = new Date("2025-12-21T20:00:00.000Z");
+  await Event.updateOne(
+    { _id: event },
+    { $set: { status: "COMPLETED", occurrence: 0, schedule: { from: pastFrom, to: pastTo } } },
+  );
+  await Ticket.updateOne(
+    { _id: ticket },
+    {
+      $set: {
+        occurrence: 0,
+        totalQuantity: 10,
+        soldQuantity: 10,
+        salesStartAt: new Date("2025-11-01T00:00:00.000Z"),
+        salesEndAt: pastTo,
+      },
+    },
+  );
+  const staleBooking = await EventBooking.create({
+    eventId: event,
+    buyer,
+    occurrence: 0,
+    items: [{ ticketId: ticket, name: "Standard", quantity: 3, pricePerUnit: 10000, totalPrice: 30000 }],
+    subtotalAmount: 30000,
+    totalAmount: 30000,
+    currency: "NGN",
+    paymentMethod: "CARD",
+    paymentStatus: "PENDING",
+    status: "ACTIVE",
+    inventoryReserved: true,
+    reservationExpiresAt: new Date(Date.now() - 60000),
+    paymentReference: "stale-hold-0",
+  });
+  await UserTicket.create([
+    {
+      bookingId: staleBooking._id,
+      eventId: event,
+      ticketTypeId: ticket,
+      owner: buyer,
+      occurrence: 0,
+      ticketName: "Standard",
+      ticketNumber: "OLD-TKT-1",
+      status: "EXPIRED",
+      invalidatedReason: "EVENT_COMPLETED",
+      eventSnapshot: { title: "Payment Test", schedule: { startDate: pastFrom, endDate: pastTo } },
+      ticketSnapshot: { name: "Standard", ticketType: "PAID", price: { amount: 100, currency: "NGN", symbol: "NGN" } },
+    },
+  ]);
+
+  const nextFrom = new Date(Date.now() + 86400000 * 5);
+  const nextTo = new Date(Date.now() + 86400000 * 6);
+  const relistRes = response();
+  await eventController.updateEvent(
+    {
+      params: { id: String(event) },
+      user: { id: String(owner) },
+      body: {
+        previousTicketPolicy: "EXPIRE",
+        schedule: { from: nextFrom.toISOString(), to: nextTo.toISOString() },
+      },
+    },
+    relistRes,
+  );
+  assert.equal(relistRes.code, 200, JSON.stringify(relistRes.body));
+  assert.equal(relistRes.body.reopenedTicketCount, 1);
+  assert.equal(relistRes.body.data.occurrence, 1);
+  assert.equal(relistRes.body.data.status, "LISTED");
+
+  const updatedTier = await Ticket.findById(ticket).lean();
+  assert.equal(updatedTier.occurrence, 1);
+  assert.equal(updatedTier.soldQuantity, 0);
+  assert.equal(updatedTier.totalQuantity, 10);
+  assert.equal(new Date(updatedTier.salesEndAt).getTime(), nextTo.getTime());
+  assert.equal(updatedTier.occurrenceHistory.length, 1);
+  assert.equal(updatedTier.occurrenceHistory[0].occurrence, 0);
+  assert.equal(updatedTier.occurrenceHistory[0].soldQuantity, 10);
+
+  await expireEventReservation(staleBooking._id);
+  assert.equal((await Ticket.findById(ticket)).soldQuantity, 0);
+
+  const reserved = await reserveEventBooking(eventData("relisted-buy-1"));
+  assert.equal(reserved.occurrence, 1);
+  const completed = await completePayment("relisted-buy-1", paid("relisted-buy-1", 20000), {
+    buyerId: String(buyer),
+    kind: "EVENT_TICKET",
+  });
+  assert.equal(completed.conflict, false);
+  assert.equal((await Ticket.findById(ticket)).soldQuantity, 2);
+  assert.equal(await UserTicket.countDocuments({ eventId: event, occurrence: 1, status: "UNREDEEMED" }), 2);
+});
+
+test("dashboard ticket stats accurately track EXPIRE and HONOUR carried-over tickets across occurrences", async () => {
+  await validEventFixture();
+  const eventController = require("../controllers/client/event.controller");
+  const dashboardController = require("../controllers/client/ticketDashboard.controller");
+  const pastFrom = new Date("2025-12-20T10:00:00.000Z");
+  const pastTo = new Date("2025-12-21T20:00:00.000Z");
+  await Event.updateOne(
+    { _id: event },
+    { $set: { status: "COMPLETED", occurrence: 0, schedule: { from: pastFrom, to: pastTo } } },
+  );
+  await Ticket.updateOne({ _id: ticket }, { $set: { occurrence: 0, totalQuantity: 10, soldQuantity: 3, salesEndAt: pastTo } });
+
+  const oldBookingId = oid();
+  await UserTicket.create(
+    [1, 2, 3].map((n) => ({
+      bookingId: oldBookingId,
+      eventId: event,
+      ticketTypeId: ticket,
+      owner: buyer,
+      occurrence: 0,
+      ticketName: "Standard",
+      ticketNumber: `EXP-${n}-${oid()}`,
+      status: "EXPIRED",
+      invalidatedReason: "EVENT_COMPLETED",
+      eventSnapshot: { title: "Past", schedule: { startDate: pastFrom, endDate: pastTo } },
+      ticketSnapshot: { name: "Standard", ticketType: "PAID", price: { amount: 100, currency: "NGN", symbol: "NGN" } },
+    })),
+  );
+
+  const nextFromA = new Date(Date.now() + 86400000 * 5);
+  const nextToA = new Date(Date.now() + 86400000 * 6);
+  const relistA = response();
+  await eventController.updateEvent(
+    {
+      params: { id: String(event) },
+      user: { id: String(owner) },
+      body: { previousTicketPolicy: "EXPIRE", schedule: { from: nextFromA.toISOString(), to: nextToA.toISOString() } },
+    },
+    relistA,
+  );
+  assert.equal(relistA.code, 200, JSON.stringify(relistA.body));
+
+  const statsResA = response();
+  await dashboardController.getSingleEventTicketStats(
+    { params: { eventId: String(event) }, user: { id: String(owner) } },
+    statsResA,
+  );
+  assert.equal(statsResA.code, 200, JSON.stringify(statsResA.body));
+  assert.equal(statsResA.body.data.stats.totalExpired, 3);
+  assert.equal(statsResA.body.data.currentOccurrence, 1);
+  assert.equal(statsResA.body.data.currentOccurrenceStats.expired, 0);
+  assert.equal(statsResA.body.data.currentOccurrenceStats.totalSold, 0);
+
+  const orgResA = response();
+  await dashboardController.getOrganiserTicketStats({ user: { id: String(owner) } }, orgResA);
+  assert.equal(orgResA.code, 200, JSON.stringify(orgResA.body));
+  assert.equal(orgResA.body.data.aggregate.totalExpired, 3);
+
+  // HONOUR scenario: carried-over tickets keep valid future validSchedule and count against current occurrence capacity
+  const baseEvent = await Event.findById(event).lean();
+  const event2 = oid();
+  const ticket2 = oid();
+  await Event.collection.insertOne({
+    ...baseEvent,
+    _id: event2,
+    title: "Honour Carnival",
+    status: "COMPLETED",
+    occurrence: 0,
+    schedule: { from: pastFrom, to: pastTo },
+  });
+  await Ticket.collection.insertOne({
+    _id: ticket2,
+    eventId: event2,
+    occurrence: 0,
+    name: "VIP",
+    ticketType: "PAID",
+    price: { amountCents: 10000 },
+    currency: { code: "NGN", symbol: "NGN" },
+    totalQuantity: 10,
+    soldQuantity: 2,
+    salesEndAt: pastTo,
+  });
+  const booking2Id = oid();
+  await UserTicket.create(
+    [1, 2].map((n) => ({
+      bookingId: booking2Id,
+      eventId: event2,
+      ticketTypeId: ticket2,
+      owner: buyer,
+      occurrence: 0,
+      ticketName: "VIP",
+      ticketNumber: `HON-${n}-${oid()}`,
+      status: "EXPIRED",
+      invalidatedReason: "EVENT_COMPLETED",
+      eventSnapshot: { title: "Honour Carnival", schedule: { startDate: pastFrom, endDate: pastTo } },
+      ticketSnapshot: { name: "VIP", ticketType: "PAID", price: { amount: 100, currency: "NGN", symbol: "NGN" } },
+    })),
+  );
+
+  const nextFromB = new Date(Date.now() + 86400000 * 10);
+  const nextToB = new Date(Date.now() + 86400000 * 11);
+  const relistB = response();
+  await eventController.updateEvent(
+    {
+      params: { id: String(event2) },
+      user: { id: String(owner) },
+      body: { previousTicketPolicy: "HONOUR", schedule: { from: nextFromB.toISOString(), to: nextToB.toISOString() } },
+    },
+    relistB,
+  );
+  assert.equal(relistB.code, 200, JSON.stringify(relistB.body));
+  assert.equal((await Ticket.findById(ticket2)).soldQuantity, 2);
+
+  const statsResB = response();
+  await dashboardController.getSingleEventTicketStats(
+    { params: { eventId: String(event2) }, user: { id: String(owner) } },
+    statsResB,
+  );
+  assert.equal(statsResB.code, 200, JSON.stringify(statsResB.body));
+  assert.equal(statsResB.body.data.stats.totalExpired, 0);
+  assert.equal(statsResB.body.data.currentOccurrence, 1);
+  assert.equal(statsResB.body.data.currentOccurrenceStats.unredeemed, 2);
+  assert.equal(statsResB.body.data.currentOccurrenceStats.expired, 0);
+  assert.equal(statsResB.body.data.currentOccurrenceStats.totalSold, 2);
+});
+
+test("organiser ticket dashboard exposes sorted pending cancellation refunds only to the event owner", async () => {
+  await validEventFixture();
+  const dashboardController = require("../controllers/client/ticketDashboard.controller");
+  const CoOrganiserInvitation = require("../models/client/coOrganiserInvitation.schema");
+  const coOrg = oid();
+  await User.collection.insertOne({
+    _id: coOrg,
+    firstName: "Co",
+    surname: "Host",
+    email: "cohost@example.com",
+  });
+  await Event.updateOne(
+    { _id: event },
+    { $set: { status: "CANCELLED", coOrganisers: [coOrg] } },
+  );
+  await CoOrganiserInvitation.create({
+    host: owner,
+    coOrganiserEmail: "cohost@example.com",
+    coOrganiser: coOrg,
+    status: "ACCEPTED",
+    permissions: ["VIEW_FINANCES", "ALL_ACCESS"],
+    listings: [{ listingType: "Event", listingId: event }],
+  });
+
+  const bookingId = oid();
+  const futureDue = (hours) => new Date(Date.now() + hours * 3600000);
+  const ticketDocs = await UserTicket.create(
+    ["awaiting", "paid", "ready", "overdue", "disputed", "confirmed"].map((tag, idx) => ({
+      bookingId,
+      eventId: event,
+      ticketTypeId: ticket,
+      owner: buyer,
+      occurrence: 0,
+      ticketName: "Standard",
+      ticketNumber: `REF-${tag}-${idx}`,
+      status: "CANCELLED",
+      invalidatedReason: "EVENT_CANCELLED",
+      eventSnapshot: {
+        title: "Payment Test",
+        schedule: { startDate: new Date("2026-12-20T10:00:00Z"), endDate: new Date("2026-12-21T20:00:00Z") },
+      },
+      ticketSnapshot: { name: "Standard", ticketType: "PAID", price: { amount: 100, currency: "NGN", symbol: "NGN" } },
+    })),
+  );
+  await UserTicket.collection.updateOne({ _id: ticketDocs[0]._id }, { $set: { owner: null } });
+
+  await Refund.create([
+    {
+      eventId: event,
+      bookingId,
+      ticketId: ticketDocs[0]._id,
+      buyer,
+      organiser: owner,
+      amountMinor: 10000,
+      currency: "NGN",
+      status: "AWAITING_BUYER_DETAILS",
+      dueAt: futureDue(24),
+    },
+    {
+      eventId: event,
+      bookingId,
+      ticketId: ticketDocs[1]._id,
+      buyer,
+      organiser: owner,
+      amountMinor: 10000,
+      currency: "NGN",
+      status: "MARKED_PAID",
+      markedPaidAt: new Date(),
+      bankDetails: { accountName: "Guest Test", accountNumber: "1112223334", bankCode: "058", bankName: "GTBank" },
+      bankDetailsVersion: 1,
+      dueAt: futureDue(12),
+    },
+    {
+      eventId: event,
+      bookingId,
+      ticketId: ticketDocs[2]._id,
+      buyer,
+      organiser: owner,
+      amountMinor: 10000,
+      currency: "NGN",
+      status: "DUE_FROM_ORGANISER",
+      bankDetailsSubmittedAt: new Date(),
+      bankDetails: { accountName: "Guest Test", accountNumber: "0123456789", bankCode: "058", bankName: "GTBank" },
+      bankDetailsVersion: 1,
+      settlement: { id: "settle-1", bankDetailsVersion: 1, preparedAt: new Date(), preparedBy: owner },
+      receipt: { settlementId: "settle-1", publicId: "receipt-1", format: "png", uploadedAt: new Date() },
+      dueAt: futureDue(48),
+    },
+    {
+      eventId: event,
+      bookingId,
+      ticketId: ticketDocs[3]._id,
+      buyer,
+      organiser: owner,
+      amountMinor: 10000,
+      currency: "NGN",
+      status: "OVERDUE",
+      dueAt: futureDue(-10),
+    },
+    {
+      eventId: event,
+      bookingId,
+      ticketId: ticketDocs[4]._id,
+      buyer,
+      organiser: owner,
+      amountMinor: 10000,
+      currency: "NGN",
+      status: "DISPUTED",
+      disputeReason: "Not received",
+      dueAt: futureDue(5),
+    },
+    {
+      eventId: event,
+      bookingId,
+      ticketId: ticketDocs[5]._id,
+      buyer,
+      organiser: owner,
+      amountMinor: 10000,
+      currency: "NGN",
+      status: "CONFIRMED_BY_BUYER",
+      confirmedAt: new Date(),
+      dueAt: futureDue(-20),
+    },
+  ]);
+
+  const orgRes = response();
+  await dashboardController.getOrganiserTicketStats({ user: { id: String(owner) } }, orgRes);
+  assert.equal(orgRes.code, 200, JSON.stringify(orgRes.body));
+  const agg = orgRes.body.data.aggregate;
+  assert.equal(agg.pendingCancellationRefundCount, 5);
+  assert.equal(agg.pendingCancellationRefunds.length, 5);
+  assert.deepEqual(
+    agg.pendingCancellationRefunds.slice(0, 3).map((r) => r.status),
+    ["OVERDUE", "DISPUTED", "DUE_FROM_ORGANISER"],
+  );
+  const dueItem = agg.pendingCancellationRefunds[2];
+  assert.equal(dueItem.hasBankDetails, true);
+  assert.equal(dueItem.hasPreparedSettlement, true);
+  assert.equal(dueItem.hasUploadedReceipt, true);
+  assert.equal(dueItem.refundAccount.accountNumber, "0123456789");
+  assert.equal(dueItem.ticketTypeId, String(ticket));
+  assert.equal(dueItem.holderId, String(buyer));
+  const anonymizedItem = agg.pendingCancellationRefunds.find((r) => r.ticketId === String(ticketDocs[0]._id));
+  assert.equal(anonymizedItem.holderId, String(ticketDocs[0]._id));
+  assert.equal(orgRes.body.data.events[0].pendingCancellationRefundCount, 5);
+
+  const singleRes = response();
+  await dashboardController.getSingleEventTicketStats(
+    { params: { eventId: String(event) }, user: { id: String(owner) } },
+    singleRes,
+  );
+  assert.equal(singleRes.code, 200);
+  assert.equal(singleRes.body.data.canManageRefunds, true);
+  assert.equal(singleRes.body.data.pendingCancellationRefundCount, 5);
+
+  // Co-organiser must not see direct owner-only ticket refund obligations
+  const coOrgRes = response();
+  await dashboardController.getOrganiserTicketStats({ user: { id: String(coOrg) } }, coOrgRes);
+  assert.equal(coOrgRes.code, 200);
+  assert.equal(coOrgRes.body.data.aggregate.pendingCancellationRefundCount, 0);
+  assert.deepEqual(coOrgRes.body.data.aggregate.pendingCancellationRefunds, []);
+  assert.equal(coOrgRes.body.data.events[0].pendingCancellationRefundCount, 0);
+
+  const coSingleRes = response();
+  await dashboardController.getSingleEventTicketStats(
+    { params: { eventId: String(event) }, user: { id: String(coOrg) } },
+    coSingleRes,
+  );
+  assert.equal(coSingleRes.code, 200);
+  assert.equal(coSingleRes.body.data.canManageRefunds, false);
+  assert.equal(coSingleRes.body.data.pendingCancellationRefundCount, 0);
+});
+
+test("event refund hardening strips sensitive JSON fields, uses settlement-scoped notification keys, clears disputeReason on confirm, and previews refundMinDays", async () => {
+  await validEventFixture();
+  await Event.updateOne(
+    { _id: event },
+    {
+      $set: {
+        cancellationRefundMinDays: 3,
+        cancellationRefundDays: 10,
+        "ticketGuide.cancellationRefundMinDays": 3,
+        "ticketGuide.cancellationRefundDays": 10,
+      },
+    },
+  );
+  const previewRes = response();
+  await cancellationController.cancellationPreview(
+    { params: { id: String(event) }, user: { id: String(owner) } },
+    previewRes,
+  );
+  assert.equal(previewRes.code, 200, JSON.stringify(previewRes.body));
+  assert.equal(previewRes.body.data.refundMinDays, 3);
+  assert.equal(previewRes.body.data.refundDueDays, 10);
+
+  const bookingId = oid();
+  const ticketId = oid();
+  const settlementId = "settle-hardening-1";
+  const createdRefund = await Refund.create({
+    eventId: event,
+    bookingId,
+    ticketId,
+    buyer,
+    organiser: owner,
+    amountMinor: 15000,
+    currency: "NGN",
+    status: "DUE_FROM_ORGANISER",
+    dueAt: new Date(Date.now() + 86400000),
+    bankDetailsSubmittedAt: new Date(),
+    bankDetailsVersion: 1,
+    bankDetails: {
+      accountName: "Guest Test",
+      accountNumber: "0123456789",
+      bankCode: "058",
+      bankName: "GTBank",
+    },
+    settlement: {
+      id: settlementId,
+      bankDetailsVersion: 1,
+      preparedAt: new Date(),
+      preparedBy: owner,
+    },
+    receipt: {
+      settlementId,
+      publicId: "secret-receipt-public-id",
+      format: "png",
+      uploadedAt: new Date(),
+    },
+    pendingReceiptPublicId: "secret-pending-public-id",
+  });
+
+  const serialized = createdRefund.toJSON();
+  assert.equal(serialized.receipt?.publicId, undefined);
+  assert.equal(serialized.pendingReceiptPublicId, undefined);
+  assert.equal(serialized.recoveryHistory, undefined);
+  assert.equal(serialized.managementCase, undefined);
+
+  const paidRes = response();
+  await refundController.markRefundPaid(
+    {
+      params: { refundId: String(createdRefund._id) },
+      user: { id: String(owner) },
+      body: { organiserReference: "TRF-123", settlementId },
+    },
+    paidRes,
+  );
+  assert.equal(paidRes.code, 200, JSON.stringify(paidRes.body));
+
+  const disputedRes = response();
+  await refundController.disputeRefund(
+    {
+      params: { refundId: String(createdRefund._id) },
+      user: { id: String(buyer) },
+      body: { reason: "Still waiting on bank alert" },
+    },
+    disputedRes,
+  );
+  assert.equal(disputedRes.code, 200, JSON.stringify(disputedRes.body));
+  assert.equal((await Refund.findById(createdRefund._id)).disputeReason, "Still waiting on bank alert");
+
+  const confirmRes = response();
+  await refundController.confirmRefund(
+    {
+      params: { refundId: String(createdRefund._id) },
+      user: { id: String(buyer) },
+    },
+    confirmRes,
+  );
+  assert.equal(confirmRes.code, 200, JSON.stringify(confirmRes.body));
+  const finalRefund = await Refund.findById(createdRefund._id).lean();
+  assert.equal(finalRefund.status, "CONFIRMED_BY_BUYER");
+  assert.equal(finalRefund.disputeReason, undefined);
+
+  const outboxKeys = (await Outbox.find({}).lean()).map((o) => o.key);
+  assert.ok(outboxKeys.includes(`refund-paid:${createdRefund._id}:${settlementId}`));
+  assert.ok(outboxKeys.includes(`refund-disputed:${createdRefund._id}:${settlementId}`));
+  assert.ok(outboxKeys.includes(`refund-confirmed:${createdRefund._id}:${settlementId}`));
+});
