@@ -1,7 +1,7 @@
 const express = require("express");
 const router = express.Router();
 const verifyAdmin = require("../../middleware/management/verifyAdmin");
-const { requireAdminRoles } = verifyAdmin;
+const { requireAdminRoles, ROLE_GROUPS } = verifyAdmin;
 const {
   getStaffMembers,
   getStaffById,
@@ -14,16 +14,25 @@ const {
   deleteStaff,
 } = require("../../controllers/management/staff.controller");
 
-router.use(verifyAdmin, requireAdminRoles(["admin", "super_admin", "superadmin"])); // Protect all routes
+const requireStaffRead = requireAdminRoles(
+  [...ROLE_GROUPS.SUPER, ...ROLE_GROUPS.AUDITOR],
+  "Super administrator or auditor access required",
+);
+const requireStaffWrite = requireAdminRoles(
+  ROLE_GROUPS.SUPER,
+  "Super administrator access required",
+);
 
-router.get("/", getStaffMembers);
-router.post("/invite", inviteStaff);
-router.get("/:id", getStaffById);
-router.patch("/:id", updateStaffProfile);
-router.patch("/:id/roles", updateStaffRole);
-router.patch("/:id/status", updateStaffStatus);
-router.patch("/:id/password", updateStaffPassword);
-router.get("/:id/activity", getStaffActivity);
-router.delete("/:id", deleteStaff);
+router.use(verifyAdmin);
+
+router.get("/", requireStaffRead, getStaffMembers);
+router.post("/invite", requireStaffWrite, inviteStaff);
+router.get("/:id", requireStaffRead, getStaffById);
+router.patch("/:id", requireStaffWrite, updateStaffProfile);
+router.patch("/:id/roles", requireStaffWrite, updateStaffRole);
+router.patch("/:id/status", requireStaffWrite, updateStaffStatus);
+router.patch("/:id/password", requireStaffWrite, updateStaffPassword);
+router.get("/:id/activity", requireStaffRead, getStaffActivity);
+router.delete("/:id", requireStaffWrite, deleteStaff);
 
 module.exports = router;

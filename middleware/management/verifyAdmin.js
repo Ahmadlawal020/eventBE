@@ -7,12 +7,38 @@ const ADMIN_ROLES = [
   "admin",
   "super_admin",
   "superadmin",
+  "compliance_auditor",
+  "auditor",
+  "finance_admin",
+  "finance_manager",
+  "finance",
+  "finance_ops",
+  "moderator",
+  "marketplace_ops",
+  "operations_admin",
   "support_admin",
   "support",
-  "finance_admin",
-  "finance",
-  "moderator",
 ];
+
+const ROLE_GROUPS = {
+  SUPER: ["admin", "super_admin", "superadmin"],
+  AUDITOR: ["compliance_auditor", "auditor"],
+  FINANCE_MANAGER: ["admin", "super_admin", "superadmin", "finance_admin", "finance_manager", "finance"],
+  FINANCE_ALL: [
+    "admin",
+    "super_admin",
+    "superadmin",
+    "finance_admin",
+    "finance_manager",
+    "finance",
+    "finance_ops",
+  ],
+  MODERATOR: ["admin", "super_admin", "superadmin", "moderator"],
+  OPS: ["admin", "super_admin", "superadmin", "marketplace_ops", "operations_admin"],
+  SUPPORT: ["admin", "super_admin", "superadmin", "support_admin", "support"],
+};
+
+const READ_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
 // Owner-only governance prefixes can never be granted via pageOverrides.
 const OWNER_ONLY_PREFIXES = new Set([
@@ -26,6 +52,8 @@ const OWNER_ONLY_PREFIXES = new Set([
 // Maps /api/admin/* request paths (relative to /api/admin) to frontend routePaths
 // so per-staff pageOverrides are enforced on the server as well as the UI.
 const API_ROUTE_MAP = [
+  ["/dashboard/overview", ["/super-admin-overview"]],
+  ["/dashboard/analytics", ["/super-admin-overview"]],
   ["/payments/venue-payouts", ["/payouts"]],
   ["/payments/event-payouts", ["/payouts"]],
   ["/payments/paystack-balance", ["/payouts"]],
@@ -37,6 +65,7 @@ const API_ROUTE_MAP = [
   ["/event-center-reschedules", ["/event-center-reschedules"]],
   ["/kyc", ["/kyc"]],
   ["/munasaba-verification", ["/munasaba-verification"]],
+  ["/reviews", ["/content-moderation"]],
   ["/merchants", ["/merchants-overview", "/merchants", "/merchant-sales"]],
   ["/users", ["/users"]],
   ["/content-moderation", ["/content-moderation"]],
@@ -79,12 +108,17 @@ function evaluatePageOverride(staff, adminRelativePath) {
   return { denied: false, granted: false };
 }
 
+function isAuditorOnly(staff) {
+  const roles = staff?.roles || [];
+  if (roles.some((r) => ROLE_GROUPS.SUPER.includes(r))) return false;
+  return roles.some((r) => ROLE_GROUPS.AUDITOR.includes(r));
+}
+
 function requireAdminRoles(allowedRoles, message = "Insufficient administrator permissions") {
-  const allowOwnerOnly = allowedRoles.every((r) =>
-    ["admin", "super_admin", "superadmin"].includes(r),
-  );
+  const allowOwnerOnly = allowedRoles.every((r) => ROLE_GROUPS.SUPER.includes(r));
   return (req, res, next) => {
-    if (!allowOwnerOnly && req.hasPageGrant) return next();
+    const isRead = READ_METHODS.has(req.method);
+    if (!allowOwnerOnly && req.hasPageGrant && isRead) return next();
     const roles = req.managementStaff?.roles || req.user?.roles || [];
     if (!roles.some((role) => allowedRoles.includes(role))) {
       return res.status(403).json({ success: false, message });
@@ -115,6 +149,14 @@ const verifyAdmin = [
         }
       }
 
+      if (isAuditorOnly(staff) && !READ_METHODS.has(req.method)) {
+        return res.status(403).json({
+          success: false,
+          code: "READ_ONLY_ROLE",
+          message: "Compliance auditor accounts have read-only access.",
+        });
+      }
+
       const fullUrl = req.originalUrl ? req.originalUrl.split("?")[0] : "";
       const adminRelPath = fullUrl.startsWith("/api/admin")
         ? fullUrl.slice("/api/admin".length)
@@ -130,7 +172,8 @@ const verifyAdmin = [
           message: "Access to this module has been disabled by an administrator override.",
         });
       }
-      if (overrideResult.granted) {
+      // Custom page overrides grant read visibility only — never elevate into write/approval mutations.
+      if (overrideResult.granted && READ_METHODS.has(req.method)) {
         req.hasPageGrant = true;
       }
 
@@ -143,5 +186,8 @@ const verifyAdmin = [
 
 module.exports = verifyAdmin;
 module.exports.ADMIN_ROLES = ADMIN_ROLES;
+module.exports.ROLE_GROUPS = ROLE_GROUPS;
+module.exports.READ_METHODS = READ_METHODS;
 module.exports.requireAdminRoles = requireAdminRoles;
 module.exports.evaluatePageOverride = evaluatePageOverride;
+module.exports.isAuditorOnly = isAuditorOnly;

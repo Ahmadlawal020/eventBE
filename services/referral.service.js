@@ -164,9 +164,9 @@ const getReferralStats = async (userId) => {
   const durationDays = policy.duration.unit === "DAYS" ? policy.duration.value : policy.duration.unit === "WEEKS" ? policy.duration.value * 7 : null;
   const programEnabled = policy.status === "ACTIVE";
 
-  // 1. Total referred users & organisers
+  // 1. Referred users (name & role only — no email or avatar exposed)
   const referredUsers = await User.find({ referredBy: userId })
-    .select("firstName surname email profilePicture roles createdAt referredAt")
+    .select("firstName surname roles createdAt referredAt")
     .sort({ createdAt: -1 })
     .lean();
 
@@ -248,7 +248,7 @@ const getReferralStats = async (userId) => {
   const availableBalance = Math.max(0, Math.round((totalEarned - paidOut - requestedPayouts) * 100) / 100);
   const unpaidBalance = Math.max(0, Math.round((totalEarned - paidOut) * 100) / 100);
 
-  // 3. Fetch earnings breakdown per referred user
+  // 3. Per-organiser completed commission totals (no salesCount or sensitive fields)
   const userEarningsMap = {};
   const earningsPerUser = await ReferralEarning.aggregate([
     { $match: { referrer: new mongoose.Types.ObjectId(userId), status: "COMPLETED" } },
@@ -256,67 +256,53 @@ const getReferralStats = async (userId) => {
       $group: {
         _id: "$referredUser",
         earned: { $sum: "$commissionAmount" },
-        salesCount: { $sum: 1 },
       },
     },
   ]);
 
   for (const item of earningsPerUser) {
-    userEarningsMap[String(item._id)] = {
-      earned: item.earned,
-      salesCount: item.salesCount,
-    };
+    userEarningsMap[String(item._id)] = Math.round((item.earned || 0) * 100) / 100;
   }
 
-  // 4. Formatted list of referred friends
-  const referralsList = referredUsers.map((u) => {
-    const isOrganiser = u.roles?.includes("organiser");
-    const userStats = userEarningsMap[String(u._id)] || { earned: 0, salesCount: 0 };
+  const referrals = referredUsers.map((u) => {
+    const isOrganiser = Boolean(u.roles?.includes("organiser"));
+    const earned = userEarningsMap[String(u._id)] || 0;
     return {
       id: String(u._id),
-      name: `${u.firstName} ${u.surname}`.trim(),
-      email: u.email,
-      avatar: u.profilePicture?.url || null,
+      name: `${u.firstName || ""} ${u.surname || ""}`.trim() || "Referred Organiser",
       date: u.referredAt || u.createdAt,
       isOrganiser,
       status: isOrganiser ? "Active Organiser" : "Registered",
-      totalEarned: userStats.earned,
-      salesCount: userStats.salesCount,
-      reward: `₦${userStats.earned.toLocaleString()}`,
+      totalEarned: earned,
+      reward: `₦${earned.toLocaleString()}`,
     };
   });
 
-  // 5. Recent referral transactions
+  // 4. Recent referral commission entries (organiser name only — no listing, sale amount, or booking ref)
   const recentEarnings = await ReferralEarning.find({
     referrer: userId,
   })
-    .populate("referredUser", "firstName surname email profilePicture")
-    .populate("eventId", "title")
-    .populate("eventCenterId", "venueName")
+    .populate("referredUser", "firstName surname")
     .sort({ createdAt: -1 })
     .limit(50)
     .lean();
 
   const recentTransactions = recentEarnings.map((item) => {
-    const referredName = item.referredUser
-      ? `${item.referredUser.firstName || ""} ${item.referredUser.surname || ""}`.trim()
-      : "Referred Host";
-    const itemTitle = item.eventId?.title || item.eventCenterId?.venueName || "Booking";
-
+    const isTicket = item.sourceType === "EVENT_TICKET";
+    const referredUserName = item.referredUser
+      ? `${item.referredUser.firstName || ""} ${item.referredUser.surname || ""}`.trim() || "Referred Organiser"
+      : "Referred Organiser";
     return {
       id: String(item._id),
-      referredUserName: referredName,
-      title: `${referredName} - ${itemTitle}`,
-      itemTitle,
+      referredUserName,
+      title: isTicket ? "Event Ticket Commission" : "Venue Booking Commission",
       sourceType: item.sourceType,
       date: item.createdAt,
       amount: item.commissionAmount,
       formattedAmount: `₦${item.commissionAmount.toLocaleString()}`,
-      saleAmount: item.totalAmount,
-      platformFeeAmount: item.platformFeeAmount,
       commissionPercentage: item.commissionPercentage,
       status: item.status,
-      bookingReference: item.bookingReference || `REF-${String(item._id).slice(-6).toUpperCase()}`,
+      reference: `REF-${String(item._id).slice(-6).toUpperCase()}`,
     };
   });
 
@@ -388,7 +374,7 @@ const getReferralStats = async (userId) => {
       duration: policy.duration,
       status: policy.status,
     },
-    referrals: referralsList,
+    referrals,
     recentTransactions,
   };
 };
@@ -482,6 +468,17 @@ const requestReferralPayout = async (userId, { amount, notes } = {}) => {
   }
 
   const referrerObjectId = new mongoose.Types.ObjectId(userId);
+  const hasOpenRequest = await ReferralPayout.exists({
+    referrer: referrerObjectId,
+    status: "REQUESTED",
+  });
+  if (hasOpenRequest) {
+    throw Object.assign(
+      new Error("You already have a pending referral payout request. Wait for management to process it before submitting another."),
+      { statusCode: 409 },
+    );
+  }
+
   const [earnAgg, payoutAgg] = await Promise.all([
     ReferralEarning.aggregate([
       { $match: { referrer: referrerObjectId, status: "COMPLETED" } },
@@ -518,22 +515,31 @@ const requestReferralPayout = async (userId, { amount, notes } = {}) => {
     );
   }
 
-  const created = await ReferralPayout.create({
-    referrer: referrerObjectId,
-    amount: requestedAmount,
-    currency: "NGN",
-    status: "REQUESTED",
-    requestedByRole: "USER",
-    bankDetails: {
-      bankName: user.bankDetails.bankName || "",
-      bankCode: user.bankDetails.bankCode || "",
-      accountName: user.bankDetails.accountName || "",
-      accountNumber: user.bankDetails.accountNumber || "",
-    },
-    notes: typeof notes === "string" ? notes.trim().slice(0, 500) : "",
-  });
-
-  return created;
+  try {
+    const created = await ReferralPayout.create({
+      referrer: referrerObjectId,
+      amount: requestedAmount,
+      currency: "NGN",
+      status: "REQUESTED",
+      requestedByRole: "USER",
+      bankDetails: {
+        bankName: user.bankDetails.bankName || "",
+        bankCode: user.bankDetails.bankCode || "",
+        accountName: user.bankDetails.accountName || "",
+        accountNumber: user.bankDetails.accountNumber || "",
+      },
+      notes: typeof notes === "string" ? notes.trim().slice(0, 500) : "",
+    });
+    return created;
+  } catch (err) {
+    if (err?.code === 11000) {
+      throw Object.assign(
+        new Error("You already have a pending referral payout request. Wait for management to process it before submitting another."),
+        { statusCode: 409 },
+      );
+    }
+    throw err;
+  }
 };
 
 const getUserReferralPayoutReceipt = async (userId, payoutId) => {

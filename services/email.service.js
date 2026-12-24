@@ -1,4 +1,5 @@
 const { Resend } = require("resend");
+const { getPlatformEmailDefaults, isValidEmailAddress } = require("../config/platformEmails");
 
 let resendInstance = null;
 
@@ -14,17 +15,17 @@ function getResendClient() {
   return resendInstance;
 }
 
-const FROM_EMAIL = process.env.EMAIL_FROM || "Munasaba <onboarding@resend.dev>";
-
 /**
  * Send an email via Resend
  * @param {Object} options
  * @param {string} options.to - Recipient email
  * @param {string} options.subject - Email subject
  * @param {string} options.html - HTML body
+ * @param {string|null} [options.replyTo] - Optional Reply-To override (pass null to omit)
+ * @param {string} [options.idempotencyKey] - Optional Resend idempotency key
  * @returns {Promise<Object>} Resend API response or null
  */
-async function sendEmail({ to, subject, html, idempotencyKey }) {
+async function sendEmail({ to, subject, html, replyTo, idempotencyKey }) {
   if (process.env.NODE_ENV === "test") {
     return { id: "test-email-id", to, subject };
   }
@@ -35,11 +36,25 @@ async function sendEmail({ to, subject, html, idempotencyKey }) {
     return null;
   }
 
+  const fromEmail = (process.env.EMAIL_FROM || "").trim() || "Munasaba <onboarding@resend.dev>";
+  const hasReplyToEnv = Boolean(
+    process.env.EMAIL_REPLY_TO || process.env.SUPPORT_EMAIL || process.env.PLATFORM_EMAIL_DOMAIN
+  );
+  let resolvedReplyTo;
+  if (replyTo === null) {
+    resolvedReplyTo = undefined;
+  } else if (isValidEmailAddress(replyTo)) {
+    resolvedReplyTo = replyTo.trim().toLowerCase();
+  } else if (hasReplyToEnv) {
+    resolvedReplyTo = getPlatformEmailDefaults(process.env).replyToEmail;
+  }
+
   const { data, error } = await client.emails.send({
-    from: FROM_EMAIL,
+    from: fromEmail,
     to,
     subject,
     html,
+    ...(resolvedReplyTo ? { replyTo: resolvedReplyTo } : {}),
   }, idempotencyKey ? { idempotencyKey } : undefined);
 
   if (error) {

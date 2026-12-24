@@ -363,6 +363,7 @@ test("getAllMyTickets includes recipientUser venues and excludes merchant walk-i
 
   assert.equal(res.statusCode, 200);
   assert.deepEqual(venueFilter, {
+    paymentStatus: { $in: ["COMPLETED", "REFUNDED", "FAILED_REFUND"] },
     $or: [
       { buyer: "user-1", saleChannel: { $ne: "MERCHANT" } },
       { recipientUser: "user-1" },

@@ -1,6 +1,8 @@
+const crypto = require("crypto");
 const mongoose = require("mongoose");
 const UserEventTicket = require("../../models/client/userEventTicket.schema");
 const EventCenterBooking = require("../../models/client/eventCenterBooking.schema");
+const BookingAttendance = require("../../models/client/bookingAttendance.schema");
 const TicketTransferRequest = require("../../models/client/ticketTransferRequest.schema");
 const User = require("../../models/client/user.schema");
 const { dispatchNotification, NOTIFICATION_TYPES, emailTemplates } = require("../../services/notification");
@@ -55,6 +57,35 @@ function getModelInfo(ticketCategory) {
   return { Model: EventCenterBooking, ownerField: "buyer", prefix: "MNS", qrType: "EVENT_CENTER" };
 }
 
+function venueOwnerFilter(userId) {
+  return {
+    $or: [
+      { buyer: userId, saleChannel: { $ne: "MERCHANT" } },
+      { saleChannel: "MERCHANT", recipientUser: userId },
+    ],
+  };
+}
+
+function getEffectiveVenueOwnerId(booking) {
+  if (!booking) return null;
+  return booking.saleChannel === "MERCHANT" ? booking.recipientUser : booking.buyer;
+}
+
+function isEventTicketExpired(ticket, now = Date.now()) {
+  const end = ticket?.validSchedule?.to || ticket?.eventSnapshot?.schedule?.endDate;
+  if (!end) return false;
+  const endMs = new Date(end).getTime();
+  return !Number.isFinite(endMs) || endMs <= now;
+}
+
+async function hasVenueAttendedSession(bookingId, session = null) {
+  const query = BookingAttendance.exists({
+    bookingId: String(bookingId),
+    status: "ATTENDED",
+  });
+  return Boolean(await (session ? query.session(session) : query));
+}
+
 // ============================================================================
 // HELPER: Validate ticket ownership and status for initiating transfer
 // ============================================================================
@@ -66,7 +97,7 @@ async function validateTicketForTransfer(ticketId, ticketCategory, senderId) {
       _id: ticketId,
       owner: senderId,
       status: "UNREDEEMED",
-    }).populate("eventId", "title status schedule").lean();
+    }).populate("eventId", "title status schedule occurrence").lean();
 
     if (!ticket) {
       const exists = await Model.findById(ticketId).select("owner status").lean();
@@ -75,22 +106,40 @@ async function validateTicketForTransfer(ticketId, ticketCategory, senderId) {
       return { error: { status: 400, message: `Cannot transfer a ticket with status "${exists.status}".` } };
     }
 
+    if (ticket.checkIn?.isCheckedIn || ticket.redeemedAt) {
+      return { error: { status: 409, message: "Redeemed tickets cannot be transferred." } };
+    }
+    if (ticket.refundHold) {
+      return { error: { status: 409, message: "Tickets on refund hold cannot be transferred." } };
+    }
+    if (ticket.eventId?.status === "CANCELLED") {
+      return { error: { status: 409, message: "Cancelled event tickets cannot be transferred." } };
+    }
+    if (isEventTicketExpired(ticket)) {
+      return { error: { status: 409, message: "Expired tickets cannot be transferred." } };
+    }
+    try { require("../../services/eventOccurrence.service").assertTicketOccurrence(ticket, ticket.eventId); }
+    catch { return { error: { status: 409, message: "Expired tickets cannot be transferred." } }; }
     try { require("../../services/eventEntry.service").assertEntryOpen(ticket.eventId); }
-    catch (error) { return { error: { status: 409, message: "Tickets cannot be transferred after this event has ended or closed." } }; }
+    catch { return { error: { status: 409, message: "Tickets cannot be transferred after this event has ended or been cancelled." } }; }
     const eventTitle = ticket.eventSnapshot?.title || ticket.eventId?.title || "an event";
     return { ticket, eventTitle };
   } else {
     const ticket = await Model.findOne({
       _id: ticketId,
-      buyer: senderId,
+      ...venueOwnerFilter(senderId),
       status: { $in: ["ACTIVE", "CONFIRMED"] },
       paymentStatus: "COMPLETED",
     }).populate("eventCenter", "venueName").lean();
 
     if (!ticket) {
-      const exists = await Model.findById(ticketId).select("buyer status paymentStatus").lean();
+      const exists = await Model.findById(ticketId)
+        .select("buyer recipientUser saleChannel status paymentStatus")
+        .lean();
       if (!exists) return { error: { status: 404, message: "Booking not found." } };
-      if (String(exists.buyer) !== senderId) return { error: { status: 403, message: "You do not own this booking." } };
+      if (String(getEffectiveVenueOwnerId(exists) || "") !== String(senderId)) {
+        return { error: { status: 403, message: "You do not own this booking." } };
+      }
       if (exists.paymentStatus !== "COMPLETED") {
         return { error: { status: 409, message: "Only fully paid bookings can be transferred." } };
       }
@@ -99,8 +148,8 @@ async function validateTicketForTransfer(ticketId, ticketCategory, senderId) {
     if (!ticket.ticketNumber) {
       return { error: { status: 409, message: "Booking pass has not been issued yet and cannot be transferred." } };
     }
-    if (ticket.checkIn?.isCheckedIn) {
-      return { error: { status: 409, message: "Checked-in bookings cannot be transferred." } };
+    if (ticket.checkIn?.isCheckedIn || (await hasVenueAttendedSession(ticket._id))) {
+      return { error: { status: 409, message: "Redeemed or checked-in bookings cannot be transferred." } };
     }
     if (ticket.rescheduleCheckoutId) {
       return { error: { status: 409, message: "Finish or wait for your pending reschedule payment to expire before transferring this booking." } };
@@ -192,16 +241,30 @@ const initiateTransfer = async (req, res) => {
 
     const transferRequest = await mongoose.connection.transaction(async session => {
       if (ticketCategory === "USER_EVENT") {
+        if (isEventTicketExpired(ticket)) {
+          throw Object.assign(new Error("Expired tickets cannot be transferred."), { statusCode: 409 });
+        }
         const event = await require("../../models/client/event.schema").findOneAndUpdate({ _id: ticket.eventId?._id || ticket.eventId, status: { $in: ["LISTED", "UNLISTED"] } },
           { $inc: { saleVersion: 1 } }, { new: true, session });
         require("../../services/eventEntry.service").assertEntryOpen(event);
         require("../../services/eventOccurrence.service").assertTicketOccurrence(ticket, event);
-        const current = await UserEventTicket.exists({ _id: ticketId, owner: senderId, status: "UNREDEEMED", refundHold: { $ne: true }, ticketNumber: ticket.ticketNumber }).session(session);
+        const current = await UserEventTicket.exists({
+          _id: ticketId,
+          owner: senderId,
+          status: "UNREDEEMED",
+          "checkIn.isCheckedIn": { $ne: true },
+          redeemedAt: null,
+          refundHold: { $ne: true },
+          ticketNumber: ticket.ticketNumber,
+        }).session(session);
         if (!current) throw Object.assign(new Error("Ticket changed. Refresh before requesting a transfer."), { statusCode: 409 });
       } else {
+        if (await hasVenueAttendedSession(ticketId, session)) {
+          throw Object.assign(new Error("Redeemed or checked-in bookings cannot be transferred."), { statusCode: 409 });
+        }
         const current = await EventCenterBooking.exists({
           _id: ticketId,
-          buyer: senderId,
+          ...venueOwnerFilter(senderId),
           status: { $in: ["ACTIVE", "CONFIRMED"] },
           paymentStatus: "COMPLETED",
           ticketNumber: ticket.ticketNumber,
@@ -253,7 +316,12 @@ const acceptTransfer = async (req, res) => {
       if (!request) throw Object.assign(new Error("Transfer is unavailable or no longer pending."), { statusCode: 409 });
       const { Model, ownerField, prefix, qrType } = getModelInfo(request.ticketCategory);
       const statusFilter = request.ticketCategory === "USER_EVENT"
-        ? { status: "UNREDEEMED", refundHold: { $ne: true } }
+        ? {
+            status: "UNREDEEMED",
+            "checkIn.isCheckedIn": { $ne: true },
+            redeemedAt: null,
+            refundHold: { $ne: true },
+          }
         : {
             status: { $in: ["ACTIVE", "CONFIRMED"] },
             paymentStatus: "COMPLETED",
@@ -264,7 +332,11 @@ const acceptTransfer = async (req, res) => {
             paymentResolutionRequired: { $ne: true },
             "refund.state": { $exists: false },
           };
-      const ticket = await Model.findOne({ _id: request.ticketId, [ownerField]: request.sender, ...statusFilter }).session(session).lean();
+      const senderOwnershipFilter =
+        request.ticketCategory === "USER_EVENT"
+          ? { owner: request.sender }
+          : venueOwnerFilter(request.sender);
+      const ticket = await Model.findOne({ _id: request.ticketId, ...senderOwnershipFilter, ...statusFilter }).session(session).lean();
       if (!ticket) throw Object.assign(new Error("Ticket was used, cancelled, has a pending date change, or was transferred. Refresh your transfers."), { statusCode: 409 });
       const entityId = request.ticketCategory === "USER_EVENT" ? ticket.eventId : ticket.eventCenter;
       if (request.ticketCategory === "USER_EVENT") {
@@ -272,23 +344,62 @@ const acceptTransfer = async (req, res) => {
           { $inc: { saleVersion: 1 } }, { new: true, session });
         require("../../services/eventEntry.service").assertEntryOpen(event);
         require("../../services/eventOccurrence.service").assertTicketOccurrence(ticket, event);
+        if (isEventTicketExpired(ticket)) {
+          throw Object.assign(new Error("Expired tickets cannot be transferred."), { statusCode: 409 });
+        }
       } else {
+        if (await hasVenueAttendedSession(request.ticketId, session)) {
+          throw Object.assign(new Error("Redeemed or checked-in bookings cannot be transferred."), { statusCode: 409 });
+        }
         require("../../services/venueLifecycle.service").assertFutureBooking(ticket);
       }
       const newTicketNumber = generateTicketNumber(prefix);
-      const changes = { [ownerField]: userId, ticketNumber: newTicketNumber, qrPayload: generateQRPayload(newTicketNumber, entityId, qrType) };
-      if (request.ticketCategory !== "USER_EVENT") {
+      const newQrPayload = generateQRPayload(newTicketNumber, entityId, qrType);
+      const recipient = await User.findById(userId)
+        .select("firstName surname email phoneNumber")
+        .session(session)
+        .lean();
+      const changes = {
+        [ownerField]: userId,
+        ticketNumber: newTicketNumber,
+        qrPayload: newQrPayload,
+      };
+      if (request.ticketCategory === "USER_EVENT") {
+        changes.walkInBuyer = false;
+        if (recipient) {
+          Object.assign(changes, {
+            "guestDetails.fullName": `${recipient.firstName || ""} ${recipient.surname || ""}`.trim(),
+            "guestDetails.email": recipient.email || "",
+            "guestDetails.phoneNumber": recipient.phoneNumber || "",
+          });
+        }
+      } else {
         if (!ticket.originalBuyer) {
-          changes.originalBuyer = ticket.buyer;
+          changes.originalBuyer = getEffectiveVenueOwnerId(ticket) || ticket.buyer;
         }
         if (!ticket.originalGuestDetails?.fullName && ticket.guestDetails) {
           changes.originalGuestDetails = ticket.guestDetails;
         }
-        const recipient = await User.findById(userId).select("firstName surname email phoneNumber").session(session).lean();
-        if (recipient) Object.assign(changes, { "guestDetails.fullName": `${recipient.firstName} ${recipient.surname}`.trim(), "guestDetails.email": recipient.email, ...(recipient.phoneNumber ? { "guestDetails.phoneNumber": recipient.phoneNumber } : {}) });
+        changes.recipientUser = ticket.saleChannel === "MERCHANT" ? userId : null;
+        if (recipient) {
+          Object.assign(changes, {
+            "guestDetails.fullName": `${recipient.firstName || ""} ${recipient.surname || ""}`.trim(),
+            "guestDetails.email": recipient.email || "",
+            "guestDetails.phoneNumber": recipient.phoneNumber || "",
+          });
+        }
       }
-      const updatedTicket = await Model.findOneAndUpdate({ _id: request.ticketId, ticketNumber: ticket.ticketNumber, [ownerField]: request.sender, ...statusFilter },
-        { $set: changes, $push: { transferHistory: { fromUser: request.sender, toUser: userId, transferredAt: new Date(), previousTicketNumber: ticket.ticketNumber } } }, { new: true, session });
+      const transferEntry = {
+        fromUser: request.sender,
+        toUser: userId,
+        transferredAt: new Date(),
+        previousTicketNumber: ticket.ticketNumber,
+        ...(ticket.qrPayload
+          ? { previousQrHash: crypto.createHash("sha256").update(ticket.qrPayload).digest("hex") }
+          : {}),
+      };
+      const updatedTicket = await Model.findOneAndUpdate({ _id: request.ticketId, ticketNumber: ticket.ticketNumber, ...senderOwnershipFilter, ...statusFilter },
+        { $set: changes, $push: { transferHistory: transferEntry } }, { new: true, session });
       if (!updatedTicket) throw Object.assign(new Error("Ticket changed. Refresh before accepting again."), { statusCode: 409 });
       const { recordEventActivity, recordVenueActivity } = require("../../services/recordAudit.service");
       if (request.ticketCategory === "USER_EVENT") {
@@ -339,6 +450,7 @@ const acceptTransfer = async (req, res) => {
       data: {
         ticketId: updatedTicket._id,
         newTicketNumber,
+        qrRotated: true,
       },
     });
   } catch (error) {
@@ -480,33 +592,60 @@ const getPendingTransfers = async (req, res) => {
 
       if (request.ticketCategory === "USER_EVENT") {
         ticket = await UserEventTicket.findById(request.ticketId)
-          .select("eventSnapshot ticketSnapshot ticketName status eventId occurrence validSchedule owner refundHold")
+          .select("eventSnapshot ticketSnapshot ticketName status eventId occurrence validSchedule owner refundHold checkIn redeemedAt")
           .populate("eventId", "status schedule occurrence")
           .lean();
         eventTitle = ticket?.eventSnapshot?.title || "Event";
         ticketName = ticket?.ticketSnapshot?.name || ticket?.ticketName || "Ticket";
         // A list read must not cancel a request using a stale snapshot. Admission
         // and transfer acceptance share the current occurrence/end-time rules.
-        if (!ticket || ticket.status !== "UNREDEEMED" || ticket.refundHold ||
-          String(ticket.owner) !== String(request.sender?._id || request.sender)) continue;
+        if (
+          !ticket ||
+          ["REDEEMED", "CANCELLED", "EXPIRED"].includes(ticket.status) ||
+          ticket.checkIn?.isCheckedIn ||
+          ticket.redeemedAt ||
+          isEventTicketExpired(ticket) ||
+          ticket.eventId?.status === "CANCELLED"
+        ) {
+          expiredIds.push(request._id);
+          continue;
+        }
+        if (
+          ticket.status !== "UNREDEEMED" ||
+          ticket.refundHold ||
+          String(ticket.owner) !== String(request.sender?._id || request.sender)
+        ) {
+          continue;
+        }
         try {
           require("../../services/eventEntry.service").assertEntryOpen(ticket.eventId);
           require("../../services/eventOccurrence.service").assertTicketOccurrence(ticket, ticket.eventId);
-        } catch { continue; }
+        } catch {
+          expiredIds.push(request._id);
+          continue;
+        }
         schedule = {
           startDate: ticket.validSchedule?.from || ticket.eventId?.schedule?.from || ticket.eventSnapshot?.schedule?.startDate,
           endDate: ticket.validSchedule?.to || ticket.eventId?.schedule?.to || ticket.eventSnapshot?.schedule?.endDate,
         };
       } else {
         ticket = await EventCenterBooking.findById(request.ticketId)
-          .select("venueSnapshot eventCenter selectedDates bookingUnit status checkIn")
+          .select("venueSnapshot eventCenter selectedDates bookingUnit status checkIn buyer recipientUser saleChannel")
           .populate("eventCenter", "venueName")
           .lean();
+        if (!ticket || String(getEffectiveVenueOwnerId(ticket) || "") !== String(request.sender?._id || request.sender)) {
+          continue;
+        }
         const venuePres = resolveVenueTransferPresentation(ticket);
         eventTitle = venuePres.venueName;
         ticketName = "Venue Booking";
         schedule = venuePres.schedule;
-        if (venuePres.hasStarted || ticket?.checkIn?.isCheckedIn) {
+        if (
+          venuePres.hasStarted ||
+          ticket?.checkIn?.isCheckedIn ||
+          ["CANCELLED", "COMPLETED", "EXPIRED"].includes(ticket.status) ||
+          (await hasVenueAttendedSession(ticket._id))
+        ) {
           expiredIds.push(request._id);
           continue;
         }
@@ -614,17 +753,30 @@ const getTransferHistory = async (req, res) => {
   }
 
   try {
-    const { Model, ownerField } = getModelInfo(ticketCategory);
+    const { Model } = getModelInfo(ticketCategory);
+    const accessOr =
+      ticketCategory === "USER_EVENT"
+        ? [
+            { owner: userId },
+            { "transferHistory.fromUser": userId },
+            { "transferHistory.toUser": userId },
+          ]
+        : [
+            { buyer: userId, saleChannel: { $ne: "MERCHANT" } },
+            { saleChannel: "MERCHANT", recipientUser: userId },
+            { "transferHistory.fromUser": userId },
+            { "transferHistory.toUser": userId },
+          ];
+    const selectFields =
+      ticketCategory === "USER_EVENT"
+        ? "transferHistory ticketNumber owner"
+        : "transferHistory ticketNumber buyer recipientUser saleChannel";
 
     const ticket = await Model.findOne({
       _id: ticketId,
-      $or: [
-        { [ownerField]: userId },
-        { "transferHistory.fromUser": userId },
-        { "transferHistory.toUser": userId },
-      ],
+      $or: accessOr,
     })
-      .select("transferHistory ticketNumber " + ownerField)
+      .select(selectFields)
       .populate("transferHistory.fromUser", "firstName surname email")
       .populate("transferHistory.toUser", "firstName surname email")
       .lean();
@@ -633,10 +785,15 @@ const getTransferHistory = async (req, res) => {
       return res.status(404).json({ success: false, message: "Ticket not found." });
     }
 
+    const isCurrentOwner =
+      ticketCategory === "USER_EVENT"
+        ? String(ticket.owner) === String(userId)
+        : String(getEffectiveVenueOwnerId(ticket) || "") === String(userId);
+
     res.status(200).json({
       success: true,
       data: {
-        ...(String(ticket[ownerField]) === String(userId) ? { currentTicketNumber: ticket.ticketNumber } : {}),
+        ...(isCurrentOwner ? { currentTicketNumber: ticket.ticketNumber } : {}),
         transfers: ticket.transferHistory || [],
       },
     });
@@ -673,9 +830,13 @@ const getTransferRequestDetails = async (req, res) => {
     let ticketName = "";
     let ticketDetails = {};
 
+    let ticketTransferable = true;
+    let ticketUnavailableReason = null;
+
     if (request.ticketCategory === "USER_EVENT") {
       ticket = await UserEventTicket.findById(request.ticketId)
-        .select("eventSnapshot ticketSnapshot ticketName ticketNumber status owner validSchedule")
+        .select("eventSnapshot ticketSnapshot ticketName ticketNumber status owner validSchedule checkIn redeemedAt refundHold occurrence eventId")
+        .populate("eventId", "status schedule occurrence")
         .lean();
       eventTitle = ticket?.eventSnapshot?.title || "Event";
       ticketName = ticket?.ticketSnapshot?.name || ticket?.ticketName || "Ticket";
@@ -690,10 +851,34 @@ const getTransferRequestDetails = async (req, res) => {
         ...(String(ticket?.owner) === String(userId) ? { ticketNumber: ticket.ticketNumber } : {}),
         status: ticket?.status,
       };
+      if (!ticket) {
+        ticketTransferable = false;
+        ticketUnavailableReason = "This ticket is no longer available.";
+      } else if (ticket.status === "REDEEMED" || ticket.checkIn?.isCheckedIn || ticket.redeemedAt) {
+        ticketTransferable = false;
+        ticketUnavailableReason = "Redeemed tickets cannot be transferred.";
+      } else if (ticket.status === "CANCELLED" || ticket.eventId?.status === "CANCELLED") {
+        ticketTransferable = false;
+        ticketUnavailableReason = "Cancelled event tickets cannot be transferred.";
+      } else if (ticket.status === "EXPIRED" || isEventTicketExpired(ticket)) {
+        ticketTransferable = false;
+        ticketUnavailableReason = "Expired tickets cannot be transferred.";
+      } else if (ticket.refundHold) {
+        ticketTransferable = false;
+        ticketUnavailableReason = "Tickets on refund hold cannot be transferred.";
+      } else {
+        try {
+          require("../../services/eventEntry.service").assertEntryOpen(ticket.eventId);
+          require("../../services/eventOccurrence.service").assertTicketOccurrence(ticket, ticket.eventId);
+        } catch {
+          ticketTransferable = false;
+          ticketUnavailableReason = "This ticket is expired or no longer valid for transfer.";
+        }
+      }
     } else {
       ticket = await EventCenterBooking.findById(request.ticketId)
         .select(
-          "venueSnapshot eventCenter selectedDates bookingUnit ticketNumber status totalPrice buyer",
+          "venueSnapshot eventCenter selectedDates bookingUnit ticketNumber status paymentStatus checkIn refund paymentResolutionRequired rescheduleCheckoutId rescheduleRequest totalPrice buyer recipientUser saleChannel",
         )
         .populate("eventCenter", "venueName images location")
         .lean();
@@ -705,9 +890,31 @@ const getTransferRequestDetails = async (req, res) => {
         location: venuePres.location,
         coverImage: venuePres.coverImage,
         price: ticket?.totalPrice,
-        ...(String(ticket?.buyer) === String(userId) ? { ticketNumber: ticket.ticketNumber } : {}),
+        ...(String(getEffectiveVenueOwnerId(ticket) || "") === String(userId) ? { ticketNumber: ticket.ticketNumber } : {}),
         status: ticket?.status,
       };
+      if (!ticket) {
+        ticketTransferable = false;
+        ticketUnavailableReason = "This booking is no longer available.";
+      } else if (ticket.status === "CANCELLED") {
+        ticketTransferable = false;
+        ticketUnavailableReason = "Cancelled bookings cannot be transferred.";
+      } else if (ticket.checkIn?.isCheckedIn || (await hasVenueAttendedSession(ticket._id))) {
+        ticketTransferable = false;
+        ticketUnavailableReason = "Redeemed or checked-in bookings cannot be transferred.";
+      } else if (["COMPLETED", "EXPIRED"].includes(ticket.status) || venuePres.hasStarted) {
+        ticketTransferable = false;
+        ticketUnavailableReason = "Expired or started bookings cannot be transferred.";
+      } else if (ticket.paymentStatus !== "COMPLETED" || !["ACTIVE", "CONFIRMED"].includes(ticket.status)) {
+        ticketTransferable = false;
+        ticketUnavailableReason = "This booking is not eligible for transfer.";
+      } else if (ticket.paymentResolutionRequired || ticket.refund?.state) {
+        ticketTransferable = false;
+        ticketUnavailableReason = "Bookings with an unresolved payment or refund cannot be transferred.";
+      } else if (ticket.rescheduleCheckoutId || ticket.rescheduleRequest?.status === "PENDING") {
+        ticketTransferable = false;
+        ticketUnavailableReason = "Finish or withdraw pending reschedule changes before transferring this booking.";
+      }
     }
 
     res.status(200).json({
@@ -717,6 +924,8 @@ const getTransferRequestDetails = async (req, res) => {
         eventTitle,
         ticketName,
         ticketDetails,
+        ticketTransferable,
+        ticketUnavailableReason,
       },
     });
   } catch (error) {

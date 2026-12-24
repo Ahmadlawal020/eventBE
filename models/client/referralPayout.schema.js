@@ -6,7 +6,6 @@ const referralPayoutSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
       required: true,
-      index: true,
     },
     amount: {
       type: Number,
@@ -75,6 +74,10 @@ const referralPayoutSchema = new mongoose.Schema(
 );
 
 referralPayoutSchema.index({ referrer: 1, status: 1, createdAt: -1 });
+referralPayoutSchema.index(
+  { referrer: 1 },
+  { unique: true, partialFilterExpression: { status: "REQUESTED" } },
+);
 referralPayoutSchema.plugin(require("../plugins/legalHoldGuard"), { label: "Referral payout" });
 
 module.exports = mongoose.model("ReferralPayout", referralPayoutSchema);

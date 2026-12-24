@@ -574,6 +574,19 @@ const adminManualCheckIn = async (req, res) => {
       .lean();
 
     if (!existing) {
+      const {
+        TRANSFERRED_QR_CODE,
+        TRANSFERRED_QR_MESSAGE,
+        findTransferredEventTicketByOldNumber,
+      } = require("../../services/ticketQrSecurity.service");
+      const transferred = await findTransferredEventTicketByOldNumber(ticketNumber);
+      if (transferred) {
+        return res.status(409).json({
+          success: false,
+          code: TRANSFERRED_QR_CODE,
+          message: TRANSFERRED_QR_MESSAGE,
+        });
+      }
       return res.status(404).json({
         success: false,
         message: `Ticket ${ticketNumber} was not found.`,

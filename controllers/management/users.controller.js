@@ -630,7 +630,26 @@ const getUserDetails = async (req, res) => {
       };
     });
 
-    // 9. High-level Summary Metrics
+    // 9. High-level Summary Metrics (redact financial figures unless caller has finance/audit/super role)
+    const callerRoles = (req.managementStaff?.roles || req.user?.roles || []).map((r) =>
+      String(r).toLowerCase(),
+    );
+    const canViewFinancials =
+      !req.managementStaff?.dataRestrictions?.includes("financial_data") &&
+      callerRoles.some((r) =>
+        [
+          "admin",
+          "super_admin",
+          "superadmin",
+          "compliance_auditor",
+          "auditor",
+          "finance_admin",
+          "finance_manager",
+          "finance",
+          "finance_ops",
+        ].includes(r),
+      );
+
     const summary = {
       dayJoined: user.createdAt,
       lastLoginAt: user.lastLoginAt,
@@ -641,13 +660,13 @@ const getUserDetails = async (req, res) => {
       isIdentityVerified: user.isIdentityVerified,
       totalEventsOrganised: annotatedEvents.length,
       totalEventCentersOwned: annotatedEventCenters.length,
-      totalTicketSalesRevenue: ticketSalesStats.grossRevenue,
-      totalTicketSalesNet: ticketSalesStats.netPayout,
+      totalTicketSalesRevenue: canViewFinancials ? ticketSalesStats.grossRevenue : 0,
+      totalTicketSalesNet: canViewFinancials ? ticketSalesStats.netPayout : 0,
       totalTicketsSold: ticketSalesStats.totalTicketsSold,
-      totalVenueBookingRevenue: venueBookingsStats.grossRevenue,
-      totalVenueBookingNet: venueBookingsStats.netPayout,
+      totalVenueBookingRevenue: canViewFinancials ? venueBookingsStats.grossRevenue : 0,
+      totalVenueBookingNet: canViewFinancials ? venueBookingsStats.netPayout : 0,
       totalVenueBookingsCount: venueBookingsStats.completedBookingsCount,
-      totalReferralEarnings: affiliationStats.totalEarnings,
+      totalReferralEarnings: canViewFinancials ? affiliationStats.totalEarnings : 0,
       totalReferredUsers: affiliationStats.referredUsersCount,
       totalScansPerformed: ticketScansStats.scansPerformedCount,
       totalAttendeeScansReceived: attendeeEventScansCount + attendeeVenueScansCount,
@@ -660,12 +679,14 @@ const getUserDetails = async (req, res) => {
         summary,
         events: annotatedEvents,
         eventCenters: annotatedEventCenters,
-        earnings: {
-          ticketSales: ticketSalesStats,
-          venueBookings: venueBookingsStats,
-          affiliation: affiliationStats,
-          organiserFinanceAudit,
-        },
+        earnings: canViewFinancials
+          ? {
+              ticketSales: ticketSalesStats,
+              venueBookings: venueBookingsStats,
+              affiliation: affiliationStats,
+              organiserFinanceAudit,
+            }
+          : null,
         ticketScans: ticketScansStats,
         customerActivity: {
           eventBookings: customerEventBookings,

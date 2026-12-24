@@ -225,6 +225,25 @@ const handleSignup = asyncHandler(async (req, res) => {
     await newUser.save({ session });
   });
 
+  if (userData.referredBy) {
+    const { dispatchNotification } = require("../../services/notification");
+    const { NOTIFICATION_TYPES } = require("../../constants/notificationTypes");
+    const joinedName = `${newUser.firstName || ""} ${newUser.surname || ""}`.trim() || "A new user";
+    dispatchNotification({
+      recipient: userData.referredBy,
+      sender: newUser._id,
+      type: NOTIFICATION_TYPES.REFERRAL_REWARD,
+      title: "New Referral Joined!",
+      message: `${joinedName} signed up using your referral code. You will earn commission on their eligible ticket sales and venue bookings.`,
+      referenceId: newUser._id,
+      referenceType: "User",
+      data: {
+        screen: "Referral",
+        referredUserId: String(newUser._id),
+      },
+    }).catch((err) => console.error("[REFERRAL SIGNUP NOTIFY]", err?.message || err));
+  }
+
   res.status(201).json({
     success: true,
     message: "Signup successful",
@@ -237,6 +256,8 @@ const handleSignup = asyncHandler(async (req, res) => {
         roles: newUser.roles,
         authProvider: newUser.authProvider,
         googleId: newUser.googleId,
+        appleId: newUser.appleId,
+        privacyPreferences: newUser.privacyPreferences,
         profilePicture: newUser.profilePicture,
         referralCode: newUser.referralCode,
         isEmailVerified: newUser.isEmailVerified,
@@ -269,11 +290,15 @@ const handleLogin = asyncHandler(async (req, res) => {
 
   if (foundUser.isActive === false) return res.status(403).json({ success: false, message: "Account is suspended." });
 
-  // Handle OAuth users who try to login via password without setting one
-  if ((foundUser.authProvider === 'google' || foundUser.authProvider === 'apple') && !foundUser.password) {
-    return res
-      .status(400)
-      .json({ success: false, message: foundUser.authProvider === 'apple' ? "Please sign in with Apple" : "Please login with Google" });
+  // Handle accounts without a local password before bcrypt.compare
+  if (!foundUser.password) {
+    const msg =
+      foundUser.authProvider === "apple"
+        ? "Please sign in with Apple"
+        : foundUser.authProvider === "google"
+        ? "Please login with Google"
+        : "No password is set for this account yet. Use Forgot password to create one.";
+    return res.status(400).json({ success: false, message: msg });
   }
 
   const match = await bcrypt.compare(password, foundUser.password);
@@ -298,6 +323,8 @@ const handleLogin = asyncHandler(async (req, res) => {
         roles: foundUser.roles,
         authProvider: foundUser.authProvider,
         googleId: foundUser.googleId,
+        appleId: foundUser.appleId,
+        privacyPreferences: foundUser.privacyPreferences,
         profilePicture: foundUser.profilePicture,
         isEmailVerified: foundUser.isEmailVerified,
         isPhoneVerified: foundUser.isPhoneVerified,
@@ -369,6 +396,8 @@ const handleRefreshToken = asyncHandler(async (req, res) => {
         roles: foundUser.roles,
         authProvider: foundUser.authProvider,
         googleId: foundUser.googleId,
+        appleId: foundUser.appleId,
+        privacyPreferences: foundUser.privacyPreferences,
         profilePicture: foundUser.profilePicture,
         isEmailVerified: foundUser.isEmailVerified,
         isPhoneVerified: foundUser.isPhoneVerified,
@@ -484,6 +513,8 @@ const handleGoogleAuth = asyncHandler(async (req, res) => {
           roles: user.roles,
           authProvider: user.authProvider,
           googleId: user.googleId,
+          appleId: user.appleId,
+          privacyPreferences: user.privacyPreferences,
           profilePicture: user.profilePicture,
           isEmailVerified: user.isEmailVerified,
           isPhoneVerified: user.isPhoneVerified,
@@ -607,6 +638,7 @@ const handleAppleAuth = asyncHandler(async (req, res) => {
           authProvider: user.authProvider,
           googleId: user.googleId,
           appleId: user.appleId,
+          privacyPreferences: user.privacyPreferences,
           profilePicture: user.profilePicture,
           isEmailVerified: user.isEmailVerified,
           isPhoneVerified: user.isPhoneVerified,

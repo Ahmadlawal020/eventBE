@@ -1,7 +1,7 @@
 const express = require("express");
 const router = express.Router();
 const verifyAdmin = require("../../middleware/management/verifyAdmin");
-const { requireAdminRoles } = verifyAdmin;
+const { requireAdminRoles, ROLE_GROUPS } = verifyAdmin;
 const {
   getBookings,
   getBookingDetail,
@@ -9,15 +9,30 @@ const {
   getVenueCalendar,
 } = require("../../controllers/management/bookings.controller");
 
-router.get("/calendar", verifyAdmin, getVenueCalendar);
-router.get("/", verifyAdmin, getBookings);
-router.get("/:type/:id", verifyAdmin, getBookingDetail);
+const requireCalendarRead = requireAdminRoles(
+  [...ROLE_GROUPS.SUPER, ...ROLE_GROUPS.AUDITOR, ...ROLE_GROUPS.OPS, ...ROLE_GROUPS.SUPPORT],
+  "Operations, support, or auditor access required",
+);
+const requireBookingsRead = requireAdminRoles(
+  [
+    ...ROLE_GROUPS.SUPER,
+    ...ROLE_GROUPS.AUDITOR,
+    ...ROLE_GROUPS.FINANCE_ALL,
+    ...ROLE_GROUPS.OPS,
+    ...ROLE_GROUPS.SUPPORT,
+  ],
+  "Finance, operations, support, or auditor access required",
+);
+
+router.get("/calendar", verifyAdmin, requireCalendarRead, getVenueCalendar);
+router.get("/", verifyAdmin, requireBookingsRead, getBookings);
+router.get("/:type/:id", verifyAdmin, requireBookingsRead, getBookingDetail);
 router.patch(
   "/:type/:id/status",
   verifyAdmin,
   requireAdminRoles(
-    ["admin", "super_admin", "superadmin", "support_admin", "finance_admin", "finance"],
-    "Operations or finance admin access required",
+    ROLE_GROUPS.OPS,
+    "Marketplace operations or super administrator access required",
   ),
   updateBookingStatus,
 );

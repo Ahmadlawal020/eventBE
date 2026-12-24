@@ -42,6 +42,7 @@ function generateQRPayload(ticketNumber, entityId, type) {
     tn: ticketNumber,
     [type === "EVENT" ? "eid" : "ecid"]: entityId.toString(),
     ts: Date.now(),
+    jti: crypto.randomBytes(6).toString("hex"),
     v: 1,
     type,
   };
@@ -89,8 +90,29 @@ function verifyQRPayload(qrString) {
   }
 }
 
+/**
+ * Verify that a presented QR payload exactly matches the ticket's active QR payload.
+ * Returns true when either value is missing (manual check-in or legacy tickets).
+ * @param {string|undefined|null} presentedQrPayload
+ * @param {string|undefined|null} storedQrPayload
+ * @returns {boolean}
+ */
+function matchesActiveQRPayload(presentedQrPayload, storedQrPayload) {
+  if (!presentedQrPayload || !storedQrPayload) return true;
+  if (typeof presentedQrPayload !== "string" || typeof storedQrPayload !== "string") {
+    return false;
+  }
+  const presentedBuf = Buffer.from(presentedQrPayload, "utf8");
+  const storedBuf = Buffer.from(storedQrPayload, "utf8");
+  return (
+    presentedBuf.length === storedBuf.length &&
+    crypto.timingSafeEqual(presentedBuf, storedBuf)
+  );
+}
+
 module.exports = {
   generateTicketNumber,
   generateQRPayload,
   verifyQRPayload,
+  matchesActiveQRPayload,
 };

@@ -9,9 +9,11 @@ function publicListing(item) {
     !["UNLISTED", "CANCELLED"].includes(item.moderation?.status);
 }
 function eventEligible(item, now = new Date()) {
-  return publicListing(item) && Number.isFinite(+new Date(item.schedule?.from)) &&
-    +new Date(item.schedule.from) > +now &&
-    (!item.schedule.to || +new Date(item.schedule.to) >= +new Date(item.schedule.from));
+  const from = +new Date(item?.schedule?.from);
+  const hasTo = item?.schedule?.to != null;
+  const to = hasTo ? +new Date(item.schedule.to) : null;
+  return publicListing(item) && Number.isFinite(from) &&
+    (!hasTo ? from > +now : Number.isFinite(to) && to >= from && to > +now);
 }
 function ageEligible(event, dob, now = new Date()) {
   const min = event.ageRestriction?.minAge, max = event.ageRestriction?.maxAge;

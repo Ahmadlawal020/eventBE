@@ -186,6 +186,15 @@ async function updateVenuePayout(req, res) {
     if (!["RETRY", "MARK_SETTLED", "FREEZE", "UNFREEZE", "CANCEL"].includes(action)) {
       return res.status(400).json({ success: false, message: "Invalid payout action" });
     }
+    if (
+      (["MARK_SETTLED", "RETRY", "CANCEL"].includes(action) || req.body?.acknowledgeRefundDebt === true) &&
+      !paymentExceptions.allowedTreasury(req)
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: "Finance manager access required to settle, retry, cancel payouts, or override refund debt locks.",
+      });
+    }
     const payout = await Payout.findById(id).select("+receipt.publicId");
     if (!payout) {
       return res.status(404).json({ success: false, message: "Payout not found" });
@@ -406,7 +415,7 @@ async function updateVenuePayout(req, res) {
 
 async function getVenuePayoutReceiptAdmin(req, res) {
   try {
-    if (!paymentExceptions.allowed(req)) {
+    if (!paymentExceptions.allowedRead(req)) {
       return res.status(403).json({ success: false, message: "Finance access required" });
     }
     if (!mongoose.isValidObjectId(req.params.id)) {
@@ -435,7 +444,7 @@ async function getVenuePayoutReceiptAdmin(req, res) {
 }
 
 async function getPaymentOperationsHealth(req, res) {
-  if (!paymentExceptions.allowed(req)) {
+  if (!paymentExceptions.allowedRead(req)) {
     return res.status(403).json({ success: false, message: "Finance access required" });
   }
   try {

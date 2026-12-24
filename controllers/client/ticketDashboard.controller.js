@@ -786,6 +786,7 @@ const getEventAttendees = async (req, res) => {
       const skip = (pageNum - 1) * limitNum;
       [attendees, totalCount] = await Promise.all([
         UserEventTicket.find(query)
+          .select("-qrPayload")
           .populate("owner", "firstName surname email phoneNumber profileImage")
           .sort({ createdAt: -1 })
           .skip(skip)
@@ -795,6 +796,7 @@ const getEventAttendees = async (req, res) => {
       ]);
     } else {
       attendees = await UserEventTicket.find(query)
+        .select("-qrPayload")
         .populate("owner", "firstName surname email phoneNumber profileImage")
         .sort({ createdAt: -1 })
         .lean();

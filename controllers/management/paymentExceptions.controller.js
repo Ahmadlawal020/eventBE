@@ -15,7 +15,20 @@ const {
 
 function allowed(req) {
   return (req.managementStaff?.roles || req.user?.roles || []).some((role) =>
-    ["admin", "super_admin", "superadmin", "finance_admin", "finance"].includes(role),
+    ["admin", "super_admin", "superadmin", "finance_admin", "finance_manager", "finance", "finance_ops"].includes(role),
+  );
+}
+function allowedRead(req) {
+  return (
+    allowed(req) ||
+    (req.managementStaff?.roles || req.user?.roles || []).some((role) =>
+      ["compliance_auditor", "auditor"].includes(role),
+    )
+  );
+}
+function allowedTreasury(req) {
+  return (req.managementStaff?.roles || req.user?.roles || []).some((role) =>
+    ["admin", "super_admin", "superadmin", "finance_admin", "finance_manager", "finance"].includes(role),
   );
 }
 const fail = (message, status = 409) => Object.assign(Error(message), { status });
@@ -32,7 +45,7 @@ function resolveBuyerBankDetails(item) {
 
 async function list(req, res) {
   try {
-    if (!allowed(req)) return res.status(403).json({ success: false, message: "Finance access required" });
+    if (!allowedRead(req)) return res.status(403).json({ success: false, message: "Finance access required" });
     const page = Math.max(1, Math.min(100000, Number.parseInt(req.query.page) || 1));
     const eventFilter = { paymentResolutionRequired: true };
     const venueFilter = {
@@ -322,7 +335,7 @@ async function update(req, res) {
 
 async function getExceptionReceiptAdmin(req, res) {
   try {
-    if (!allowed(req)) return res.status(403).json({ success: false, message: "Finance access required" });
+    if (!allowedRead(req)) return res.status(403).json({ success: false, message: "Finance access required" });
     if (!mongoose.isValidObjectId(req.params.id)) {
       return res.status(400).json({ success: false, message: "Invalid booking ID" });
     }
@@ -346,4 +359,4 @@ async function getExceptionReceiptAdmin(req, res) {
   }
 }
 
-module.exports = { list, update, getExceptionReceiptAdmin, allowed };
+module.exports = { list, update, getExceptionReceiptAdmin, allowed, allowedRead, allowedTreasury };

@@ -67,9 +67,18 @@ module.exports = function munasabaVerificationPlugin(schema) {
             attachments: [
               {
                 _id: false,
+                attachmentId: { type: String, trim: true },
                 label: { type: String, trim: true, maxlength: 120 },
                 url: { type: String, trim: true },
                 publicId: { type: String, trim: true },
+                format: { type: String, trim: true },
+                resourceType: {
+                  type: String,
+                  enum: ["image", "raw"],
+                  default: "image",
+                },
+                mimeType: { type: String, trim: true },
+                bytes: { type: Number },
                 uploadedAt: { type: Date, default: Date.now },
                 uploadedBy: {
                   type: mongoose.Schema.Types.ObjectId,

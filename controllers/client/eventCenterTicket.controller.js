@@ -10,6 +10,13 @@ const mongoose = require("mongoose");
 const crypto = require("crypto");
 const { getPaymentGateway } = require("../../services/payment");
 const { generateTicketNumber, generateQRPayload, verifyQRPayload } = require("../../utils/qr");
+const {
+  TRANSFERRED_QR_CODE,
+  TRANSFERRED_QR_MESSAGE,
+  assertQrPayloadMatchesTicket,
+  findTransferredVenueBookingByOldNumber,
+  recordTransferredQrRejection,
+} = require("../../services/ticketQrSecurity.service");
 const { hasSlotConflict } = require("../../utils/slotConflict");
 const { logBookingHistory } = require("./bookingHistory.controller");
 const {
@@ -85,12 +92,6 @@ const createTicket = async (req, res) => {
     }
 
     if (eventCenter.status !== "LISTED" || eventCenter.archivedAt) return res.status(409).json({ success: false, message: "This event center is not accepting new bookings." });
-    if (String(eventCenter.createdBy) === String(buyerId)) {
-      return res.status(400).json({
-        success: false,
-        message: "You cannot book your own event center. Use the organiser calendar to block dates or record a manual booking.",
-      });
-    }
 
     // Match this exact reservation, including hourly slots, before quoting occupied dates.
     const normalizedDates = (selectedDates || []).map(d => ({ date: new Date(d.date),
@@ -260,6 +261,22 @@ const verifyPayment = async (req, res) => {
     if (["REFUNDED", "FAILED_REFUND"].includes(existing.paymentStatus) || existing.cancellation?.refundMode === "DIRECT") return res.status(409).json({ success: false,
       message: existing.cancellation?.refundMode === "DIRECT" ? "This booking was cancelled. Track the organiser's manual refund from the booking." : existing.paymentStatus === "REFUNDED" ? "This booking was not confirmed and its automatic reversal is complete." : "The automatic reversal needs support review. Check payment history; do not pay again.", data: existing });
     const payment = await gateway.verifyPayment(req.params.reference);
+    if (
+      existing.paymentStatus === "PENDING" &&
+      existing.status === "ACTIVE" &&
+      ["failed", "reversed"].includes(String(payment?.status || "").toLowerCase())
+    ) {
+      await require("../../services/venueCheckout.service").expireVenueCheckout(existing._id, {
+        force: true,
+        reason: "Payment was declined. No booking was confirmed.",
+      });
+      return res.status(409).json({
+        success: false,
+        paymentFailed: true,
+        clearPending: true,
+        message: "Payment was declined. No booking was created and your dates have been released.",
+      });
+    }
     const result = await completePayment(req.params.reference,payment,{buyerId:req.user.id,kind:"EVENT_CENTER"});
     if(result.conflict) return res.status(409).json({success:false,message:"Payment received, but the booking could not be confirmed. An automatic reversal is being tracked in payment history. Do not pay again.",data:result.booking});
     await recordBookingReferral(result.booking._id,"EVENT_CENTER_BOOKING");
@@ -276,21 +293,31 @@ const getMyTickets = async (req, res) => {
     const limit = Math.min(50, Math.max(1, parseInt(req.query.limit) || 20));
     const skip = (page - 1) * limit;
 
-    const filter = {
-      buyer: req.user.id,
-      ...(req.query.needsAttention === "true" ? {
-        $or: [
-          { paymentResolutionRequired: true },
-          { paymentStatus: "FAILED_REFUND" },
-          { "refund.state": { $in: ["QUEUED", "PENDING", "NEEDS_ATTENTION"] } },
-        ],
-      } : {}),
+    const ownerClause = {
+      $or: [
+        { buyer: req.user.id, saleChannel: { $ne: "MERCHANT" } },
+        { recipientUser: req.user.id },
+      ],
     };
+    const filter = req.query.needsAttention === "true"
+      ? {
+          $and: [
+            ownerClause,
+            {
+              $or: [
+                { paymentResolutionRequired: true },
+                { paymentStatus: "FAILED_REFUND" },
+                { "refund.state": { $in: ["QUEUED", "PENDING", "NEEDS_ATTENTION"] } },
+              ],
+            },
+          ],
+        }
+      : ownerClause;
 
     const [tickets, total] = await Promise.all([
       EventCenterBooking.find(filter)
         .populate("eventCenter", "venueName images location timeZone")
-        .select("buyer guestDetails eventCenter venueSnapshot selectedDates bookingUnit bookingTimeZone duration totalPrice rescheduledPrice paymentStatus status paymentReference paymentResolutionRequired paymentResolution.resolvedAt paymentResolution.settlementReference paymentResolution.refundBankDetails paymentResolution.receipt.uploadedAt refund.state refund.amountMinor ticketNumber bookingMode reviewDeadline createdAt")
+        .select("buyer guestDetails eventCenter venueSnapshot selectedDates bookingUnit bookingTimeZone duration totalPrice rescheduledPrice paymentStatus status paymentReference paymentResolutionRequired paymentResolution.resolvedAt paymentResolution.settlementReference paymentResolution.refundBankDetails paymentResolution.receipt.uploadedAt refund.state refund.amountMinor ticketNumber qrPayload bookingMode reviewDeadline createdAt")
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limit)
@@ -341,10 +368,28 @@ const validateTicket = async (req, res) => {
 
     // Ownership check: verify caller is authorised to scan for this venue
     const existingTicket = await EventCenterBooking.findOne({ ticketNumber: lookupTicketNumber })
-      .select("eventCenter")
+      .select("eventCenter ticketNumber qrPayload")
       .lean();
 
     if (!existingTicket) {
+      const transferred = await findTransferredVenueBookingByOldNumber(lookupTicketNumber);
+      if (transferred) {
+        const transferAuth = await authorizeScanAccess(req.user.id, transferred.eventCenter);
+        if (transferAuth.authorized) {
+          recordTransferredQrRejection({
+            ticketType: "EVENT_CENTER",
+            ticket: transferred,
+            presentedTicketNumber: lookupTicketNumber,
+            actorId: staffId,
+            req,
+          });
+          return res.status(409).json({
+            success: false,
+            code: TRANSFERRED_QR_CODE,
+            message: TRANSFERRED_QR_MESSAGE,
+          });
+        }
+      }
       return res.status(404).json({
         success: false,
         message: "Booking pass not found. Please check the code and try again.",
@@ -354,6 +399,23 @@ const validateTicket = async (req, res) => {
     const auth = await authorizeScanAccess(req.user.id, existingTicket.eventCenter);
     if (!auth.authorized) {
       return res.status(403).json({ success: false, message: auth.error });
+    }
+
+    const qrMatch = assertQrPayloadMatchesTicket(qrPayload, existingTicket);
+    if (!qrMatch.ok) {
+      recordTransferredQrRejection({
+        ticketType: "EVENT_CENTER",
+        ticket: existingTicket,
+        presentedTicketNumber: lookupTicketNumber,
+        actorId: staffId,
+        reason: "QR_INVALIDATED",
+        req,
+      });
+      return res.status(qrMatch.status).json({
+        success: false,
+        code: qrMatch.code,
+        message: qrMatch.message,
+      });
     }
 
     const ticket = await EventCenterBooking.findOne({ ticketNumber: lookupTicketNumber })
@@ -417,9 +479,27 @@ const getTicketById = async (req, res) => {
         .json({ success: false, message: "Booking not found." });
     }
 
+    const BookingAttendance = require("../../models/client/bookingAttendance.schema");
+    const { bookingSessions } = require("../../services/bookingAttendance.service");
+    const { resolveVenueTimeZone } = require("../../services/locationTimeZone");
+    const tz = resolveVenueTimeZone(ticket);
+    const sessions = bookingSessions(ticket, tz);
+    const hasAttendedSession = Boolean(
+      await BookingAttendance.exists({
+        bookingId: String(ticket._id),
+        status: "ATTENDED",
+      }),
+    );
+
     res.status(200).json({
       success: true,
-      data: require("../../services/guestVenueBooking.service").guestVenueBooking(ticket),
+      data: {
+        ...require("../../services/guestVenueBooking.service").guestVenueBooking(ticket),
+        bookingTimeZone: tz,
+        bookingStartsAt: sessions[0]?.startsAt || null,
+        bookingEndsAt: sessions.at(-1)?.endsAt || null,
+        hasAttendedSession,
+      },
     });
   } catch (error) {
     console.error("[GET EVENT CENTER TICKET BY ID ERROR]", error);
@@ -465,6 +545,24 @@ const verifyTicket = async (req, res) => {
       .populate("eventCenter", "venueName timeZone location totalPrice bookingUnit capacity checkIn checkOut");
 
     if (!ticket) {
+      const transferred = await findTransferredVenueBookingByOldNumber(lookupTicketNumber);
+      if (transferred) {
+        const transferAuth = await authorizeScanAccess(req.user.id, transferred.eventCenter);
+        if (transferAuth.authorized) {
+          recordTransferredQrRejection({
+            ticketType: "EVENT_CENTER",
+            ticket: transferred,
+            presentedTicketNumber: lookupTicketNumber,
+            actorId: req.user.id,
+            req,
+          });
+          return res.status(409).json({
+            success: false,
+            code: TRANSFERRED_QR_CODE,
+            message: TRANSFERRED_QR_MESSAGE,
+          });
+        }
+      }
       return res
         .status(404)
         .json({ success: false, message: "Booking pass not found." });
@@ -473,6 +571,27 @@ const verifyTicket = async (req, res) => {
     const auth = await authorizeScanAccess(req.user.id, ticket.eventCenter?._id || ticket.eventCenter);
     if (!auth.authorized) {
       return res.status(403).json({ success: false, message: auth.error });
+    }
+
+    const qrMatch = assertQrPayloadMatchesTicket(qrPayload, ticket);
+    if (!qrMatch.ok) {
+      recordTransferredQrRejection({
+        ticketType: "EVENT_CENTER",
+        ticket: {
+          _id: ticket._id,
+          eventCenter: ticket.eventCenter?._id || ticket.eventCenter,
+          ticketNumber: ticket.ticketNumber,
+        },
+        presentedTicketNumber: lookupTicketNumber,
+        actorId: req.user.id,
+        reason: "QR_INVALIDATED",
+        req,
+      });
+      return res.status(qrMatch.status).json({
+        success: false,
+        code: qrMatch.code,
+        message: qrMatch.message,
+      });
     }
 
     const venueId = String(ticket.eventCenter?._id || ticket.eventCenter);

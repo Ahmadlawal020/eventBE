@@ -47,6 +47,7 @@ async function checkInEventTicket({
   eventId,
   ticketId,
   ticketNumber,
+  qrPayload,
   actor,
   method = "MANUAL",
 }) {
@@ -73,10 +74,17 @@ async function checkInEventTicket({
         ...(ticketId ? { _id: ticketId } : {}),
         ...(ticketNumber ? { ticketNumber } : {}),
         status: "UNREDEEMED", refundHold: { $ne: true },
-        $and: [{ $or: [
-          { "validSchedule.to": { $gt: now } },
-          { "validSchedule.to": null, "eventSnapshot.schedule.endDate": { $gt: now } },
-        ] }],
+        $and: [
+          {
+            $or: [
+              { "validSchedule.to": { $gt: now } },
+              { "validSchedule.to": null, "eventSnapshot.schedule.endDate": { $gt: now } },
+            ],
+          },
+          ...(qrPayload
+            ? [{ $or: [{ qrPayload }, { qrPayload: { $exists: false } }, { qrPayload: null }] }]
+            : []),
+        ],
         ...require("./eventOccurrence.service").occurrenceFilter(event.occurrence || 0),
       },
       {

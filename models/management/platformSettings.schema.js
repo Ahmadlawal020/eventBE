@@ -1,4 +1,48 @@
 const { Schema, model } = require("mongoose");
+const { getPlatformEmailDefaults } = require("../../config/platformEmails");
+
+const platformTargetPolicySchema = new Schema(
+  {
+    latestVersion: { type: String, default: "1.0.0", trim: true },
+    minimumVersion: { type: String, default: "1.0.0", trim: true },
+    deprecationDeadline: { type: Date, default: null },
+    storeUrl: { type: String, default: "", trim: true, maxlength: 500 },
+  },
+  { _id: false },
+);
+
+const appLifecyclePolicySchema = new Schema(
+  {
+    ios: { type: platformTargetPolicySchema, default: () => ({}) },
+    android: { type: platformTargetPolicySchema, default: () => ({}) },
+    releaseNotes: { type: String, default: "", trim: true, maxlength: 400 },
+  },
+  { _id: false },
+);
+
+const maintenanceScopesSchema = new Schema(
+  {
+    ticketSales: { type: Boolean, default: false },
+    venueBookings: { type: Boolean, default: false },
+    newListings: { type: Boolean, default: false },
+    ticketTransfers: { type: Boolean, default: false },
+  },
+  { _id: false },
+);
+
+const maintenanceConfigSchema = new Schema(
+  {
+    globalMode: {
+      type: String,
+      enum: ["none", "tickets_only", "full"],
+      default: "none",
+    },
+    scopes: { type: maintenanceScopesSchema, default: () => ({}) },
+    message: { type: String, default: "", trim: true, maxlength: 240 },
+    estimatedEndTime: { type: Date, default: null },
+  },
+  { _id: false },
+);
 
 const platformSettingsSchema = new Schema(
   {
@@ -16,17 +60,27 @@ const platformSettingsSchema = new Schema(
     },
     supportEmail: {
       type: String,
-      default: "support@munasabahub.com",
+      default: () => getPlatformEmailDefaults().supportEmail,
       trim: true,
     },
     safetyEmail: {
       type: String,
-      default: "safety@munasabahub.com",
+      default: () => getPlatformEmailDefaults().safetyEmail,
       trim: true,
     },
     feedbackEmail: {
       type: String,
-      default: "feedback@munasabahub.com",
+      default: () => getPlatformEmailDefaults().feedbackEmail,
+      trim: true,
+    },
+    legalEmail: {
+      type: String,
+      default: () => getPlatformEmailDefaults().legalEmail,
+      trim: true,
+    },
+    privacyEmail: {
+      type: String,
+      default: () => getPlatformEmailDefaults().privacyEmail,
       trim: true,
     },
     supportPhone: {
@@ -53,6 +107,10 @@ const platformSettingsSchema = new Schema(
     maintenanceMode: {
       type: Boolean,
       default: false,
+    },
+    maintenanceConfig: {
+      type: maintenanceConfigSchema,
+      default: () => ({}),
     },
     registrationEnabled: {
       type: Boolean,
@@ -85,6 +143,10 @@ const platformSettingsSchema = new Schema(
     allowAppleAuth: {
       type: Boolean,
       default: true,
+    },
+    mobileAppPolicies: {
+      munasaba: { type: appLifecyclePolicySchema, default: () => ({}) },
+      merchant: { type: appLifecyclePolicySchema, default: () => ({}) },
     },
   },
   { timestamps: true }

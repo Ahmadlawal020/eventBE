@@ -4,6 +4,7 @@ const {
   lookupUserByEmail,
   getUserById,
   updateUser,
+  getAccountDeletionCheck,
   deleteUserAccount,
   requestChangeEmailOTP,
   verifyChangeEmailOTP,
@@ -34,6 +35,11 @@ router.post("/change-email/verify", verifyJWT, require("../../middleware/eventSe
 // @desc    Look up a user by email (name + email + picture)
 // @access  Private
 router.get("/lookup", verifyJWT, lookupUserByEmail);
+
+// @route   GET /api/user-info/:id/deletion-check
+// @desc    Pre-check account deletion blockers (organiser) and warnings (client)
+// @access  Private
+router.get("/:id/deletion-check", verifyJWT, getAccountDeletionCheck);
 
 // @route   GET /api/user-info/:id
 // @desc    Get user by ID

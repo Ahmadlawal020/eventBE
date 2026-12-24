@@ -37,6 +37,36 @@ const { isListingMunasabaVerified } = require("../../services/munasabaVerificati
 
 const gateway = getPaymentGateway();
 
+function sanitizeMerchantEventTicket(ticket) {
+  if (!ticket) return ticket;
+  if (Array.isArray(ticket.transferHistory) && ticket.transferHistory.length > 0) {
+    return {
+      ...ticket,
+      ticketNumber: null,
+      qrPayload: null,
+      guestDetails: undefined,
+      transferredToAnotherUser: true,
+    };
+  }
+  return ticket;
+}
+
+function sanitizeMerchantVenueBooking(booking) {
+  if (!booking) return booking;
+  if (Array.isArray(booking.transferHistory) && booking.transferHistory.length > 0) {
+    return {
+      ...booking,
+      ticketNumber: null,
+      qrPayload: null,
+      guestDetails: booking.originalGuestDetails?.fullName
+        ? booking.originalGuestDetails
+        : undefined,
+      transferredToAnotherUser: true,
+    };
+  }
+  return booking;
+}
+
 function escapeRegex(str = "") {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -522,7 +552,7 @@ const verifyMerchantEventSale = async (req, res) => {
       return res.json({
         success: true,
         message: "Tickets are ready.",
-        data: { booking: existing, tickets },
+        data: { booking: existing, tickets: tickets.map(sanitizeMerchantEventTicket) },
       });
     }
     if (existing.totalAmount === 0 || existing.paymentMethod === "FREE") {
@@ -552,7 +582,7 @@ const verifyMerchantEventSale = async (req, res) => {
     return res.json({
       success: true,
       message: "Payment verified and tickets generated",
-      data: { booking: result.booking, tickets },
+      data: { booking: result.booking, tickets: tickets.map(sanitizeMerchantEventTicket) },
     });
   } catch (error) {
     return res.status(error.statusCode || 502).json({
@@ -905,7 +935,7 @@ const verifyMerchantVenueSale = async (req, res) => {
       return res.json({
         success: true,
         message: "Payment verified",
-        data: { booking: populated },
+        data: { booking: sanitizeMerchantVenueBooking(populated) },
       });
     }
 
@@ -932,7 +962,7 @@ const verifyMerchantVenueSale = async (req, res) => {
     return res.json({
       success: true,
       message: "Payment verified",
-      data: { booking: populated || result.booking },
+      data: { booking: sanitizeMerchantVenueBooking(populated || result.booking) },
     });
   } catch (error) {
     return res.status(error.statusCode || 502).json({
@@ -970,7 +1000,8 @@ function mapEventSaleSummary(b) {
   };
 }
 
-function mapVenueSaleSummary(b) {
+function mapVenueSaleSummary(rawBooking) {
+  const b = sanitizeMerchantVenueBooking(rawBooking);
   return {
     id: String(b._id),
     kind: "venue",
@@ -1111,7 +1142,7 @@ const getMerchantEventSaleDetail = async (req, res) => {
 
     return res.json({
       success: true,
-      data: { booking, tickets },
+      data: { booking, tickets: tickets.map(sanitizeMerchantEventTicket) },
     });
   } catch (error) {
     console.error("[MERCHANT EVENT SALE DETAIL ERROR]", error);
@@ -1140,7 +1171,7 @@ const getMerchantVenueSaleDetail = async (req, res) => {
 
     return res.json({
       success: true,
-      data: { booking },
+      data: { booking: sanitizeMerchantVenueBooking(booking) },
     });
   } catch (error) {
     console.error("[MERCHANT VENUE SALE DETAIL ERROR]", error);

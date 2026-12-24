@@ -1,4 +1,5 @@
 const EventCenterBooking = require("../../models/client/eventCenterBooking.schema");
+const BookingAttendance = require("../../models/client/bookingAttendance.schema");
 const { bookingSessions } = require("../../services/bookingAttendance.service");
 const { resolveVenueTimeZone } = require("../../services/locationTimeZone");
 const UserEventTicket = require("../../models/client/userEventTicket.schema");
@@ -13,6 +14,7 @@ const getAllMyTickets = async (req, res) => {
   try {
     // 1. Fetch Event Center Tickets (Bookings of venues)
     const eventCenterTickets = await EventCenterBooking.find({
+      paymentStatus: { $in: ["COMPLETED", "REFUNDED", "FAILED_REFUND"] },
       $or: [
         { buyer: userId, saleChannel: { $ne: "MERCHANT" } },
         { recipientUser: userId },
@@ -24,11 +26,13 @@ const getAllMyTickets = async (req, res) => {
 
     const formattedEventCenterBookings = eventCenterTickets.map(ticket => {
       const tz = resolveVenueTimeZone(ticket);
+      const sessions = bookingSessions(ticket, tz);
       return {
         ...ticket,
         ticketCategory: 'EVENT_CENTER',
         bookingTimeZone: tz,
-        bookingEndsAt: bookingSessions(ticket, tz).at(-1)?.endsAt || null,
+        bookingStartsAt: sessions[0]?.startsAt || null,
+        bookingEndsAt: sessions.at(-1)?.endsAt || null,
       };
     });
 
@@ -82,13 +86,22 @@ const getTicketDetails = async (req, res) => {
 
     if (eventCenterTicket) {
       const tz = resolveVenueTimeZone(eventCenterTicket);
+      const sessions = bookingSessions(eventCenterTicket, tz);
+      const hasAttendedSession = Boolean(
+        await BookingAttendance.exists({
+          bookingId: String(eventCenterTicket._id),
+          status: "ATTENDED",
+        }),
+      );
       return res.status(200).json({
         success: true,
         data: {
           ...require("../../services/guestVenueBooking.service").guestVenueBooking(eventCenterTicket),
           ticketCategory: 'EVENT_CENTER',
           bookingTimeZone: tz,
-          bookingEndsAt: bookingSessions(eventCenterTicket, tz).at(-1)?.endsAt || null,
+          bookingStartsAt: sessions[0]?.startsAt || null,
+          bookingEndsAt: sessions.at(-1)?.endsAt || null,
+          hasAttendedSession,
         }
       });
     }

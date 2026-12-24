@@ -41,7 +41,7 @@ const generateTicketPDF = async (req, res) => {
     if (ticketCategory === "USER_EVENT") {
       ticket = await UserEventTicket.findOne({
         _id: ticketId,
-        $or: [{ owner: userId }, { issuedBy: userId }],
+        $or: [{ owner: userId }, { issuedBy: userId, "transferHistory.0": { $exists: false } }],
       })
         .populate("eventId", "title status occurrence schedule")
         .lean();
@@ -84,7 +84,11 @@ const generateTicketPDF = async (req, res) => {
     } else {
       ticket = await EventCenterBooking.findOne({
         _id: ticketId,
-        $or: [{ buyer: userId }, { issuedBy: userId }, { recipientUser: userId }],
+        $or: [
+          { buyer: userId, saleChannel: { $ne: "MERCHANT" } },
+          { recipientUser: userId },
+          { issuedBy: userId, "transferHistory.0": { $exists: false } },
+        ],
       })
         .populate("eventCenter", "venueName location")
         .lean();

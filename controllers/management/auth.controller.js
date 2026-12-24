@@ -10,6 +10,7 @@ const { getPlatformSettings } = require("../../services/platformSettings.service
 const { activeStaff } = require("../../services/management/geographicPolicy");
 
 const REFRESH_COOKIE_NAME = "munasaba_admin_refresh";
+const REFRESH_GRACE_WINDOW_MS = 30 * 1000;
 const hashInviteToken = (token) => crypto.createHash("sha256").update(token).digest("hex");
 const refreshCookieOptions = {
   httpOnly: true,
@@ -43,7 +44,13 @@ const generateTokens = (user, sessionTimeoutMinutes = 15) => {
   );
 
   const refreshToken = jwt.sign(
-    { accountType: "management", id, email, sessionVersion: user.sessionVersion || 0 },
+    {
+      accountType: "management",
+      id,
+      email,
+      sessionVersion: user.sessionVersion || 0,
+      jti: crypto.randomUUID(),
+    },
     process.env.REFRESH_TOKEN_SECRET,
     { expiresIn: "7d" },
   );
@@ -81,9 +88,6 @@ const handleAdminLogin = asyncHandler(async (req, res) => {
   if (foundAdmin.lockoutUntil && foundAdmin.lockoutUntil > now) {
     return res.status(423).json({ success: false, message: "Account temporarily locked. Try again later" });
   }
-  if ((foundAdmin.startDate && foundAdmin.startDate > now) || (foundAdmin.accessExpiresAt && foundAdmin.accessExpiresAt <= now)) {
-    return res.status(403).json({ success: false, message: "Account access is outside its approved access period" });
-  }
 
   const hasAdminRole = foundAdmin.roles?.some((r) => ADMIN_ROLES.includes(r));
   if (!hasAdminRole) {
@@ -94,12 +98,19 @@ const handleAdminLogin = asyncHandler(async (req, res) => {
   if (role) {
     const normalizedRole = role.toLowerCase().trim();
     const roleMapping = {
-      finance: ["finance_admin", "finance", "super_admin", "admin"],
-      finance_admin: ["finance_admin", "finance", "super_admin", "admin"],
-      modarator: ["moderator", "modarator", "super_admin", "admin"],
-      moderator: ["moderator", "modarator", "super_admin", "admin"],
-      support: ["support_admin", "support", "moderator", "super_admin", "admin"],
-      support_admin: ["support_admin", "support", "moderator", "super_admin", "admin"],
+      finance: ["finance_admin", "finance_manager", "finance", "super_admin", "superadmin", "admin"],
+      finance_admin: ["finance_admin", "finance_manager", "finance", "super_admin", "superadmin", "admin"],
+      finance_manager: ["finance_admin", "finance_manager", "finance", "super_admin", "superadmin", "admin"],
+      finance_ops: ["finance_ops", "super_admin", "superadmin", "admin"],
+      compliance_auditor: ["compliance_auditor", "auditor", "super_admin", "superadmin", "admin"],
+      auditor: ["compliance_auditor", "auditor", "super_admin", "superadmin", "admin"],
+      modarator: ["moderator", "super_admin", "superadmin", "admin"],
+      moderator: ["moderator", "super_admin", "superadmin", "admin"],
+      marketplace_ops: ["marketplace_ops", "operations_admin", "super_admin", "superadmin", "admin"],
+      operations_admin: ["marketplace_ops", "operations_admin", "super_admin", "superadmin", "admin"],
+      ops: ["marketplace_ops", "operations_admin", "super_admin", "superadmin", "admin"],
+      support: ["support_admin", "support", "super_admin", "superadmin", "admin"],
+      support_admin: ["support_admin", "support", "super_admin", "superadmin", "admin"],
       superadmin: ["super_admin", "superadmin", "admin"],
       super_admin: ["super_admin", "superadmin", "admin"],
       admin: ["super_admin", "superadmin", "admin"],
@@ -129,6 +140,8 @@ const handleAdminLogin = asyncHandler(async (req, res) => {
     platformSettings.sessionTimeoutMinutes,
   );
   foundAdmin.refreshToken = refreshToken;
+  foundAdmin.previousRefreshToken = null;
+  foundAdmin.previousRefreshTokenExpiresAt = null;
   foundAdmin.lastLoginAt = new Date();
   foundAdmin.lastActiveAt = new Date();
   foundAdmin.failedLoginAttempts = 0;
@@ -165,7 +178,19 @@ const handleAdminRefreshToken = asyncHandler(async (req, res) => {
   };
   if (typeof refreshToken !== "string" || refreshToken.length > 8192) return forbidden();
 
-  const foundAdmin = await Staff.findOne({ refreshToken: { $eq: refreshToken } }).exec();
+  const now = new Date();
+  const foundAdmin = await Staff.findOne({
+    $or: [
+      { refreshToken: { $eq: refreshToken } },
+      {
+        previousRefreshToken: { $eq: refreshToken },
+        previousRefreshTokenExpiresAt: { $gt: now },
+        refreshToken: { $nin: [null, ""] },
+      },
+    ],
+  })
+    .select("+previousRefreshToken +previousRefreshTokenExpiresAt")
+    .exec();
   if (!activeStaff(foundAdmin)) return forbidden();
 
   const hasAdminRole = foundAdmin.roles?.some((role) => ADMIN_ROLES.includes(role));
@@ -197,13 +222,46 @@ const handleAdminRefreshToken = asyncHandler(async (req, res) => {
       clampedTimeoutMinutes * 60 * 1000
   ) {
     await Staff.updateOne(
-      { _id: foundAdmin._id, refreshToken: { $eq: refreshToken } },
-      { $set: { refreshToken: "" } },
+      {
+        _id: foundAdmin._id,
+        $or: [
+          { refreshToken: { $eq: refreshToken } },
+          { previousRefreshToken: { $eq: refreshToken } },
+        ],
+      },
+      {
+        $set: { refreshToken: "" },
+        $unset: { previousRefreshToken: "", previousRefreshTokenExpiresAt: "" },
+      },
     );
     clearRefreshCookie(res);
     return res
       .status(403)
       .json({ success: false, code: "IDLE_TIMEOUT", message: "Session expired due to inactivity" });
+  }
+
+  const isGraceWindowMatch =
+    foundAdmin.refreshToken !== refreshToken &&
+    foundAdmin.previousRefreshToken === refreshToken &&
+    Boolean(foundAdmin.previousRefreshTokenExpiresAt) &&
+    new Date(foundAdmin.previousRefreshTokenExpiresAt) > now;
+
+  if (isGraceWindowMatch) {
+    const { accessToken } = generateTokens(foundAdmin, clampedTimeoutMinutes);
+    await Staff.updateOne(
+      { _id: foundAdmin._id, refreshToken: { $eq: foundAdmin.refreshToken } },
+      { $set: { lastActiveAt: new Date() } },
+    );
+    setRefreshCookie(res, foundAdmin.refreshToken);
+
+    return res.json({
+      success: true,
+      message: "Token refreshed",
+      data: {
+        user: getAdminUserPayload(foundAdmin, clampedTimeoutMinutes),
+        accessToken,
+      },
+    });
   }
 
   const { accessToken, refreshToken: newRefresh } = generateTokens(
@@ -213,9 +271,40 @@ const handleAdminRefreshToken = asyncHandler(async (req, res) => {
   // Rotate atomically so two concurrent refreshes cannot both succeed.
   const rotated = await Staff.updateOne(
     { _id: foundAdmin._id, refreshToken: { $eq: refreshToken } },
-    { $set: { refreshToken: newRefresh, lastActiveAt: new Date() } },
+    {
+      $set: {
+        refreshToken: newRefresh,
+        previousRefreshToken: refreshToken,
+        previousRefreshTokenExpiresAt: new Date(Date.now() + REFRESH_GRACE_WINDOW_MS),
+        lastActiveAt: new Date(),
+      },
+    },
   );
-  if (!rotated.modifiedCount) return forbidden();
+  if (!rotated.modifiedCount) {
+    const latest = await Staff.findById(foundAdmin._id)
+      .select("+previousRefreshToken +previousRefreshTokenExpiresAt")
+      .exec();
+    const latestGraceValid =
+      latest &&
+      activeStaff(latest) &&
+      latest.refreshToken &&
+      latest.previousRefreshToken === refreshToken &&
+      latest.previousRefreshTokenExpiresAt &&
+      new Date(latest.previousRefreshTokenExpiresAt) > new Date() &&
+      (decoded.sessionVersion || 0) === (latest.sessionVersion || 0);
+    if (!latestGraceValid) return forbidden();
+
+    const { accessToken: recoveredAccessToken } = generateTokens(latest, clampedTimeoutMinutes);
+    setRefreshCookie(res, latest.refreshToken);
+    return res.json({
+      success: true,
+      message: "Token refreshed",
+      data: {
+        user: getAdminUserPayload(latest, clampedTimeoutMinutes),
+        accessToken: recoveredAccessToken,
+      },
+    });
+  }
   setRefreshCookie(res, newRefresh);
 
   // The refresh token lives only in the HttpOnly cookie, never in script-readable JSON.
@@ -236,14 +325,28 @@ const handleAdminLogout = asyncHandler(async (req, res) => {
   if (typeof refreshToken !== "string" || !refreshToken.trim() || refreshToken.length > 8192) {
     return res.status(400).json({ success: false, message: "Invalid logout token." });
   }
-  await Staff.updateOne({ refreshToken: { $eq: refreshToken } }, { $set: { refreshToken: "" } });
+  await Staff.updateOne(
+    { refreshToken: { $eq: refreshToken } },
+    {
+      $set: { refreshToken: "" },
+      $unset: { previousRefreshToken: "", previousRefreshTokenExpiresAt: "" },
+    },
+  );
 
   res.status(200).json({ success: true, message: "Admin logged out" });
 });
 
 const registerAdmin = asyncHandler(async (req, res) => {
   const { firstName, surname, email, password, roles } = req.body;
-  const assignableRoles = ["super_admin", "finance_admin", "moderator", "support_admin"];
+  const assignableRoles = [
+    "super_admin",
+    "compliance_auditor",
+    "finance_admin",
+    "finance_ops",
+    "moderator",
+    "marketplace_ops",
+    "support_admin",
+  ];
 
   if (!firstName || !surname || !email || !password) {
     return res.status(400).json({ success: false, message: "First name, surname, email, and password are required" });
@@ -354,6 +457,8 @@ const acceptInvite = asyncHandler(async (req, res) => {
     platformSettings.sessionTimeoutMinutes,
   );
   staff.refreshToken = refreshToken;
+  staff.previousRefreshToken = null;
+  staff.previousRefreshTokenExpiresAt = null;
   staff.lastLoginAt = new Date();
   staff.lastActiveAt = new Date();
   await staff.save();
@@ -427,6 +532,8 @@ const updatePassword = asyncHandler(async (req, res) => {
 
   foundAdmin.password = newPassword;
   foundAdmin.refreshToken = "";
+  foundAdmin.previousRefreshToken = null;
+  foundAdmin.previousRefreshTokenExpiresAt = null;
   foundAdmin.sessionVersion = (foundAdmin.sessionVersion || 0) + 1;
   foundAdmin.failedLoginAttempts = 0;
   await foundAdmin.save();

@@ -46,40 +46,22 @@ const staffSchema = new mongoose.Schema(
       trim: true,
     },
 
-    // Employment Details
-    department: {
-      type: String,
-      trim: true,
-    },
-    jobTitle: {
-      type: String,
-      trim: true,
-    },
-    employmentType: {
-      type: String,
-      enum: ["Full-time", "Part-time", "Contract", "Intern", "Temporary"],
-      default: "Full-time",
-    },
-    manager: {
-      type: mongoose.Schema.Types.ObjectId,
-      ref: "Staff",
-    },
-    branch: {
-      type: String,
-      trim: true,
-    },
-    team: { type: String, trim: true },
-    organization: { type: String, trim: true },
-    employeeId: { type: String, trim: true, index: true, sparse: true },
-    startDate: {
-      type: Date,
-    },
-    accessExpiresAt: { type: Date, default: null },
-
     // Roles and Permissions
     roles: {
-      type: [String],
-      enum: ["super_admin", "finance_admin", "moderator", "support_admin"],
+      type: [
+        {
+          type: String,
+          enum: [
+            "super_admin",
+            "compliance_auditor",
+            "finance_admin",
+            "finance_ops",
+            "moderator",
+            "marketplace_ops",
+            "support_admin",
+          ],
+        },
+      ],
       validate: {
         validator: (roles) => Array.isArray(roles) && roles.length === 1,
         message: "A staff member must have exactly one role",
@@ -215,6 +197,16 @@ const staffSchema = new mongoose.Schema(
     refreshToken: {
       type: String,
       default: null,
+    },
+    previousRefreshToken: {
+      type: String,
+      default: null,
+      select: false,
+    },
+    previousRefreshTokenExpiresAt: {
+      type: Date,
+      default: null,
+      select: false,
     },
     inviteToken: {
       type: String,

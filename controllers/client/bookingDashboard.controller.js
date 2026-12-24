@@ -814,6 +814,7 @@ const getSingleVenueBookingStats = async (req, res) => {
     }
 
     const platformBookings = await EventCenterBooking.find({ eventCenter: venueId })
+      .select("-qrPayload")
       .populate("buyer", "firstName surname email profileImage")
       .sort({ createdAt: -1 })
       .lean();

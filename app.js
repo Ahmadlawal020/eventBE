@@ -33,7 +33,7 @@ const captureRawBody = (req, _res, buf) => {
 const defaultJsonParser = express.json({ limit: "100kb", verify: captureRawBody });
 const managementReceiptJsonParser = express.json({ limit: "8mb", verify: captureRawBody });
 const MANAGEMENT_RECEIPT_UPLOAD_PATH =
-  /^\/api\/admin\/(?:referrals\/(?:payouts\/[^/]+\/settle|referrers\/[^/]+\/payouts)|payments\/(?:venue-payouts|event-payouts|exceptions)\/[^/]+)$/;
+  /^\/api\/admin\/(?:referrals\/(?:payouts\/[^/]+\/settle|referrers\/[^/]+\/payouts)|payments\/(?:venue-payouts|event-payouts|exceptions)\/[^/]+|munasaba-verification\/[^/]+\/[^/]+\/attachments)$/;
 app.use((req, res, next) =>
   MANAGEMENT_RECEIPT_UPLOAD_PATH.test(req.path)
     ? managementReceiptJsonParser(req, res, next)
@@ -93,6 +93,8 @@ app.use("/api", (req, res, next) => {
 
 // Enforce emergency maintenance mode on non-admin, non-webhook client traffic.
 app.use("/api", require("./middleware/maintenanceGate"));
+// Enforce mobile minimum version deadlines (HTTP 426 Upgrade Required).
+app.use("/api", require("./middleware/appVersionGate"));
 // Public map configuration and the hosted Google Maps document.
 app.use("/api/maps", require("./routes/client/maps.route"));
 app.use("/api/platform-config", require("./routes/client/platformConfig.route"));
@@ -172,11 +174,17 @@ app.use("/api/merchant", require("./routes/client/merchant.route"));
 // Mount admin routes
 app.use("/api/admin/auth", require("./routes/management/auth.route"));
 // All management routes below this boundary use current database permissions.
-app.use("/api/admin", require("./middleware/management/verifyAdmin"), require("./middleware/management/geographicBoundary"));
+app.use(
+  "/api/admin",
+  require("./middleware/management/verifyAdmin"),
+  require("./middleware/management/geographicBoundary"),
+  require("./middleware/management/enforceDataRestrictions"),
+);
 app.use("/api/admin/geography", require("./routes/management/geography.route"));
 app.use("/api/admin/dashboard", require("./routes/management/dashboard.route"));
 app.use("/api/admin/users", require("./routes/management/users.route"));
 app.use("/api/admin/content-moderation", require("./routes/management/moderation.route"));
+app.use("/api/admin/reviews", require("./routes/management/reviews.route"));
 app.use("/api/admin/reports", require("./routes/management/reports.route"));
 app.use("/api/admin/listings", require("./routes/management/listings.route"));
 app.use("/api/admin/broadcasts", require("./routes/management/broadcasts.route"));

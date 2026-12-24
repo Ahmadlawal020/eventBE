@@ -23,14 +23,14 @@ async function reserveVenueCheckout(venueId, expectedUpdatedAt, data) {
     return booking;
   });
 }
-async function expireVenueCheckout(id) {
+async function expireVenueCheckout(id, { force = false, reason } = {}) {
   return mongoose.connection.transaction(async session => {
     const booking = await Booking.findOne({ _id: id, status: "ACTIVE", paymentStatus: "PENDING" }).session(session);
-    if (!booking || new Date(booking.reservationExpiresAt || (+booking.createdAt + 30 * 60000)) > new Date()) return false;
+    if (!booking || (!force && new Date(booking.reservationExpiresAt || (+booking.createdAt + 30 * 60000)) > new Date())) return false;
     await Venue.updateOne({ _id: booking.eventCenter }, { $pull: { "availability.unavailableDates": { bookingId: String(id) }, "availability.unavailableSlots": { bookingId: String(id) } } }, { session });
     booking.status = "CANCELLED"; booking.paymentStatus = "FAILED"; booking.inventoryReserved = false;
     await booking.save({ session });
-    await require("./venueBookingEvents.service").recordVenueEvent(booking, "CANCELLED", null, session, { reason: "Checkout expired without a completed payment. No booking was confirmed." });
+    await require("./venueBookingEvents.service").recordVenueEvent(booking, "CANCELLED", null, session, { reason: reason || "Checkout expired without a completed payment. No booking was confirmed." });
     return true;
   });
 }

@@ -44,16 +44,46 @@ const toggleWishlistEventCenter = toggle("EventCenter","wishlistEventCenters",Ev
  * @route   GET /api/v1/user/wishlist
  * @access  Private
  */
+const normalizeWishlistItems = (items) => {
+  const seen = new Set();
+  const result = [];
+  for (const raw of Array.isArray(items) ? items : []) {
+    if (!raw || !raw._id) continue;
+    const key = String(raw._id);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const obj = typeof raw.toJSON === "function" ? raw.toJSON() : { ...raw };
+    if (Array.isArray(obj.images) && obj.images.length > 1) {
+      obj.images = [...obj.images].sort((a, b) => (a?.position ?? 0) - (b?.position ?? 0));
+    }
+    result.push(obj);
+  }
+  return result;
+};
+
 const getWishlist = asyncHandler(async (req, res) => {
+  const now = new Date();
   const user = await User.findById(req.user.id)
     .populate({
       path: "wishlistEvents",
       select: "title shortDescription images location schedule eventType status",
-      match: { status: "LISTED" }
+      match: {
+        status: "LISTED",
+        "moderation.status": { $nin: ["UNLISTED", "CANCELLED"] },
+        $or: [
+          { "schedule.to": { $gt: now } },
+          { "schedule.to": null, "schedule.from": { $gt: now } },
+        ],
+      },
     })
     .populate({
       path: "wishlistEventCenters",
-      select: "venueName images location capacity venueType",
+      select: "venueName images location capacity venueType basePrice status",
+      match: {
+        status: "LISTED",
+        archivedAt: null,
+        "moderation.status": { $nin: ["UNLISTED", "CANCELLED"] },
+      },
     });
 
   if (!user) {
@@ -63,8 +93,8 @@ const getWishlist = asyncHandler(async (req, res) => {
   res.status(200).json({
     success: true,
     data: {
-      events: user.wishlistEvents,
-      eventCenters: user.wishlistEventCenters
+      events: normalizeWishlistItems(user.wishlistEvents),
+      eventCenters: normalizeWishlistItems(user.wishlistEventCenters),
     }
   });
 });

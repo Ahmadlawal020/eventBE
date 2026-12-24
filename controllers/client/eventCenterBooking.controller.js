@@ -81,6 +81,7 @@ exports.getEventCenterBookings = async (req, res) => {
     const skip = (page - 1) * limit;
 
     const bookings = await EventCenterBooking.find(query)
+      .select("-qrPayload")
       .populate("buyer", "firstName surname email avatar")
       .sort({ "selectedDates.0.date": 1, createdAt: -1 })
       .skip(skip)
@@ -115,7 +116,9 @@ exports.getBookingDetails = async (req, res) => {
       return res.status(400).json({ success: false, message: "Invalid booking ID." });
     }
 
-    const booking = await EventCenterBooking.findById(bookingId).populate("buyer", "firstName surname email avatar phoneNumber");
+    const booking = await EventCenterBooking.findById(bookingId)
+      .select("-qrPayload")
+      .populate("buyer", "firstName surname email avatar phoneNumber");
 
     if (!booking) {
       return res.status(404).json({ success: false, message: "Booking not found." });
@@ -163,7 +166,9 @@ exports.searchBooking = async (req, res) => {
     let bookings = await EventCenterBooking.find({
       eventCenter: eventCenterId,
       ticketNumber: { $regex: safeQuery, $options: "i" },
-    }).populate("buyer", "firstName surname email avatar");
+    })
+      .select("-qrPayload")
+      .populate("buyer", "firstName surname email avatar");
 
     if (bookings.length === 0) {
       // If not found by ticket number, search by guest details (name, email)
@@ -173,7 +178,9 @@ exports.searchBooking = async (req, res) => {
           { "guestDetails.fullName": { $regex: safeQuery, $options: "i" } },
           { "guestDetails.email": { $regex: safeQuery, $options: "i" } },
         ],
-      }).populate("buyer", "firstName surname email avatar");
+      })
+        .select("-qrPayload")
+        .populate("buyer", "firstName surname email avatar");
     }
 
     res.status(200).json({
@@ -238,7 +245,7 @@ exports.getVenueCheckIns = async (req, res) => {
     const manageAccess = await authorizeBookingAccess(req.user.id, eventCenterId, false);
     const venue = await EventCenter.findById(eventCenterId).lean();
     const [platform, manual] = await Promise.all([
-      EventCenterBooking.find({ eventCenter: eventCenterId }).lean(),
+      EventCenterBooking.find({ eventCenter: eventCenterId }).select("-qrPayload").lean(),
       require("../../services/manualBookingRead.service").getManualBookings([venue]),
     ]);
     const current = await require("../../services/bookingAttendance.service").withCurrentCheckIns([...platform, ...manual]);

@@ -221,6 +221,7 @@ async function loadFilteredUnifiedBookings(organiserId, queryParams = {}) {
 
   const [platformTickets, opsRecords] = await Promise.all([
     EventCenterBooking.find(ticketQuery)
+      .select("-qrPayload")
       .populate("eventCenter", "venueName timeZone location")
       .sort({ createdAt: -1 })
       .lean(),
@@ -490,6 +491,7 @@ const generateBookingInvoicePDF = async (req, res) => {
 
     if (mongoose.Types.ObjectId.isValid(bookingId)) {
       booking = await EventCenterBooking.findById(bookingId)
+        .select("-qrPayload")
         .populate("eventCenter", "venueName location createdBy")
         .lean();
       if (booking) {
@@ -656,6 +658,7 @@ const getBookingFullDetails = async (req, res) => {
     if (mongoose.Types.ObjectId.isValid(bookingId)) {
       // Platform booking — fetch from EventCenterBooking
       booking = await EventCenterBooking.findById(bookingId)
+        .select("-qrPayload")
         .populate("buyer", "firstName surname email phoneNumber profilePicture isVerified isEmailVerified isPhoneVerified createdAt")
         .populate("eventCenter", "venueName timeZone images location capacity amenities venueRules checkIn checkOut handoverDetails")
         .populate("checkIn.checkedInBy", "firstName surname")

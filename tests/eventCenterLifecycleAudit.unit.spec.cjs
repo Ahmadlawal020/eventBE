@@ -244,7 +244,7 @@ test("createEventCenter persists weekendPrice with synced unit, arrival/space de
   assert.equal(activities[0].action, "VENUE_CREATED");
 });
 
-test("createTicket rejects venue owner self-bookings with 400", async (t) => {
+test("createTicket allows venue owner self-bookings to proceed past ownership check", async (t) => {
   t.after(() => mock.restoreAll());
   const ownerId = new mongoose.Types.ObjectId();
   const venueId = new mongoose.Types.ObjectId();
@@ -259,7 +259,15 @@ test("createTicket rejects venue owner self-bookings with 400", async (t) => {
     _id: venueId,
     createdBy: ownerId,
     status: "LISTED",
+    bookingSettings: "INSTANT",
+    basePrice: { amount: 50000, unit: "day", currency: "NGN" },
   }));
+  mock.method(EventCenterBooking, "findOne", () => chainQuery(null));
+  mock.method(
+    require("../models/management/eventCenterSettings.schema"),
+    "getSingleton",
+    async () => ({ booking: { instantBookingEnabled: false, reviewBookingEnabled: true } }),
+  );
 
   const req = {
     user: { id: String(ownerId) },
@@ -272,8 +280,53 @@ test("createTicket rejects venue owner self-bookings with 400", async (t) => {
   const res = createRes();
 
   await eventCenterTicketController.createTicket(req, res);
-  assert.equal(res.statusCode, 400);
-  assert.match(res.body?.message || "", /cannot book your own event center/i);
+  assert.doesNotMatch(res.body?.message || "", /cannot book your own event center/i);
+  assert.match(res.body?.message || "", /instant booking is currently disabled/i);
+});
+
+test("verifyPayment immediately expires and releases a declined pending venue booking", async (t) => {
+  t.after(() => mock.restoreAll());
+  const buyerId = new mongoose.Types.ObjectId();
+  const bookingId = new mongoose.Types.ObjectId();
+  const reference = "MNS-DECLINED-001";
+
+  mock.method(EventCenterBooking, "findOne", () =>
+    chainQuery({
+      _id: bookingId,
+      buyer: buyerId,
+      paymentReference: reference,
+      paymentStatus: "PENDING",
+      status: "ACTIVE",
+    }),
+  );
+  mock.method(
+    require("../services/payment/adapters/paystack.adapter").prototype,
+    "verifyPayment",
+    async () => ({ reference, status: "failed", amount: 5000000, currency: "NGN" }),
+  );
+  let expireArgs = null;
+  mock.method(
+    require("../services/venueCheckout.service"),
+    "expireVenueCheckout",
+    async (id, opts) => {
+      expireArgs = { id, opts };
+      return true;
+    },
+  );
+
+  const res = createRes();
+  await eventCenterTicketController.verifyPayment(
+    { user: { id: String(buyerId) }, params: { reference } },
+    res,
+  );
+
+  assert.equal(res.statusCode, 409);
+  assert.equal(res.body?.success, false);
+  assert.equal(res.body?.paymentFailed, true);
+  assert.equal(res.body?.clearPending, true);
+  assert.equal(res.body?.data, undefined);
+  assert.equal(String(expireArgs?.id), String(bookingId));
+  assert.equal(expireArgs?.opts?.force, true);
 });
 
 test("cancelVenueBooking with adminOverride cancels overdue PENDING_REVIEW bookings without 409, avoids Staff ID in User ref, and notifies both buyer and host", async (t) => {

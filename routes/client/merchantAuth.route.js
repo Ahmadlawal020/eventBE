@@ -40,6 +40,8 @@ const {
   handleMerchantLogout,
   handleGetMerchantMe,
   handleUpdateMerchantProfile,
+  handleMerchantDeletionCheck,
+  handleDeleteMerchantAccount,
 } = require("../../controllers/client/merchantAuth.controller");
 
 router.use(limits.auth);
@@ -67,5 +69,8 @@ router.patch(
   validateRequest(merchantProfileUpdateSchema),
   handleUpdateMerchantProfile,
 );
+
+router.get("/account/deletion-check", verifyJWT, requireMerchant, handleMerchantDeletionCheck);
+router.delete("/account", verifyJWT, requireMerchant, handleDeleteMerchantAccount);
 
 module.exports = router;

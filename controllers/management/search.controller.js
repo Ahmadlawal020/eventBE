@@ -20,12 +20,21 @@ const globalSearch = async (req, res) => {
     const staff = req.managementStaff;
     const roles = (staff?.roles || req.user?.roles || []).map((r) => r.toLowerCase());
     const isSuper = roles.some((r) => ["admin", "super_admin", "superadmin"].includes(r));
-    const canSeeUsers = isSuper || roles.includes("moderator");
-    const canSeeFinance = isSuper || roles.includes("finance_admin") || roles.includes("finance");
+    const isAuditor = roles.some((r) => ["compliance_auditor", "auditor"].includes(r));
+    const isFinance =
+      isSuper ||
+      isAuditor ||
+      roles.some((r) => ["finance_admin", "finance_manager", "finance", "finance_ops"].includes(r));
+    const isOps = isSuper || isAuditor || roles.some((r) => ["marketplace_ops", "operations_admin"].includes(r));
+    const isSupport = isSuper || isAuditor || roles.some((r) => ["support_admin", "support"].includes(r));
+    const canSeeUsers =
+      isSuper || isAuditor || roles.includes("moderator") || isFinance || isSupport;
+    const canSeeBookings = isSuper || isAuditor || isFinance || isOps || isSupport;
+    const canSeeFinance = isFinance;
     const restrictions = staff?.dataRestrictions || [];
     const hidePii = restrictions.includes("attendee_pii") || restrictions.includes("identity_documents");
     const hideFinance = restrictions.includes("financial_data");
-    const isScoped = !geo.isGlobal(staff) || restrictions.length > 0;
+    const isScoped = !geo.isGlobal(staff);
 
     const workingLocation = req.query.location || req.headers["x-working-location"];
     let geoFilter = {};
@@ -72,7 +81,7 @@ const globalSearch = async (req, res) => {
         .limit(limit)
         .lean(),
 
-      !isScoped
+      !isScoped && canSeeBookings
         ? EventBooking.find({
             $or: [{ paymentReference: searchRegex }, { bookingReference: searchRegex }],
           })
@@ -87,7 +96,7 @@ const globalSearch = async (req, res) => {
             .lean()
         : Promise.resolve([]),
 
-      !isScoped
+      !isScoped && canSeeBookings
         ? EventCenterBooking.find({
             $or: [{ paymentReference: searchRegex }, { ticketNumber: searchRegex }],
           })

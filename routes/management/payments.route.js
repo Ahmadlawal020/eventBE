@@ -1,10 +1,18 @@
 const express = require("express");
 const router = express.Router();
 const verifyAdmin = require("../../middleware/management/verifyAdmin");
-const { requireAdminRoles } = verifyAdmin;
-const requireFinanceAccess = requireAdminRoles(
-  ["admin", "super_admin", "superadmin", "finance_admin", "finance"],
+const { requireAdminRoles, ROLE_GROUPS } = verifyAdmin;
+const requireFinanceRead = requireAdminRoles(
+  [...ROLE_GROUPS.FINANCE_ALL, ...ROLE_GROUPS.AUDITOR],
+  "Finance or auditor access required",
+);
+const requireFinanceOps = requireAdminRoles(
+  ROLE_GROUPS.FINANCE_ALL,
   "Finance administrator access required",
+);
+const requireFinanceTreasury = requireAdminRoles(
+  ROLE_GROUPS.FINANCE_MANAGER,
+  "Finance manager access required",
 );
 const {
   getPayments,
@@ -35,7 +43,7 @@ const {
   formatAccountingSummaryCsv,
 } = require("../../services/management/accountingSummary.service");
 
-router.get("/accounting-summary", verifyAdmin, requireFinanceAccess, async (req, res) => {
+router.get("/accounting-summary", verifyAdmin, requireFinanceRead, async (req, res) => {
   try {
     const summary = await computeManagementAccountingSummary({
       fromDate: req.query.from,
@@ -48,7 +56,7 @@ router.get("/accounting-summary", verifyAdmin, requireFinanceAccess, async (req,
   }
 });
 
-router.get("/accounting-summary/export.csv", verifyAdmin, requireFinanceAccess, async (req, res) => {
+router.get("/accounting-summary/export.csv", verifyAdmin, requireFinanceRead, async (req, res) => {
   try {
     const summary = await computeManagementAccountingSummary({
       fromDate: req.query.from,
@@ -67,26 +75,26 @@ router.get("/accounting-summary/export.csv", verifyAdmin, requireFinanceAccess, 
   }
 });
 
-router.get("/", verifyAdmin, requireFinanceAccess, getPayments);
-router.get("/export.csv", verifyAdmin, requireFinanceAccess, exportPaymentsCsv);
-router.get("/verify/:reference", verifyAdmin, requireFinanceAccess, verifyPaymentReference);
-router.get("/paystack-balance", verifyAdmin, requireFinanceAccess, getPaystackBalance);
-router.get("/event-payouts", verifyAdmin, requireFinanceAccess, listEventPayouts);
-router.get("/event-payouts/:id/receipt", verifyAdmin, requireFinanceAccess, getEventPayoutReceiptAdmin);
-router.get("/event-payouts/:id", verifyAdmin, requireFinanceAccess, getEventPayoutDetail);
-router.post("/event-payouts/:id", verifyAdmin, updateEventPayout);
-router.get("/venue-payouts", verifyAdmin, requireFinanceAccess, listVenuePayouts);
-router.get("/venue-payouts/:id/receipt", verifyAdmin, requireFinanceAccess, getVenuePayoutReceiptAdmin);
-router.get("/venue-payouts/:id", verifyAdmin, requireFinanceAccess, getVenuePayoutDetail);
-router.post("/venue-payouts/:id", verifyAdmin, updateVenuePayout);
-router.get("/exceptions", verifyAdmin, paymentExceptions.list);
-router.get("/exceptions/:id/receipt", verifyAdmin, paymentExceptions.getExceptionReceiptAdmin);
-router.post("/exceptions/:id", verifyAdmin, paymentExceptions.update);
-router.get("/void-reviews", verifyAdmin, ticketVoidReviews.list);
-router.post("/void-reviews/:id", verifyAdmin, ticketVoidReviews.update);
-router.get("/operations", verifyAdmin, getPaymentOperationsHealth);
-router.get("/alerts", verifyAdmin, requireFinanceAccess, listOperationalAlerts);
-router.post("/alerts/canary", verifyAdmin, requireFinanceAccess, sendCanaryAlert);
-router.get("/:id", verifyAdmin, requireFinanceAccess, getPaymentDetail);
+router.get("/", verifyAdmin, requireFinanceRead, getPayments);
+router.get("/export.csv", verifyAdmin, requireFinanceRead, exportPaymentsCsv);
+router.get("/verify/:reference", verifyAdmin, requireFinanceRead, verifyPaymentReference);
+router.get("/paystack-balance", verifyAdmin, requireFinanceRead, getPaystackBalance);
+router.get("/event-payouts", verifyAdmin, requireFinanceRead, listEventPayouts);
+router.get("/event-payouts/:id/receipt", verifyAdmin, requireFinanceRead, getEventPayoutReceiptAdmin);
+router.get("/event-payouts/:id", verifyAdmin, requireFinanceRead, getEventPayoutDetail);
+router.post("/event-payouts/:id", verifyAdmin, requireFinanceOps, updateEventPayout);
+router.get("/venue-payouts", verifyAdmin, requireFinanceRead, listVenuePayouts);
+router.get("/venue-payouts/:id/receipt", verifyAdmin, requireFinanceRead, getVenuePayoutReceiptAdmin);
+router.get("/venue-payouts/:id", verifyAdmin, requireFinanceRead, getVenuePayoutDetail);
+router.post("/venue-payouts/:id", verifyAdmin, requireFinanceOps, updateVenuePayout);
+router.get("/exceptions", verifyAdmin, requireFinanceRead, paymentExceptions.list);
+router.get("/exceptions/:id/receipt", verifyAdmin, requireFinanceRead, paymentExceptions.getExceptionReceiptAdmin);
+router.post("/exceptions/:id", verifyAdmin, requireFinanceOps, paymentExceptions.update);
+router.get("/void-reviews", verifyAdmin, requireFinanceRead, ticketVoidReviews.list);
+router.post("/void-reviews/:id", verifyAdmin, requireFinanceOps, ticketVoidReviews.update);
+router.get("/operations", verifyAdmin, requireFinanceRead, getPaymentOperationsHealth);
+router.get("/alerts", verifyAdmin, requireFinanceRead, listOperationalAlerts);
+router.post("/alerts/canary", verifyAdmin, requireFinanceTreasury, sendCanaryAlert);
+router.get("/:id", verifyAdmin, requireFinanceRead, getPaymentDetail);
 
 module.exports = router;

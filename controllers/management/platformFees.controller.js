@@ -16,7 +16,7 @@ const getPlatformFees = async (req,res) => {
 };
 const updatePlatformFees = async (req,res) => {
   try {
-    if (!req.user.roles.some(role => ["admin","super_admin","superadmin","finance_admin","finance"].includes(role))) return res.status(403).json({ success:false, message:"Finance or full administrator access required" });
+    if (!(req.managementStaff?.roles || req.user?.roles || []).some(role => ["admin","super_admin","superadmin","finance_admin","finance_manager","finance"].includes(role))) return res.status(403).json({ success:false, message:"Finance or full administrator access required" });
     const update = {};
     for (const field of ["eventCommission","eventCenterCommission"]) {
       if (!(field in req.body)) continue;

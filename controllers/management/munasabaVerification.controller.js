@@ -1,3 +1,4 @@
+const crypto = require("crypto");
 const mongoose = require("mongoose");
 const Event = require("../../models/client/event.schema");
 const EventCenter = require("../../models/client/eventCenter.schema");
@@ -14,12 +15,61 @@ const {
 const {
   recordAdminAction,
 } = require("../../services/management/adminAudit.service");
+const {
+  uploadVerificationAttachment,
+  getSignedAttachmentUrl,
+  destroyVerificationAttachment,
+} = require("../../services/management/verificationAttachment.service");
 const geo = require("../../services/management/geography.service");
 
 const escapeRegex = (value = "") =>
   value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 const getStaffId = (req) => req.managementStaff?._id || req.user?.id || null;
+
+async function findAuthorizedListing(req, model, id, selectFields) {
+  if (!mongoose.isValidObjectId(id)) {
+    return {
+      error: { status: 400, message: "Invalid listing ID." },
+      listing: null,
+    };
+  }
+
+  const workingLocation =
+    req.query?.location || req.headers?.["x-working-location"];
+  let geoFilter = {};
+  if (req.managementStaff) {
+    try {
+      geoFilter = await geo.recordFilter(
+        req.managementStaff,
+        workingLocation,
+        "records.read",
+      );
+    } catch (err) {
+      return {
+        error: {
+          status: err.status || 403,
+          message: err.message || "Access denied for this region.",
+        },
+        listing: null,
+      };
+    }
+  }
+
+  const query =
+    Object.keys(geoFilter).length > 0
+      ? { $and: [{ _id: id }, geoFilter] }
+      : { _id: id };
+
+  const listing = await model.findOne(query).select(selectFields);
+  if (!listing) {
+    return {
+      error: { status: 404, message: "Listing not found." },
+      listing: null,
+    };
+  }
+  return { error: null, listing };
+}
 
 const safeNotifyOrganiser = async ({ recipient, title, message, data }) => {
   if (!recipient) return;
@@ -29,9 +79,13 @@ const safeNotifyOrganiser = async ({ recipient, title, message, data }) => {
     await dispatchNotification({
       recipient,
       type: NOTIFICATION_TYPES.SYSTEM || "SYSTEM",
+      targetRole: "organiser",
       title,
       message,
-      data,
+      data: {
+        ...data,
+        targetRole: "organiser",
+      },
     });
   } catch (err) {
     console.warn("[MUNASABA VERIFICATION NOTIFY]", err.message);
@@ -44,6 +98,7 @@ const listVerificationRequests = async (req, res) => {
       type = "all",
       status,
       search,
+      includeUnrequested,
       page = 1,
       limit = 20,
     } = req.query;
@@ -77,25 +132,41 @@ const listVerificationRequests = async (req, res) => {
     );
     const skip = (pageNumber - 1) * limitNumber;
 
-    const statusFilter =
-      status && status !== "all"
-        ? VERIFICATION_STATUSES.includes(status.toUpperCase())
-          ? { "munasabaVerification.status": status.toUpperCase() }
-          : null
-        : {
-            "munasabaVerification.status": {
-              $in: VERIFICATION_STATUSES.filter((s) => s !== "NONE"),
-            },
-          };
+    const allowUnrequested = String(includeUnrequested || "") === "true";
+    const normalizedStatus =
+      typeof status === "string" ? status.trim().toUpperCase() : "";
 
-    if (!statusFilter) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid status filter.",
-      });
+    let statusFilter = {};
+    if (normalizedStatus && normalizedStatus !== "ALL") {
+      if (!VERIFICATION_STATUSES.includes(normalizedStatus)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid status filter.",
+        });
+      }
+      statusFilter =
+        normalizedStatus === "NONE"
+          ? {
+              $or: [
+                { "munasabaVerification.status": "NONE" },
+                { "munasabaVerification.status": { $exists: false } },
+                { "munasabaVerification.status": null },
+              ],
+            }
+          : { "munasabaVerification.status": normalizedStatus };
+    } else if (!allowUnrequested) {
+      statusFilter = {
+        "munasabaVerification.status": {
+          $in: VERIFICATION_STATUSES.filter((s) => s !== "NONE"),
+        },
+      };
     }
 
-    const baseFilter = { ...geoFilter, ...statusFilter };
+    const filterParts = [{ archivedAt: null }];
+    if (Object.keys(geoFilter).length > 0) filterParts.push(geoFilter);
+    if (Object.keys(statusFilter).length > 0) filterParts.push(statusFilter);
+    const baseFilter =
+      filterParts.length === 1 ? filterParts[0] : { $and: filterParts };
     let searchCreatorIds = null;
     let searchRegex = null;
     if (search && typeof search === "string" && search.trim()) {
@@ -115,13 +186,13 @@ const listVerificationRequests = async (req, res) => {
 
     const buildQuery = (titleField) => {
       if (!searchRegex) return baseFilter;
-      return {
-        ...baseFilter,
+      const searchBranch = {
         $or: [
           { [titleField]: searchRegex },
           { createdBy: { $in: searchCreatorIds } },
         ],
       };
+      return { $and: [baseFilter, searchBranch] };
     };
 
     const queryEvents = type === "all" || type === "event";
@@ -212,20 +283,18 @@ const getVerificationDetails = async (req, res) => {
   try {
     const { model, type, titleField } = resolveListingModel(req.params.type);
     const { id } = req.params;
-    if (!mongoose.isValidObjectId(id)) {
-      return res.status(400).json({ success: false, message: "Invalid listing ID." });
+    const { error: authErr, listing: listingDoc } = await findAuthorizedListing(
+      req,
+      model,
+      id,
+      `${titleField} status occurrence schedule bookingSettings location createdBy managementLocation munasabaVerification +munasabaVerification.dossier +munasabaVerification.meeting +munasabaVerification.history +munasabaVerification.requestNotes`,
+    );
+    if (authErr) {
+      return res
+        .status(authErr.status)
+        .json({ success: false, message: authErr.message });
     }
-
-    const listing = await model
-      .findById(id)
-      .select(
-        `${titleField} status occurrence schedule bookingSettings location createdBy managementLocation munasabaVerification +munasabaVerification.dossier +munasabaVerification.meeting +munasabaVerification.history +munasabaVerification.requestNotes`,
-      )
-      .lean();
-
-    if (!listing) {
-      return res.status(404).json({ success: false, message: "Listing not found." });
-    }
+    const listing = listingDoc.toObject ? listingDoc.toObject() : listingDoc;
 
     const prerequisites = await loadOrganiserVerificationPrerequisites(
       listing.createdBy,
@@ -264,17 +333,16 @@ const updateMeetingAndDossier = async (req, res) => {
   try {
     const { model, type, targetType } = resolveListingModel(req.params.type);
     const { id } = req.params;
-    if (!mongoose.isValidObjectId(id)) {
-      return res.status(400).json({ success: false, message: "Invalid listing ID." });
-    }
-
-    const listing = await model
-      .findById(id)
-      .select(
-        "munasabaVerification +munasabaVerification.meeting +munasabaVerification.dossier",
-      );
-    if (!listing) {
-      return res.status(404).json({ success: false, message: "Listing not found." });
+    const { error: authErr, listing } = await findAuthorizedListing(
+      req,
+      model,
+      id,
+      "munasabaVerification +munasabaVerification.meeting +munasabaVerification.dossier",
+    );
+    if (authErr) {
+      return res
+        .status(authErr.status)
+        .json({ success: false, message: authErr.message });
     }
 
     const staffId = getStaffId(req);
@@ -329,6 +397,21 @@ const updateMeetingAndDossier = async (req, res) => {
       }
     }
 
+    const hasDossierContent =
+      dossier &&
+      typeof dossier === "object" &&
+      [
+        "businessName",
+        "businessRegistrationNumber",
+        "eventPermitRef",
+        "venueOwnershipProof",
+        "emergencyContact",
+        "additionalNotes",
+      ].some(
+        (field) =>
+          typeof dossier[field] === "string" && dossier[field].trim().length > 0,
+      );
+
     let nextStatus = previousStatus;
     if (status !== undefined) {
       if (!["MEETING_SCHEDULED", "UNDER_REVIEW"].includes(status)) {
@@ -341,8 +424,13 @@ const updateMeetingAndDossier = async (req, res) => {
       nextStatus = status;
     } else if (meeting?.completedAt) {
       nextStatus = "UNDER_REVIEW";
-    } else if (meeting?.scheduledAt && ["NONE", "REQUESTED"].includes(previousStatus)) {
+    } else if (
+      meeting?.scheduledAt &&
+      ["NONE", "REQUESTED"].includes(previousStatus)
+    ) {
       nextStatus = "MEETING_SCHEDULED";
+    } else if (previousStatus === "NONE" && hasDossierContent) {
+      nextStatus = "UNDER_REVIEW";
     }
     $set["munasabaVerification.status"] = nextStatus;
 
@@ -405,9 +493,6 @@ const decideVerification = async (req, res) => {
       req.params.type,
     );
     const { id } = req.params;
-    if (!mongoose.isValidObjectId(id)) {
-      return res.status(400).json({ success: false, message: "Invalid listing ID." });
-    }
 
     const { decision, reason } = req.body || {};
     const normalizedDecision = String(decision || "").toUpperCase();
@@ -426,11 +511,16 @@ const decideVerification = async (req, res) => {
       });
     }
 
-    const listing = await model
-      .findById(id)
-      .select(`${titleField} createdBy occurrence munasabaVerification`);
-    if (!listing) {
-      return res.status(404).json({ success: false, message: "Listing not found." });
+    const { error: authErr, listing } = await findAuthorizedListing(
+      req,
+      model,
+      id,
+      `${titleField} createdBy occurrence munasabaVerification`,
+    );
+    if (authErr) {
+      return res
+        .status(authErr.status)
+        .json({ success: false, message: authErr.message });
     }
 
     const staffId = getStaffId(req);
@@ -538,7 +628,8 @@ const decideVerification = async (req, res) => {
       recipient: listing.createdBy,
       ...noticeMap[normalizedDecision],
       data: {
-        screen: type === "event" ? "EventDetails" : "VenueDetails",
+        screen: "MunasabaVerification",
+        targetRole: "organiser",
         listingType: type,
         listingId: String(id),
       },
@@ -560,9 +651,262 @@ const decideVerification = async (req, res) => {
   }
 };
 
+const uploadVerificationDossierAttachment = async (req, res) => {
+  let uploaded = null;
+  try {
+    const { model, type, targetType } = resolveListingModel(req.params.type);
+    const { id } = req.params;
+    const { fileBase64, label, fileName } = req.body || {};
+
+    const rawLabel =
+      typeof label === "string" && label.trim()
+        ? label.trim()
+        : typeof fileName === "string" && fileName.trim()
+          ? fileName.trim()
+          : "";
+    const cleanLabel = rawLabel.slice(0, 120);
+    if (!cleanLabel) {
+      return res.status(400).json({
+        success: false,
+        message: "Provide a document label (e.g., CAC Certificate or Event Permit).",
+      });
+    }
+
+    const { error: authErr, listing } = await findAuthorizedListing(
+      req,
+      model,
+      id,
+      "munasabaVerification +munasabaVerification.dossier",
+    );
+    if (authErr) {
+      return res
+        .status(authErr.status)
+        .json({ success: false, message: authErr.message });
+    }
+
+    uploaded = await uploadVerificationAttachment(
+      fileBase64,
+      "munasaba-verification",
+    );
+
+    const staffId = getStaffId(req);
+    const previousStatus = listing.munasabaVerification?.status || "NONE";
+    const nextStatus = previousStatus === "NONE" ? "UNDER_REVIEW" : previousStatus;
+    const attachment = {
+      attachmentId: crypto.randomUUID(),
+      label: cleanLabel,
+      publicId: uploaded.publicId,
+      format: uploaded.format,
+      resourceType: uploaded.resourceType,
+      mimeType: uploaded.mimeType,
+      bytes: uploaded.bytes,
+      uploadedAt: uploaded.uploadedAt,
+      uploadedBy: staffId,
+    };
+
+    await model.findByIdAndUpdate(
+      id,
+      {
+        $set: { "munasabaVerification.status": nextStatus },
+        $push: {
+          "munasabaVerification.dossier.attachments": attachment,
+          "munasabaVerification.history": {
+            action: "ATTACHMENT_UPLOADED",
+            previousStatus,
+            nextStatus,
+            reason: `Uploaded credential document: ${cleanLabel}`,
+            actor: staffId,
+            actorModel: "Staff",
+            createdAt: attachment.uploadedAt,
+          },
+        },
+      },
+      { new: true, runValidators: true },
+    );
+
+    // Attachment is now referenced in MongoDB; never destroy it on post-write errors.
+    uploaded = null;
+
+    await recordAdminAction({
+      req,
+      adminId: staffId,
+      action: "MUNASABA_VERIFICATION_ATTACHMENT_UPLOADED",
+      targetType,
+      targetId: id,
+      newValue: {
+        attachmentId: attachment.attachmentId,
+        label: attachment.label,
+        format: attachment.format,
+        bytes: attachment.bytes,
+      },
+      metadata: { listingType: type },
+    });
+
+    return res.status(201).json({
+      success: true,
+      message: "Credential document uploaded.",
+      data: { attachment, status: nextStatus },
+    });
+  } catch (error) {
+    if (uploaded?.publicId) {
+      await destroyVerificationAttachment(uploaded);
+    }
+    console.error("[ADMIN UPLOAD MUNASABA ATTACHMENT]", error);
+    return res.status(error.statusCode || error.status || 500).json({
+      success: false,
+      message:
+        error.statusCode || error.status
+          ? error.message
+          : "Could not upload credential document.",
+    });
+  }
+};
+
+const getVerificationAttachmentUrl = async (req, res) => {
+  try {
+    const { model } = resolveListingModel(req.params.type);
+    const { id, attachmentId } = req.params;
+    const { error: authErr, listing } = await findAuthorizedListing(
+      req,
+      model,
+      id,
+      "munasabaVerification +munasabaVerification.dossier",
+    );
+    if (authErr) {
+      return res
+        .status(authErr.status)
+        .json({ success: false, message: authErr.message });
+    }
+
+    const attachments = listing.munasabaVerification?.dossier?.attachments || [];
+    const attachment = attachments.find(
+      (att) =>
+        att.attachmentId === attachmentId || att.publicId === attachmentId,
+    );
+    if (!attachment) {
+      return res.status(404).json({
+        success: false,
+        message: "Credential document not found.",
+      });
+    }
+
+    const url = getSignedAttachmentUrl(attachment, 300);
+    if (!url) {
+      return res.status(404).json({
+        success: false,
+        message: "No downloadable file is linked to this attachment.",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        url,
+        label: attachment.label,
+        format: attachment.format,
+        mimeType: attachment.mimeType,
+        uploadedAt: attachment.uploadedAt,
+      },
+    });
+  } catch (error) {
+    console.error("[ADMIN GET MUNASABA ATTACHMENT]", error);
+    return res.status(error.statusCode || error.status || 500).json({
+      success: false,
+      message:
+        error.statusCode || error.status
+          ? error.message
+          : "Could not open credential document.",
+    });
+  }
+};
+
+const deleteVerificationDossierAttachment = async (req, res) => {
+  try {
+    const { model, type, targetType } = resolveListingModel(req.params.type);
+    const { id, attachmentId } = req.params;
+    const { error: authErr, listing } = await findAuthorizedListing(
+      req,
+      model,
+      id,
+      "munasabaVerification +munasabaVerification.dossier",
+    );
+    if (authErr) {
+      return res
+        .status(authErr.status)
+        .json({ success: false, message: authErr.message });
+    }
+
+    const attachments = listing.munasabaVerification?.dossier?.attachments || [];
+    const attachment = attachments.find(
+      (att) =>
+        att.attachmentId === attachmentId || att.publicId === attachmentId,
+    );
+    if (!attachment) {
+      return res.status(404).json({
+        success: false,
+        message: "Credential document not found.",
+      });
+    }
+
+    const staffId = getStaffId(req);
+    const status = listing.munasabaVerification?.status || "NONE";
+    const pullFilter = attachment.attachmentId
+      ? { attachmentId: attachment.attachmentId }
+      : { publicId: attachment.publicId };
+
+    await model.findByIdAndUpdate(id, {
+      $pull: { "munasabaVerification.dossier.attachments": pullFilter },
+      $push: {
+        "munasabaVerification.history": {
+          action: "ATTACHMENT_REMOVED",
+          previousStatus: status,
+          nextStatus: status,
+          reason: `Removed credential document: ${attachment.label || attachmentId}`,
+          actor: staffId,
+          actorModel: "Staff",
+          createdAt: new Date(),
+        },
+      },
+    });
+
+    await destroyVerificationAttachment(attachment);
+
+    await recordAdminAction({
+      req,
+      adminId: staffId,
+      action: "MUNASABA_VERIFICATION_ATTACHMENT_REMOVED",
+      targetType,
+      targetId: id,
+      previousValue: {
+        attachmentId: attachment.attachmentId,
+        label: attachment.label,
+        publicId: attachment.publicId,
+      },
+      metadata: { listingType: type },
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Attachment removed.",
+    });
+  } catch (error) {
+    console.error("[ADMIN DELETE MUNASABA ATTACHMENT]", error);
+    return res.status(error.statusCode || error.status || 500).json({
+      success: false,
+      message:
+        error.statusCode || error.status
+          ? error.message
+          : "Could not remove credential document.",
+    });
+  }
+};
+
 module.exports = {
   listVerificationRequests,
   getVerificationDetails,
   updateMeetingAndDossier,
+  uploadVerificationDossierAttachment,
+  getVerificationAttachmentUrl,
+  deleteVerificationDossierAttachment,
   decideVerification,
 };

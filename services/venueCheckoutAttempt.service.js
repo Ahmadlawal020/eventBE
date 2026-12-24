@@ -16,7 +16,25 @@ async function resumeVenueCheckout(id, gateway, Booking = require("../models/cli
   let booking = await Booking.findById(id).select("+checkoutAccessCode +checkoutUrl +checkoutSubaccount");
   if (!booking) throw fail(404, "Booking not found.");
   if (booking.paymentStatus !== "PENDING" || booking.status !== "ACTIVE" || booking.paymentResolutionRequired || new Date(booking.reservationExpiresAt || 0) <= new Date()) return response(booking, true);
-  if (booking.checkoutAccessCode) return response(booking);
+  if (booking.checkoutAccessCode) {
+    try {
+      const tx = await gateway.verifyPayment(booking.paymentReference);
+      const txStatus = String(tx?.status || "").toLowerCase();
+      if (txStatus === "success") return response(booking, true);
+      if (["failed", "reversed"].includes(txStatus)) {
+        await Booking.updateOne(
+          { _id: id, status: "ACTIVE", paymentStatus: "PENDING" },
+          { $unset: { checkoutAccessCode: 1, checkoutUrl: 1 } },
+        );
+        booking.checkoutAccessCode = undefined;
+        booking.checkoutUrl = undefined;
+      } else {
+        return response(booking);
+      }
+    } catch {
+      return response(booking);
+    }
+  }
   const token = randomUUID();
   const claimed = await Booking.findOneAndUpdate({ _id: id, paymentStatus: "PENDING", status: "ACTIVE", reservationExpiresAt: { $gt: new Date() },
     $or: [{ checkoutLockedUntil: null }, { checkoutLockedUntil: { $lte: new Date() } }] },
@@ -30,7 +48,7 @@ async function resumeVenueCheckout(id, gateway, Booking = require("../models/cli
     if (booking.checkoutAttemptedAt || !booking.checkoutSnapshotVersion) {
       try {
         const tx = await gateway.verifyPayment(booking.paymentReference);
-        if (tx?.status && ["failed", "abandoned"].includes(String(tx.status).toLowerCase()) && booking.checkoutSnapshotVersion) {
+        if (tx?.status && ["failed", "abandoned", "reversed"].includes(String(tx.status).toLowerCase()) && booking.checkoutSnapshotVersion) {
           const newReference = `${booking.paymentReference.split("-r")[0]}-r${Date.now().toString(36)}`;
           booking = await Booking.findOneAndUpdate(
             { _id: id, checkoutToken: token },

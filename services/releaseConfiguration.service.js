@@ -1,3 +1,5 @@
+const { isValidEmailAddress } = require("../config/platformEmails");
+
 function stableHttps(value) {
   try {
     const url = new URL(value), host = url.hostname.toLowerCase();
@@ -20,6 +22,12 @@ function checkReleaseConfiguration({ server = {}, mobile = {}, admin = {} }, tar
   const appleAudiences = (server.APPLE_CLIENT_IDS || server.APPLE_BUNDLE_ID || "").split(",").map(v => v.trim()).filter(Boolean);
   if (!appleAudiences.length || appleAudiences.some(v => /your_|example/i.test(v) || !v.includes("."))) errors.push("APPLE_BUNDLE_ID (or APPLE_CLIENT_IDS) must be configured with valid reverse-DNS bundle/client IDs.");
   if (/onboarding@resend\.dev/i.test(server.EMAIL_FROM || "")) errors.push("EMAIL_FROM cannot use Resend sandbox sender onboarding@resend.dev.");
+  for (const key of ["SUPPORT_EMAIL", "SAFETY_EMAIL", "FEEDBACK_EMAIL", "LEGAL_EMAIL", "PRIVACY_EMAIL", "EMAIL_REPLY_TO"]) {
+    const val = (server[key] || "").trim();
+    if (val && (!isValidEmailAddress(val) || /your_|example\./i.test(val))) {
+      errors.push(key + " must be a valid non-placeholder email address.");
+    }
+  }
   for (const [label, value] of [["EXPO_PUBLIC_API_URL", mobile.EXPO_PUBLIC_API_URL], ["VITE_API_URL", admin.VITE_API_URL], ["EVENT_ALERT_WEBHOOK_URL", server.EVENT_ALERT_WEBHOOK_URL]]) if (!stableHttps(value)) errors.push(label + " must use a stable public HTTPS URL.");
   const origins = (server.CORS_ALLOWED_ORIGINS || "").split(",").map(v => v.trim()).filter(Boolean);
   if (!origins.length || origins.some(origin => !stableHttps(origin) || new URL(origin).origin !== origin)) errors.push("CORS_ALLOWED_ORIGINS must list exact public HTTPS origins, separated by commas.");

@@ -27,6 +27,7 @@ exports.mine = handle(async (req, res) => {
   if (!booking) return res.status(404).json({ message: "Booking not found." });
   const sessions = bookingSessions(booking);
   const eligible =
+    (!booking.organiser || String(booking.organiser) !== String(req.user.id)) &&
     booking.paymentStatus === "COMPLETED" &&
     !booking.paymentResolutionRequired &&
     ["ACTIVE", "CONFIRMED", "COMPLETED"].includes(booking.status) &&
@@ -71,6 +72,9 @@ exports.create = handle(async (req, res) => {
       { $inc: { __v: 1 } },
       { new: true, session },
     );
+    if (booking && booking.organiser && String(booking.organiser) === String(req.user.id)) {
+      return { selfReview: true };
+    }
     const sessions = booking && bookingSessions(booking);
     if (!sessions?.length || sessions.some((s) => new Date(s.endsAt) > new Date()))
       return null;
@@ -99,6 +103,11 @@ exports.create = handle(async (req, res) => {
       )
     )[0];
   });
+  if (review?.selfReview) {
+    return res
+      .status(403)
+      .json({ message: "You cannot review your own venue." });
+  }
   if (!review) {
     return res
       .status(409)

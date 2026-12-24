@@ -871,6 +871,46 @@ const handleUpdateMerchantProfile = asyncHandler(async (req, res) => {
   });
 });
 
+const handleMerchantDeletionCheck = asyncHandler(async (req, res) => {
+  const user = await User.findById(req.user.id).exec();
+  if (!user) {
+    return res.status(404).json({ success: false, message: "Merchant not found." });
+  }
+  const { evaluateMerchantAccountClosure } = require("../../services/accountClosure.service");
+  const evaluation = await evaluateMerchantAccountClosure(user);
+  return res.json({ success: true, data: evaluation });
+});
+
+const handleDeleteMerchantAccount = asyncHandler(async (req, res) => {
+  const user = await User.findById(req.user.id).exec();
+  if (!user) {
+    return res.status(404).json({ success: false, message: "Merchant not found." });
+  }
+  const {
+    evaluateMerchantAccountClosure,
+    softCloseUserDocument,
+  } = require("../../services/accountClosure.service");
+
+  const evaluation = await evaluateMerchantAccountClosure(user);
+  if (!evaluation.canDelete) {
+    return res.status(409).json({
+      success: false,
+      code: "ACCOUNT_CLOSURE_REQUIRES_SUPPORT",
+      blockers: evaluation.blockers,
+      message:
+        "Immediate deletion is paused because your account has pending merchant sales or unresolved obligations. Please settle them or contact Support.",
+    });
+  }
+
+  await softCloseUserDocument(user, { isMerchant: true });
+
+  return res.json({
+    success: true,
+    closed: true,
+    message: "Your merchant account and personal data have been permanently deleted.",
+  });
+});
+
 module.exports = {
   generateMerchantTokens,
   generateMerchantCode,
@@ -886,4 +926,6 @@ module.exports = {
   handleMerchantLogout,
   handleGetMerchantMe,
   handleUpdateMerchantProfile,
+  handleMerchantDeletionCheck,
+  handleDeleteMerchantAccount,
 };

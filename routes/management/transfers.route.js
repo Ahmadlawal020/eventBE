@@ -1,10 +1,14 @@
 const express = require("express");
 const router = express.Router();
 const verifyAdmin = require("../../middleware/management/verifyAdmin");
-const { requireAdminRoles } = verifyAdmin;
+const { requireAdminRoles, ROLE_GROUPS } = verifyAdmin;
+const requireTransferRead = requireAdminRoles(
+  [...ROLE_GROUPS.SUPER, ...ROLE_GROUPS.AUDITOR, ...ROLE_GROUPS.OPS, ...ROLE_GROUPS.SUPPORT],
+  "Operations, support, or auditor access required",
+);
 const requireTransferMutationAccess = requireAdminRoles(
-  ["admin", "super_admin", "superadmin", "moderator", "support_admin", "finance_admin", "finance"],
-  "Administrator access required to cancel transfers",
+  [...ROLE_GROUPS.OPS, ...ROLE_GROUPS.SUPPORT],
+  "Operations or support administrator access required to cancel pending transfers",
 );
 const {
   getTransfers,
@@ -12,8 +16,8 @@ const {
   cancelTransfer,
 } = require("../../controllers/management/transfers.controller");
 
-router.get("/", verifyAdmin, getTransfers);
-router.get("/:id", verifyAdmin, getTransferDetail);
+router.get("/", verifyAdmin, requireTransferRead, getTransfers);
+router.get("/:id", verifyAdmin, requireTransferRead, getTransferDetail);
 router.patch("/:id/cancel", verifyAdmin, requireTransferMutationAccess, cancelTransfer);
 
 module.exports = router;

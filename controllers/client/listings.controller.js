@@ -10,6 +10,42 @@ function escapeRegex(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function buildLocationFilter(locText) {
+  const tokens = locText
+    .split(",")
+    .map((t) => t.trim())
+    .filter(Boolean);
+  if (tokens.length === 0) return null;
+  const fields = [
+    "location.addressString",
+    "location.city",
+    "location.area",
+    "location.district",
+    "location.locality",
+    "location.state",
+    "location.country",
+  ];
+  const tokenClauses = tokens.map((token) => {
+    const escaped = escapeRegex(token);
+    return {
+      $or: fields.map((field) => ({ [field]: { $regex: escaped, $options: "i" } })),
+    };
+  });
+  return tokenClauses.length === 1 ? tokenClauses[0] : { $and: tokenClauses };
+}
+
+function applyLocationFilter(query, locText) {
+  const filter = buildLocationFilter(locText);
+  if (!filter) return;
+  if (filter.$and) {
+    query.$and = [...(query.$and || []), ...filter.$and];
+  } else if (query.$or) {
+    query.$and = [...(query.$and || []), filter];
+  } else {
+    query.$or = filter.$or;
+  }
+}
+
 // 📋 Get Aggregated Listings (Events and Event Centers)
 const getListings = async (req, res, options = {}) => {
   const { munasabaVerifiedOnly = false } = options;
@@ -51,6 +87,9 @@ const getListings = async (req, res, options = {}) => {
     const limitNum = Math.min(50, Math.max(1, parseInt(limit) || 20));
     const skip = (pageNum - 1) * limitNum;
 
+    const trimmedQ = typeof q === "string" ? q.trim() : "";
+    const trimmedLocation = typeof location === "string" ? location.trim() : "";
+
     const showEvents = !selection && (!listingType || listingType === "event");
     const showCenters = !!selection || !listingType || listingType === "eventCenter";
 
@@ -65,14 +104,9 @@ const getListings = async (req, res, options = {}) => {
         ...(munasabaVerifiedOnly ? { "munasabaVerification.status": "VERIFIED" } : {}),
       };
 
-      if (q) eventQuery.title = { $regex: escapeRegex(q), $options: "i" };
-      if (location) {
-        const escapedLocation = escapeRegex(location);
-        eventQuery.$or = [
-          { "location.addressString": { $regex: escapedLocation, $options: "i" } },
-          { "location.city": { $regex: escapedLocation, $options: "i" } },
-          { "location.country": { $regex: escapedLocation, $options: "i" } },
-        ];
+      if (trimmedQ) eventQuery.title = { $regex: escapeRegex(trimmedQ), $options: "i" };
+      if (trimmedLocation) {
+        applyLocationFilter(eventQuery, trimmedLocation);
       }
       if (eventTypes) {
         const typesArray = Array.isArray(eventTypes) ? eventTypes : [eventTypes];
@@ -102,20 +136,38 @@ const getListings = async (req, res, options = {}) => {
         let lowestPrice = null;
         let maxPriceVal = null;
         let currency = null;
+        let isDonation = false;
 
-        if (tickets.length > 0) {
-          const validTickets = tickets.filter(t => t.ticketType === "PAID" || t.ticketType === "FREE");
-          if (validTickets.length > 0) {
-            const prices = validTickets.map(t => t.ticketType === "FREE" ? 0 : (t.price?.amountCents / 100));
-            lowestPrice = Math.min(...prices);
-            maxPriceVal = Math.max(...prices);
-            const minTicket = validTickets.find(t => (t.ticketType === "FREE" ? 0 : (t.price?.amountCents / 100)) === lowestPrice) || validTickets[0];
-            currency = {
-              code: minTicket.currency?.code || "USD",
-              symbol: minTicket.currency?.symbol || "$"
-            };
-          }
+        const paidOrFreeTickets = tickets.filter(t => t.ticketType === "PAID" || t.ticketType === "FREE");
+        const validTickets = paidOrFreeTickets.length > 0
+          ? paidOrFreeTickets
+          : tickets.filter(t => t.ticketType === "DONATION");
+
+        if (validTickets.length > 0) {
+          const getTicketAmount = t =>
+            t.ticketType === "FREE"
+              ? 0
+              : t.ticketType === "DONATION"
+                ? ((t.donationRange?.minCents || 0) / 100)
+                : ((t.price?.amountCents || 0) / 100);
+          const prices = validTickets.map(getTicketAmount);
+          lowestPrice = Math.min(...prices);
+          maxPriceVal = Math.max(...prices);
+          const minTicket = validTickets.find(t => getTicketAmount(t) === lowestPrice) || validTickets[0];
+          isDonation = minTicket.ticketType === "DONATION";
+          currency = {
+            code: minTicket.currency?.code || "USD",
+            symbol: minTicket.currency?.symbol || "$"
+          };
         }
+
+        const admission = validTickets.length > 0
+          ? "ONLINE"
+          : !event.entry?.ticketRequired
+            ? "NO_TICKET"
+            : event.entry?.onSiteTickets
+              ? "ON_SITE"
+              : "ONLINE";
 
         return {
           id: event._id,
@@ -129,8 +181,10 @@ const getListings = async (req, res, options = {}) => {
             amount: lowestPrice,
             maxAmount: maxPriceVal,
             currency: currency.code,
-            symbol: currency.symbol
+            symbol: currency.symbol,
+            ...(isDonation ? { donation: true } : {})
           } : null,
+          admission,
           type: "event",
           createdAt: event.createdAt
         };
@@ -156,14 +210,9 @@ const getListings = async (req, res, options = {}) => {
         ...(munasabaVerifiedOnly ? { "munasabaVerification.status": "VERIFIED" } : {}),
       };
 
-      if (q) centerQuery.venueName = { $regex: escapeRegex(q), $options: "i" };
-      if (location) {
-        const escapedLocation = escapeRegex(location);
-        centerQuery.$or = [
-          { "location.addressString": { $regex: escapedLocation, $options: "i" } },
-          { "location.city": { $regex: escapedLocation, $options: "i" } },
-          { "location.country": { $regex: escapedLocation, $options: "i" } },
-        ];
+      if (trimmedQ) centerQuery.venueName = { $regex: escapeRegex(trimmedQ), $options: "i" };
+      if (trimmedLocation) {
+        applyLocationFilter(centerQuery, trimmedLocation);
       }
       if (venueTypes) {
         const typesArray = Array.isArray(venueTypes) ? venueTypes : [venueTypes];

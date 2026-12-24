@@ -939,6 +939,19 @@ const removeSubaccount = async (req, res) => {
       });
     }
 
+    const ReferralPayout = require("../../models/client/referralPayout.schema");
+    const openReferralPayout = await ReferralPayout.exists({
+      referrer: userId,
+      status: "REQUESTED",
+    });
+    if (openReferralPayout) {
+      return res.status(409).json({
+        success: false,
+        message:
+          "You have a pending referral payout request. Wait for management to process it before removing or changing your bank account.",
+      });
+    }
+
     if (user.vendorAccountCode) {
       try {
         await gateway.deactivateVendorAccount(user.vendorAccountCode);

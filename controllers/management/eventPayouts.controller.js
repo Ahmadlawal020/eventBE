@@ -223,6 +223,15 @@ async function updateEventPayout(req, res) {
     if (!["RETRY", "MARK_SETTLED", "FREEZE", "UNFREEZE", "CANCEL"].includes(action)) {
       return res.status(400).json({ success: false, message: "Invalid event payout action." });
     }
+    if (
+      (["MARK_SETTLED", "RETRY", "CANCEL"].includes(action) || req.body?.acknowledgeRefundDebt === true) &&
+      !paymentExceptions.allowedTreasury(req)
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: "Finance manager access required to settle, retry, cancel payouts, or override refund debt locks.",
+      });
+    }
 
     const staffActor = req.managementStaff?._id || req.user.id;
     const payout = await EventPayout.findById(id).select("+receipt.publicId");

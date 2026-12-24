@@ -85,14 +85,17 @@ exports.createLocation = handle(async (req, res) => {
       "Provide a name and unique code (letters, digits, hyphens or underscores)",
     );
   }
+  if (!Object.hasOwn(geo.ALLOWED_PARENTS, kind)) {
+    geo.fail(400, "Invalid location level");
+  }
   let ancestor = null;
   if (parent)
     ancestor = await geo.locationFor(req.managementStaff, parent, "settings.write");
   if (kind === "continent" && parent) geo.fail(400, "Continents have no parent");
-  if (kind === "country" && ancestor && ancestor.kind !== "continent")
-    geo.fail(400, "Countries can only be placed directly under a continent");
   if (!["continent", "country"].includes(kind) && !parent)
     geo.fail(400, "This location type requires a parent location");
+  if (ancestor && !geo.ALLOWED_PARENTS[kind].includes(ancestor.kind))
+    geo.fail(400, `A ${kind} cannot be placed under a ${ancestor.kind}`);
   if (ancestor && ancestor.ancestors.length >= 10)
     geo.fail(400, "Location hierarchy cannot exceed 12 levels");
   const location = await Location.create({
@@ -115,11 +118,21 @@ exports.updateLocation = handle(async (req, res) => {
   if (req.body.active !== undefined && typeof req.body.active !== "boolean") {
     geo.fail(400, "Active must be a boolean");
   }
+  if (
+    req.body.name !== undefined &&
+    (typeof req.body.name !== "string" ||
+      !req.body.name.trim() ||
+      req.body.name.trim().length > 100)
+  ) {
+    geo.fail(400, "Location name must be between 1 and 100 characters");
+  }
+  const update = { ...req.body };
+  if (update.name !== undefined) update.name = update.name.trim();
   const before = await Location.findById(req.params.id).lean();
   if (!before) geo.fail(404, "Location not found");
   const location = await Location.findByIdAndUpdate(
     before._id,
-    { $set: req.body },
+    { $set: update },
     { new: true, runValidators: true },
   );
   await audit(req, "LOCATION_UPDATED", before, location.toObject(), location._id);
@@ -186,7 +199,7 @@ exports.listRegionalRecords = handle(async (req, res) => {
     model
       .find(filter)
       .select(
-        "title venueName status managementLocation location.city location.country location.addressString schedule createdAt updatedAt",
+        "title venueName status managementLocation location.city location.area location.district location.country location.countryCode location.addressString schedule createdAt updatedAt",
       )
       .sort({ createdAt: -1, _id: -1 })
       .skip((page - 1) * limit)

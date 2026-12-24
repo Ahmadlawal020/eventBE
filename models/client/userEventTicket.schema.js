@@ -163,6 +163,7 @@ const userEventTicketSchema = new Schema(
         toUser: { type: Schema.Types.ObjectId, ref: "User", required: true },
         transferredAt: { type: Date, default: Date.now },
         previousTicketNumber: { type: String },
+        previousQrHash: { type: String },
       },
     ],
 
@@ -187,5 +188,6 @@ userEventTicketSchema.index({ owner: 1, eventId: 1 });
 // Index for booking-scoped queries (find all tickets from a booking)
 userEventTicketSchema.index({ bookingId: 1 });
 userEventTicketSchema.index({ eventId: 1, ticketTypeId: 1, owner: 1, _id: 1 });
+userEventTicketSchema.index({ "transferHistory.previousTicketNumber": 1 }, { sparse: true });
 
 module.exports = model("UserEventTicket", userEventTicketSchema);

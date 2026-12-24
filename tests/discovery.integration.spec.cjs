@@ -209,6 +209,37 @@ test("discovery privacy, trust, bounded eligibility and transactional wishlist i
       assert.equal((await service.home(null,{ city:".*" })).sections.length,0);
       await Event.collection.updateOne({ _id:eventId },{ $set:{ status:"LISTED" } });
     });
+    await t.test("organiser still sees own listed event with age restriction, existing ticket, or upcoming sales window", async () => {
+      const restrictedEventId = oid();
+      await User.collection.insertOne({ _id:owner,firstName:"Host",surname:"Owner",email:"host@example.invalid",wishlistEvents:[],wishlistEventCenters:[] });
+      await Event.collection.insertOne({
+        _id:restrictedEventId,title:"Owner Restricted Event",status:"LISTED",eventType:"MUSIC_CONCERTS",createdBy:owner,capacity:10,
+        ageRestriction:{ minAge:21 },
+        schedule:{ from:new Date(+now+86400000),to:new Date(+now+172800000) },
+        location:{ city:"Lagos",countryCode:"NG" },entry:{ ticketRequired:true },occurrence:0,
+      });
+      await Ticket.collection.insertOne({
+        eventId:restrictedEventId,ticketType:"PAID",price:{ amountCents:500000 },currency:{ code:"NGN" },totalQuantity:10,soldQuantity:0,
+        salesStartAt:new Date(+now+3600000),salesEndAt:new Date(+now+86400000),
+      });
+      await UserTicket.collection.insertOne({ owner,eventId:restrictedEventId,status:"UNREDEEMED",occurrence:0 });
+      try {
+        const hostFeed = await service.home(owner,{ nearbyCity:"Abuja",nearbyCountryCode:"NG" });
+        const hostIds = hostFeed.sections.flatMap(s=>s.items).map(x=>String(x.id));
+        assert.ok(hostIds.includes(String(restrictedEventId)));
+
+        const guestFeed = await service.home(null,{ nearbyCity:"Lagos",nearbyCountryCode:"NG" });
+        const guestIds = guestFeed.sections.flatMap(s=>s.items).map(x=>String(x.id));
+        assert.ok(!guestIds.includes(String(restrictedEventId)));
+      } finally {
+        await UserTicket.deleteMany({ owner,eventId:restrictedEventId });
+        await Ticket.deleteMany({ eventId:restrictedEventId });
+        await Event.deleteOne({ _id:restrictedEventId });
+        await User.deleteOne({ _id:owner });
+        await Preference.deleteOne({ userId:owner });
+        await FeedRequest.deleteMany({ userId:owner });
+      }
+    });
     await t.test("wishlist save is trusted and rollback leaves no phantom learning",async () => {
       const express=require("express"), request=require("supertest");
       const controller=require("../controllers/client/wishlist.controller");

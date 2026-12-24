@@ -1,19 +1,25 @@
 const express = require("express");
 const router = express.Router();
+const { getPlatformEmailDefaults } = require("../../config/platformEmails");
 const platformSettingsService = require("../../services/platformSettings.service");
+const { normalizeMobileAppPolicies } = require("../../services/appVersionPolicy.service");
+const { normalizeMaintenanceConfig } = require("../../services/maintenancePolicy.service");
 
-// GET /api/platform-config — public client configuration (support channels, auth flags, limits)
+// GET /api/platform-config — public client configuration (support channels, auth flags, limits, app version policies)
 router.get("/", async (_req, res) => {
   try {
     const settings = await platformSettingsService.getPlatformSettings();
+    const emailDefaults = getPlatformEmailDefaults();
     const whatsappDigits = String(settings.supportWhatsappNumber || "").replace(/\D/g, "");
     return res.json({
       success: true,
       data: {
         platformName: settings.platformName || "Munasaba",
-        supportEmail: settings.supportEmail || "support@munasabahub.com",
-        safetyEmail: settings.safetyEmail || settings.supportEmail || "safety@munasabahub.com",
-        feedbackEmail: settings.feedbackEmail || settings.supportEmail || "feedback@munasabahub.com",
+        supportEmail: settings.supportEmail || emailDefaults.supportEmail,
+        safetyEmail: settings.safetyEmail || emailDefaults.safetyEmail,
+        feedbackEmail: settings.feedbackEmail || emailDefaults.feedbackEmail,
+        legalEmail: settings.legalEmail || emailDefaults.legalEmail,
+        privacyEmail: settings.privacyEmail || emailDefaults.privacyEmail,
         supportPhone: settings.supportPhone || "",
         supportWhatsappNumber: settings.supportWhatsappNumber || "",
         supportWhatsappEnabled: Boolean(settings.supportWhatsappEnabled && whatsappDigits.length >= 8),
@@ -26,6 +32,11 @@ router.get("/", async (_req, res) => {
         allowAppleAuth: settings.allowAppleAuth !== false,
         defaultCurrency: settings.defaultCurrency || "USD",
         maxUploadSizeMB: settings.maxUploadSizeMB || 10,
+        serverTime: new Date().toISOString(),
+        maintenance: normalizeMaintenanceConfig(settings),
+        mobileAppPolicies: normalizeMobileAppPolicies(settings.mobileAppPolicies, {
+          includeDefaultStoreFallbacks: true,
+        }),
       },
     });
   } catch (error) {

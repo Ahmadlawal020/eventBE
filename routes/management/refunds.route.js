@@ -1,10 +1,22 @@
 const express = require("express");
 const router = express.Router();
 const verifyAdmin = require("../../middleware/management/verifyAdmin");
-const { requireAdminRoles } = verifyAdmin;
-const requireFinanceAccess = requireAdminRoles(
-  ["admin", "super_admin", "superadmin", "finance_admin", "finance"],
+const { requireAdminRoles, ROLE_GROUPS } = verifyAdmin;
+const requireRefundRead = requireAdminRoles(
+  [...ROLE_GROUPS.FINANCE_ALL, ...ROLE_GROUPS.AUDITOR, ...ROLE_GROUPS.SUPPORT],
+  "Finance, support, or auditor access required",
+);
+const requireRefundCaseTriage = requireAdminRoles(
+  [...ROLE_GROUPS.FINANCE_ALL, ...ROLE_GROUPS.SUPPORT],
+  "Support or finance administrator access required",
+);
+const requireRefundResolution = requireAdminRoles(
+  ROLE_GROUPS.FINANCE_ALL,
   "Finance administrator access required",
+);
+const requireEscrowBatchTrigger = requireAdminRoles(
+  ROLE_GROUPS.FINANCE_MANAGER,
+  "Finance manager access required to trigger escrow refund batches",
 );
 const {
   getRefunds,
@@ -18,19 +30,20 @@ const {
 
 const operations = require("../../controllers/management/refundOperations.controller");
 const escrowBatches = require("../../controllers/management/escrowRefundBatches.controller");
-router.get("/operations", verifyAdmin, requireFinanceAccess, operations.operations);
-router.get("/operations/failed-notices", verifyAdmin, requireFinanceAccess, operations.failedNotices);
-router.post("/operations/failed-notices/:noticeId/retry", verifyAdmin, requireFinanceAccess, operations.retryNotice);
-router.get("/event-batches", verifyAdmin, requireFinanceAccess, escrowBatches.listEventRefundBatches);
-router.get("/event-batches/:id", verifyAdmin, requireFinanceAccess, escrowBatches.getEventRefundBatchDetail);
-router.post("/event-batches/:id/trigger", verifyAdmin, requireFinanceAccess, escrowBatches.triggerBatch);
-router.post("/escrow/:type/:bookingId/retry-customer-details", verifyAdmin, requireFinanceAccess, escrowBatches.retryEscrowRefundWithCustomerDetails);
-router.get("/", verifyAdmin, requireFinanceAccess, getRefunds);
-router.patch("/:id/direct-case/recover", verifyAdmin, requireFinanceAccess, recoverDirectRefundCase);
-router.get("/:id/receipt", verifyAdmin, requireFinanceAccess, getRefundReceipt);
-router.get("/:id", verifyAdmin, requireFinanceAccess, getRefundDetail);
-router.patch("/:id/direct-case/assign", verifyAdmin, requireFinanceAccess, assignDirectRefundCase);
-router.post("/:id/direct-case/notes", verifyAdmin, requireFinanceAccess, addDirectRefundCaseNote);
-router.patch("/:id/direct-case/resolve", verifyAdmin, requireFinanceAccess, resolveDirectRefundCase);
+
+router.get("/operations", verifyAdmin, requireRefundRead, operations.operations);
+router.get("/operations/failed-notices", verifyAdmin, requireRefundRead, operations.failedNotices);
+router.post("/operations/failed-notices/:noticeId/retry", verifyAdmin, requireRefundResolution, operations.retryNotice);
+router.get("/event-batches", verifyAdmin, requireRefundRead, escrowBatches.listEventRefundBatches);
+router.get("/event-batches/:id", verifyAdmin, requireRefundRead, escrowBatches.getEventRefundBatchDetail);
+router.post("/event-batches/:id/trigger", verifyAdmin, requireEscrowBatchTrigger, escrowBatches.triggerBatch);
+router.post("/escrow/:type/:bookingId/retry-customer-details", verifyAdmin, requireRefundResolution, escrowBatches.retryEscrowRefundWithCustomerDetails);
+router.get("/", verifyAdmin, requireRefundRead, getRefunds);
+router.patch("/:id/direct-case/recover", verifyAdmin, requireRefundResolution, recoverDirectRefundCase);
+router.get("/:id/receipt", verifyAdmin, requireRefundRead, getRefundReceipt);
+router.get("/:id", verifyAdmin, requireRefundRead, getRefundDetail);
+router.patch("/:id/direct-case/assign", verifyAdmin, requireRefundCaseTriage, assignDirectRefundCase);
+router.post("/:id/direct-case/notes", verifyAdmin, requireRefundCaseTriage, addDirectRefundCaseNote);
+router.patch("/:id/direct-case/resolve", verifyAdmin, requireRefundResolution, resolveDirectRefundCase);
 
 module.exports = router;

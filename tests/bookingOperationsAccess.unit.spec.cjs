@@ -1,3 +1,4 @@
+process.env.QR_SIGNING_SECRET = process.env.QR_SIGNING_SECRET || "booking-ops-access-test-secret";
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
@@ -51,6 +52,7 @@ function scannerFixture({ authorized = true, failure } = {}) {
   const start = source.indexOf("const validateTicket = async");
   const end = source.indexOf("const getTicketById = async", start);
   const sandbox = { module: { exports: {} }, console: { error() {} }, verifyQRPayload: () => ({ valid: true, data: { tn: "TICKET" } }),
+    ...require("../services/ticketQrSecurity.service"),
     authorizeScanAccess: async () => ({ authorized, error: "Denied" }),
     EventCenterBooking: { findOne() { return { select() { return this; }, lean: async () => ({ eventCenter: venueId }), populate() { return this; }, then(resolve) { return Promise.resolve(ticket).then(resolve); } }; } },
     require: () => ({ checkInCurrentSession: async args => { calls.push(args); if (failure) throw Object.assign(new Error("Attendance conflict"), { status: failure }); return { recordedAt: "2030-01-01" }; } }),

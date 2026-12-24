@@ -36,6 +36,16 @@ const dispatchBroadcast = async (req, res) => {
           "Provide a title (up to 160 characters), message (up to 5000), valid audience, priority and request ID.",
       });
   }
+  const callerRoles = (req.managementStaff?.roles || req.user?.roles || []).map((r) =>
+    String(r).toLowerCase(),
+  );
+  const isSuper = callerRoles.some((r) => ["admin", "super_admin", "superadmin"].includes(r));
+  if (targetGroup === "all" && !isSuper) {
+    return res.status(403).json({
+      success: false,
+      message: "Only super administrators can broadcast to all platform users.",
+    });
+  }
   let record;
   try {
     try {

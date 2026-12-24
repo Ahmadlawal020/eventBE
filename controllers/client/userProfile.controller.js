@@ -154,6 +154,11 @@ const updateUser = asyncHandler(async (req, res) => {
     if (Number.isNaN(parsedDob.getTime())) {
       return res.status(400).json({ success: false, message: "Invalid date of birth." });
     }
+    const maxAdultDob = new Date();
+    maxAdultDob.setFullYear(maxAdultDob.getFullYear() - 18);
+    if (parsedDob.getTime() > maxAdultDob.getTime()) {
+      return res.status(400).json({ success: false, message: "You must be at least 18 years old." });
+    }
   }
 
   const firstNameChanged =
@@ -316,7 +321,25 @@ const updateUser = asyncHandler(async (req, res) => {
   });
 });
 
-// @desc    Self-service account closure when zero active obligations exist; 409 support escalation otherwise
+// @desc    Pre-check account deletion blockers (organiser) and warnings (regular client)
+// @route   GET /api/user-info/:id/deletion-check
+// @access  Private (owner only)
+const getAccountDeletionCheck = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  if (req.user.id !== id) {
+    return res.status(403).json({ message: "Not authorized to inspect this account." });
+  }
+  const user = await User.findById(id).exec();
+  if (!user) {
+    return res.status(404).json({ message: "User not found." });
+  }
+  const { evaluateUserAccountClosure } = require("../../services/accountClosure.service");
+  const evaluation = await evaluateUserAccountClosure(user);
+  return res.json({ success: true, data: evaluation });
+});
+
+// @desc    Self-service account closure: warns regular clients (with optional ticket email copy),
+//          strictly blocks organisers with unresolved listings/bookings/refunds/payouts (409)
 // @route   DELETE /api/user-info/:id
 // @access  Private (owner only)
 const deleteUserAccount = asyncHandler(async (req, res) => {
@@ -331,150 +354,45 @@ const deleteUserAccount = asyncHandler(async (req, res) => {
     return res.status(404).json({ message: "User not found." });
   }
 
-  const Event = require("../../models/client/event.schema");
-  const EventCenter = require("../../models/client/eventCenter.schema");
-  const EventBooking = require("../../models/client/eventBooking.schema");
-  const UserEventTicket = require("../../models/client/userEventTicket.schema");
-  const EventCenterBooking = require("../../models/client/eventCenterBooking.schema");
-  const EventRefund = require("../../models/client/eventRefund.schema");
-  const EventCenterRefund = require("../../models/client/eventCenterRefund.schema");
-  const VenuePayout = require("../../models/client/venuePayout.schema");
+  const {
+    evaluateUserAccountClosure,
+    emailUpcomingTicketsBeforeClosure,
+    softCloseUserDocument,
+  } = require("../../services/accountClosure.service");
 
-  const now = new Date();
-  let blockers = [];
-  try {
-    const [
-      activeEventListings,
-      activeVenueListings,
-      unredeemedTickets,
-      pendingEventCheckouts,
-      activeVenueBookings,
-      openEventRefunds,
-      openVenueRefunds,
-      pendingVenuePayouts,
-    ] = await Promise.all([
-      Event.countDocuments({
-        createdBy: user._id,
-        status: { $in: ["LISTED", "ACTION_REQUIRED"] },
-      }),
-      EventCenter.countDocuments({
-        createdBy: user._id,
-        status: { $in: ["LISTED", "ACTION_REQUIRED"] },
-      }),
-      UserEventTicket.countDocuments({
-        owner: user._id,
-        status: "UNREDEEMED",
-      }),
-      EventBooking.countDocuments({
-        buyer: user._id,
-        $or: [
-          { paymentStatus: "PENDING", createdAt: { $gte: new Date(now.getTime() - 24 * 3600000) } },
-          { paymentResolutionRequired: true },
-        ],
-      }),
-      EventCenterBooking.countDocuments({
-        $or: [{ buyer: user._id }, { organiser: user._id }],
-        status: { $in: ["PENDING_PAYMENT", "PENDING_REVIEW", "CONFIRMED", "ACTIVE"] },
-      }),
-      EventRefund.countDocuments({
-        $or: [{ buyer: user._id }, { organiser: user._id }],
-        status: { $nin: ["CONFIRMED_BY_BUYER", "CANCELLED"] },
-      }),
-      EventCenterRefund.countDocuments({
-        $or: [{ buyer: user._id }, { organiser: user._id }],
-        status: { $nin: ["CONFIRMED_BY_BUYER", "CANCELLED"] },
-      }),
-      VenuePayout.countDocuments({
-        organiser: user._id,
-        status: { $nin: ["COMPLETED", "CANCELLED"] },
-      }),
-    ]);
-
-    if (activeEventListings > 0 || activeVenueListings > 0) {
-      blockers.push("Active published or action-required listings");
-    }
-    if (unredeemedTickets > 0 || pendingEventCheckouts > 0) {
-      blockers.push("Unredeemed event tickets or pending checkouts");
-    }
-    if (activeVenueBookings > 0) {
-      blockers.push("Upcoming or active venue bookings");
-    }
-    if (openEventRefunds > 0 || openVenueRefunds > 0) {
-      blockers.push("Open buyer or organiser refund settlements");
-    }
-    if (pendingVenuePayouts > 0) {
-      blockers.push("Pending organiser payouts");
-    }
-  } catch {
-    blockers = ["Active obligations require support review before closure"];
-  }
-
-  if (blockers.length > 0) {
+  const evaluation = await evaluateUserAccountClosure(user);
+  if (!evaluation.canDelete) {
     return res.status(409).json({
       success: false,
       code: "ACCOUNT_CLOSURE_REQUIRES_SUPPORT",
-      blockers,
+      blockers: evaluation.blockers,
       message:
-        "Immediate deletion is paused because your account has active bookings, listings, refunds, or payouts. Submit an Account Closure Request so Support can settle and close your account.",
+        "Immediate deletion is paused because your organiser account has active listings, buyer tickets, bookings, refunds, or unsettled payouts. Resolve them or contact Support for help closing your account.",
     });
   }
 
-  const oldPublicId = user.profilePicture?.publicId || null;
-
-  user.isActive = false;
-  user.closedAt = now;
-  user.firstName = "Deleted";
-  user.surname = "User";
-  user.preferredFirstName = "";
-  user.email = `deleted+${user._id}@closed.munasaba.local`;
-  user.phoneNumber = "";
-  user.isEmailVerified = false;
-  user.emailVerifiedAt = null;
-  user.isPhoneVerified = false;
-  user.phoneVerifiedAt = null;
-  user.isIdentityVerified = false;
-  user.googleId = undefined;
-  user.appleId = undefined;
-  user.password = undefined;
-  user.refreshToken = "";
-  user.pushTokens = [];
-  user.residentialAddress = {};
-  user.emergencyContact = {};
-  user.bankDetails = {};
-  user.vendorAccountCode = null;
-  user.paystackSubaccountCode = null;
-  user.profilePicture = { url: null, publicId: null };
-  user.wishlistEvents = [];
-  user.wishlistEventCenters = [];
-  user.sessionVersion = (user.sessionVersion || 0) + 1;
-
-  await user.save();
-
-  await Promise.allSettled([
-    Event.deleteMany({ createdBy: user._id, status: "IN_PROGRESS" }),
-    EventCenter.updateMany(
-      { createdBy: user._id, status: { $in: ["IN_PROGRESS", "UNLISTED"] } },
-      { $set: { status: "ARCHIVED" } }
-    ),
-    IdentityVerification.updateMany(
-      { userId: user._id, status: "pending" },
-      { $set: { status: "cancelled", supersededAt: now } }
-    ),
-  ]);
-
-  if (oldPublicId) {
+  let ticketsEmailed = false;
+  let emailedTicketCount = 0;
+  if (req.body?.sendTicketsToEmail === true) {
     try {
-      const stillReferenced = await User.exists({ "profilePicture.publicId": oldPublicId });
-      if (!stillReferenced) await cloudinary.uploader.destroy(oldPublicId);
+      const emailResult = await emailUpcomingTicketsBeforeClosure(user);
+      ticketsEmailed = Boolean(emailResult?.sent);
+      emailedTicketCount = Number(emailResult?.count || 0);
     } catch (err) {
-      console.error("[CLOSURE CLOUDINARY DELETE ERROR]", err?.message || err);
+      console.error("[CLOSURE TICKET EMAIL ERROR]", err?.message || err);
     }
   }
+
+  await softCloseUserDocument(user);
 
   return res.json({
     success: true,
     closed: true,
-    message: "Your account and personal data have been permanently deleted.",
+    ticketsEmailed,
+    emailedTicketCount,
+    message: ticketsEmailed
+      ? "A copy of your upcoming tickets was emailed and your account has been permanently deleted."
+      : "Your account and personal data have been permanently deleted.",
   });
 });
 
@@ -554,6 +472,7 @@ const verifyChangeEmailOTP = asyncHandler(async (req, res) => {
   // Reset all other auth forms to local
   user.authProvider = "local";
   user.googleId = undefined;
+  user.appleId = undefined;
 
   // Set the new version in memory so the issued tokens carry the persisted value.
   user.sessionVersion = (user.sessionVersion || 0) + 1;
@@ -614,6 +533,8 @@ const verifyChangeEmailOTP = asyncHandler(async (req, res) => {
         profilePicture: updatedUser.profilePicture,
         authProvider: updatedUser.authProvider,
         googleId: updatedUser.googleId,
+        appleId: updatedUser.appleId,
+        privacyPreferences: updatedUser.privacyPreferences,
         hasPassword: !!updatedUser.password,
       },
       accessToken,
@@ -626,6 +547,7 @@ module.exports = {
   lookupUserByEmail,
   getUserById,
   updateUser,
+  getAccountDeletionCheck,
   deleteUserAccount,
   requestChangeEmailOTP,
   verifyChangeEmailOTP,

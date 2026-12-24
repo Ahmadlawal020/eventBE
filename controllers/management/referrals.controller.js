@@ -366,7 +366,7 @@ const getAdminReferrerDetails = asyncHandler(async (req, res) => {
         .populate("eventId", "title")
         .populate("eventCenterId", "venueName")
         .sort({ qualifiedAt: -1, createdAt: -1 })
-        .limit(20)
+        .limit(100)
         .lean(),
       ReferralEarning.aggregate([
         { $match: { referredUser: referrerId } },
@@ -679,6 +679,19 @@ const settleOrRejectReferralPayout = asyncHandler(async (req, res) => {
       targetId: payout._id,
       newValue: { resolution: resText },
     });
+    dispatchNotification({
+      recipient: payout.referrer,
+      type: NOTIFICATION_TYPES.SYSTEM,
+      title: "Referral payout issue resolved",
+      message: `Finance responded to your referral payout report: ${resText}`,
+      referenceId: payout._id,
+      referenceType: "ReferralPayout",
+      data: {
+        screen: "Wallet",
+        mode: "user_referral",
+        payoutId: String(payout._id),
+      },
+    }).catch((err) => console.error("[REFERRAL FLAG RESOLVE NOTIFY]", err?.message || err));
     const plain = payout.toObject();
     delete plain.receipt?.publicId;
     return res.json({ success: true, data: serializeReferralPayout(plain) });
@@ -737,6 +750,26 @@ const settleOrRejectReferralPayout = asyncHandler(async (req, res) => {
     return res.status(400).json({
       success: false,
       message: "Upload the bank transfer receipt image before marking this payout settled.",
+    });
+  }
+
+  const [earnAgg, paidAgg] = await Promise.all([
+    ReferralEarning.aggregate([
+      { $match: { referrer: payout.referrer, status: "COMPLETED" } },
+      { $group: { _id: null, total: { $sum: "$commissionAmount" } } },
+    ]),
+    ReferralPayout.aggregate([
+      { $match: { referrer: payout.referrer, status: "PAID" } },
+      { $group: { _id: null, total: { $sum: "$amount" } } },
+    ]),
+  ]);
+  const liveCompleted = round2(earnAgg[0]?.total || 0);
+  const livePaid = round2(paidAgg[0]?.total || 0);
+  const liveUnpaid = Math.max(0, round2(liveCompleted - livePaid));
+  if (round2(payout.amount) > liveUnpaid) {
+    return res.status(409).json({
+      success: false,
+      message: `Requested amount (NGN ${round2(payout.amount).toLocaleString()}) exceeds the affiliate's current unpaid balance (NGN ${liveUnpaid.toLocaleString()}), likely due to a recent refund. Decline this request so they can withdraw their updated balance.`,
     });
   }
 

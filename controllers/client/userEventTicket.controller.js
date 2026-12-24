@@ -4,6 +4,13 @@ const Event = require("../../models/client/event.schema");
 const CoOrganiserInvitation = require("../../models/client/coOrganiserInvitation.schema");
 const StaffInvitation = require("../../models/client/staffInvitation.schema");
 const { generateTicketNumber, generateQRPayload, verifyQRPayload } = require("../../utils/qr");
+const {
+  TRANSFERRED_QR_CODE,
+  TRANSFERRED_QR_MESSAGE,
+  assertQrPayloadMatchesTicket,
+  findTransferredEventTicketByOldNumber,
+  recordTransferredQrRejection,
+} = require("../../services/ticketQrSecurity.service");
 
 /**
  * Check if a user is authorized to scan/verify tickets for an event.
@@ -261,10 +268,28 @@ const validateTicket = async (req, res) => {
 
     // Ownership check: verify caller is authorised to scan for this event
     const existingTicket = await UserEventTicket.findOne({ ticketNumber: lookupTicketNumber })
-      .select("eventId")
+      .select("eventId ticketNumber ticketName qrPayload")
       .lean();
 
     if (!existingTicket) {
+      const transferred = await findTransferredEventTicketByOldNumber(lookupTicketNumber);
+      if (transferred) {
+        const transferAuth = await authorizeScanAccess(req.user.id, transferred.eventId);
+        if (transferAuth.authorized) {
+          recordTransferredQrRejection({
+            ticketType: "EVENT",
+            ticket: transferred,
+            presentedTicketNumber: lookupTicketNumber,
+            actorId: staffId,
+            req,
+          });
+          return res.status(409).json({
+            success: false,
+            code: TRANSFERRED_QR_CODE,
+            message: TRANSFERRED_QR_MESSAGE,
+          });
+        }
+      }
       return res.status(404).json({
         success: false,
         message: "Ticket not found. Please check the code and try again.",
@@ -275,13 +300,31 @@ const validateTicket = async (req, res) => {
     if (!auth.authorized) {
       return res.status(403).json({ success: false, message: auth.error });
     }
+
+    const qrMatch = assertQrPayloadMatchesTicket(qrPayload, existingTicket);
+    if (!qrMatch.ok) {
+      recordTransferredQrRejection({
+        ticketType: "EVENT",
+        ticket: existingTicket,
+        presentedTicketNumber: lookupTicketNumber,
+        actorId: staffId,
+        reason: "QR_INVALIDATED",
+        req,
+      });
+      return res.status(qrMatch.status).json({
+        success: false,
+        code: qrMatch.code,
+        message: qrMatch.message,
+      });
+    }
+
     const event = await Event.findById(existingTicket.eventId).select("status").lean();
     if (event?.status === "CANCELLED") {
       return res.status(400).json({ success: false, message: "This event has been cancelled. Entry is not permitted." });
     }
 
     const ticket = await require("../../services/eventEntry.service").checkInEventTicket({
-      eventId: existingTicket.eventId, ticketNumber: lookupTicketNumber, actor: staffId, method: qrPayload ? "QR" : "MANUAL",
+      eventId: existingTicket.eventId, ticketNumber: lookupTicketNumber, qrPayload, actor: staffId, method: qrPayload ? "QR" : "MANUAL",
     });
 
     if (!ticket) {
@@ -402,10 +445,28 @@ const uncheckInTicket = async (req, res) => {
     }
 
     const existingTicket = await UserEventTicket.findOne({ ticketNumber: lookupTicketNumber })
-      .select("eventId status occurrence validSchedule eventSnapshot.schedule redeemedAt redeemedBy checkIn")
+      .select("eventId ticketNumber ticketName qrPayload status occurrence validSchedule eventSnapshot.schedule redeemedAt redeemedBy checkIn")
       .lean();
 
     if (!existingTicket) {
+      const transferred = await findTransferredEventTicketByOldNumber(lookupTicketNumber);
+      if (transferred) {
+        const transferAuth = await authorizeScanAccess(staffId, transferred.eventId);
+        if (transferAuth.authorized) {
+          recordTransferredQrRejection({
+            ticketType: "EVENT",
+            ticket: transferred,
+            presentedTicketNumber: lookupTicketNumber,
+            actorId: staffId,
+            req,
+          });
+          return res.status(409).json({
+            success: false,
+            code: TRANSFERRED_QR_CODE,
+            message: TRANSFERRED_QR_MESSAGE,
+          });
+        }
+      }
       return res.status(404).json({
         success: false,
         message: "Ticket not found.",
@@ -415,6 +476,23 @@ const uncheckInTicket = async (req, res) => {
     const auth = await authorizeScanAccess(staffId, existingTicket.eventId);
     if (!auth.authorized) {
       return res.status(403).json({ success: false, message: auth.error });
+    }
+
+    const qrMatch = assertQrPayloadMatchesTicket(qrPayload, existingTicket);
+    if (!qrMatch.ok) {
+      recordTransferredQrRejection({
+        ticketType: "EVENT",
+        ticket: existingTicket,
+        presentedTicketNumber: lookupTicketNumber,
+        actorId: staffId,
+        reason: "QR_INVALIDATED",
+        req,
+      });
+      return res.status(qrMatch.status).json({
+        success: false,
+        code: qrMatch.code,
+        message: qrMatch.message,
+      });
     }
 
     const event = await Event.findById(existingTicket.eventId).select("status").lean();
@@ -459,6 +537,7 @@ const uncheckInTicket = async (req, res) => {
         {
           ticketNumber: lookupTicketNumber,
           status: "REDEEMED",
+          ...(qrPayload ? { $or: [{ qrPayload }, { qrPayload: { $exists: false } }, { qrPayload: null }] } : {}),
         },
         {
           $set: {
@@ -614,12 +693,52 @@ const verifyTicket = async (req, res) => {
       .populate("ticketTypeId", "name price");
 
     if (!ticket) {
+      const transferred = await findTransferredEventTicketByOldNumber(lookupTicketNumber);
+      if (transferred) {
+        const transferAuth = await authorizeScanAccess(req.user.id, transferred.eventId);
+        if (transferAuth.authorized) {
+          recordTransferredQrRejection({
+            ticketType: "EVENT",
+            ticket: transferred,
+            presentedTicketNumber: lookupTicketNumber,
+            actorId: req.user.id,
+            req,
+          });
+          return res.status(409).json({
+            success: false,
+            code: TRANSFERRED_QR_CODE,
+            message: TRANSFERRED_QR_MESSAGE,
+          });
+        }
+      }
       return res.status(404).json({ success: false, message: "Ticket not found." });
     }
 
     const auth = await authorizeScanAccess(req.user.id, ticket.eventId?._id || ticket.eventId);
     if (!auth.authorized) {
       return res.status(403).json({ success: false, message: auth.error });
+    }
+
+    const qrMatch = assertQrPayloadMatchesTicket(qrPayload, ticket);
+    if (!qrMatch.ok) {
+      recordTransferredQrRejection({
+        ticketType: "EVENT",
+        ticket: {
+          _id: ticket._id,
+          eventId: ticket.eventId?._id || ticket.eventId,
+          ticketNumber: ticket.ticketNumber,
+          ticketName: ticket.ticketName,
+        },
+        presentedTicketNumber: lookupTicketNumber,
+        actorId: req.user.id,
+        reason: "QR_INVALIDATED",
+        req,
+      });
+      return res.status(qrMatch.status).json({
+        success: false,
+        code: qrMatch.code,
+        message: qrMatch.message,
+      });
     }
 
     const isWalkIn = Boolean(ticket.walkInBuyer && ticket.guestDetails?.fullName);

@@ -165,7 +165,16 @@ function parseContext(query, pref) {
   return context;
 }
 function escapeRegex(value) { return value.replace(/[.*+?^$\{\}()|[\]\\]/g, "\\$&"); }
-async function candidates(Model, base, fields, categoryField, interests, context, sort, strictLocation = true, poolLimit = 100) {
+function combine(...clauses) {
+  const active = clauses.filter(c => c && Object.keys(c).length > 0);
+  if (active.length === 0) return {};
+  if (active.length === 1) return active[0];
+  return { $and: active };
+}
+function activeEventSchedule(at) {
+  return { $or: [{ "schedule.to": { $gt: at } }, { "schedule.to": null, "schedule.from": { $gt: at } }] };
+}
+async function candidates(Model, base, fields, categoryField, interests, context, sort, strictLocation = true, poolLimit = 100, userId = null) {
   const local = context.city ? { "location.city": { $regex: "^"+escapeRegex(context.city)+"$", $options: "i" } } : {};
   if (context.countryCode) {
     // Legacy published listings store the country name but predate countryCode.
@@ -184,9 +193,10 @@ async function candidates(Model, base, fields, categoryField, interests, context
   // Keep a local pool so nearby inventory survives the bounded global retrieval.
   const constraints = strictLocation ? local : {};
   const queries = [
-    Model.find({ ...base, ...constraints }).select(fields).sort(sort).limit(poolLimit).lean(),
-    ...(!strictLocation && Object.keys(local).length ? [Model.find({ ...base, ...local }).select(fields).sort(sort).limit(80).lean()] : []),
-    ...(interests.length ? [Model.find({ ...base, ...constraints, [categoryField]: { $in: interests } }).select(fields).sort(sort).limit(80).lean()] : []),
+    Model.find(combine(base, constraints)).select(fields).sort(sort).limit(poolLimit).lean(),
+    ...(!strictLocation && Object.keys(local).length ? [Model.find(combine(base, local)).select(fields).sort(sort).limit(80).lean()] : []),
+    ...(interests.length ? [Model.find(combine(base, constraints, { [categoryField]: { $in: interests } })).select(fields).sort(sort).limit(80).lean()] : []),
+    ...(!strictLocation && userId ? [Model.find(combine(base, { $or: [{ createdBy: userId }, { coOrganisers: userId }] })).select(fields).sort(sort).limit(50).lean()] : []),
   ];
   const batches = await Promise.all(queries);
   return [...new Map(batches.flat().map(item => [String(item._id), item])).values()];
@@ -224,8 +234,8 @@ async function home(userId, query = {}, options = {}) {
   const eventInterests = [...new Set([...(pref.eventTypes || []), ...Object.keys(profile.events)])];
   const venueInterests = [...new Set([...(pref.venueTypes || []), ...Object.keys(profile.venues)])];
   const [events, venues] = await Promise.all([
-    candidates(Event, { ...BASE, ...verifiedFilter, "schedule.from": { $gt: now } }, EVENT_FIELDS, "eventType", eventInterests, context, { "schedule.from": 1, _id: 1 }, strictLocation, poolLimit),
-    candidates(Venue, { ...BASE, ...verifiedFilter, archivedAt: null }, VENUE_FIELDS, "venueType", venueInterests, context, { createdAt: -1, _id: -1 }, strictLocation, poolLimit),
+    candidates(Event, combine(BASE, verifiedFilter, activeEventSchedule(now)), EVENT_FIELDS, "eventType", eventInterests, context, { "schedule.from": 1, _id: 1 }, strictLocation, poolLimit, userId),
+    candidates(Venue, { ...BASE, ...verifiedFilter, archivedAt: null }, VENUE_FIELDS, "venueType", venueInterests, context, { createdAt: -1, _id: -1 }, strictLocation, poolLimit, userId),
   ]);
   const [tickets, counts, owned] = await Promise.all([
     TicketType.find({ eventId: { $in: events.map(e => e._id) }, salesStartAt: { $lte: now }, salesEndAt: { $gt: now } })
@@ -239,17 +249,19 @@ async function home(userId, query = {}, options = {}) {
   const eventCards = [];
   for (const event of events) {
     if (munasabaVerifiedOnly && !isListingMunasabaVerified(event, "event")) continue;
+    const isManaged = P.managed(event, userId);
     const key = event._id+":"+(event.occurrence || 0);
-    if (!P.eventEligible(event,now) || !P.ageEligible(event,user?.dob,now) ||
-      ownedSet.has(key)) continue;
+    if (!P.eventEligible(event,now)) continue;
+    if (!isManaged && (!P.ageEligible(event,user?.dob,now) || ownedSet.has(key))) continue;
     const remaining = event.capacity == null ? Infinity : event.capacity - (counts.get(key) || 0);
-    if (remaining < 1) continue;
+    if (!isManaged && remaining < 1) continue;
     const options = tickets.filter(t => String(t.eventId) === String(event._id) && P.sellable(t,now,currencies) &&
       remaining >= Math.max(1,t.perTransactionLimit?.min || 1));
     let admission = "ONLINE";
     if (!options.length) {
       if (!event.entry?.ticketRequired) admission = "NO_TICKET";
       else if (event.entry?.onSiteTickets) admission = "ON_SITE";
+      else if (isManaged) admission = "ONLINE";
       else continue;
     }
     eventCards.push({ ...event, ...P.rank(event,"Event",profile,pref,context,now), type:"event",
@@ -275,7 +287,7 @@ async function home(userId, query = {}, options = {}) {
   const selectedEvents = sections.flatMap(s => s.items).filter(i => i.type === "event");
   const selectedVenues = sections.flatMap(s => s.items).filter(i => i.type === "eventCenter");
   const [currentEvents,currentVenues] = await Promise.all([
-    Event.find({ _id:{ $in:selectedEvents.map(i => i._id) }, ...BASE, ...verifiedFilter, "schedule.from":{ $gt:new Date() } }).select("_id").lean(),
+    Event.find(combine({ _id:{ $in:selectedEvents.map(i => i._id) }, ...BASE, ...verifiedFilter }, activeEventSchedule(new Date()))).select("_id").lean(),
     Venue.find({ _id:{ $in:selectedVenues.map(i => i._id) }, ...BASE, ...verifiedFilter, archivedAt:null }).select("_id").lean(),
   ]);
   const stillPublic = new Set([...currentEvents.map(i => "event:"+i._id),...currentVenues.map(i => "eventCenter:"+i._id)]);

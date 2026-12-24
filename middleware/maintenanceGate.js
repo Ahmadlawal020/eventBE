@@ -1,28 +1,34 @@
 const { getPlatformSettings } = require("../services/platformSettings.service");
+const { evaluateMaintenanceRequest } = require("../services/maintenancePolicy.service");
 
-// Blocks public/client API traffic when emergency maintenance mode is active,
-// while keeping admin governance (/api/admin/*), health checks, and payment
-// provider webhooks operational.
+// Enforces global (full or ticket-safe) and scoped maintenance rules on client
+// API traffic while keeping admin governance, health checks, payment webhooks,
+// maps, and /platform-config operational.
 module.exports = async function maintenanceGate(req, res, next) {
-  if (
-    req.path === "/health" ||
-    req.path.startsWith("/admin/") ||
-    req.path === "/admin" ||
-    req.path.startsWith("/webhooks/")
-  ) {
-    return next();
-  }
-
   try {
     const settings = await getPlatformSettings();
-    if (settings.maintenanceMode === true) {
+    const result = evaluateMaintenanceRequest({
+      method: req.method || "GET",
+      reqPath: req.path,
+      body: req.body,
+      settings,
+    });
+
+    if (result.blocked) {
       return res.status(503).json({
         success: false,
         code: "MAINTENANCE_MODE",
-        message:
-          "The platform is currently undergoing scheduled maintenance. Please try again shortly.",
+        scope: result.scope,
+        message: result.message,
+        data: {
+          globalMode: result.globalMode,
+          scope: result.scope,
+          message: result.message,
+          estimatedEndTime: result.estimatedEndTime,
+        },
       });
     }
+
     return next();
   } catch (error) {
     return next(error);

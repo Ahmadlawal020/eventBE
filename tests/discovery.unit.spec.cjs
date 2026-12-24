@@ -7,6 +7,8 @@ const ticket = { ticketType:"PAID",price:{ amountCents:250000 },currency:{ code:
   totalQuantity:10,soldQuantity:2,salesStartAt:"2029-12-01",salesEndAt:"2030-02-01" };
 test("eligibility excludes terminal, expired, archived and moderated listings", () => {
   assert.equal(P.eventEligible(event,now),true);
+  assert.equal(P.eventEligible({ ...event,schedule:{ from:"2029-12-31",to:"2030-01-02" } },now),true);
+  assert.equal(P.eventEligible({ ...event,schedule:{ from:"2029-12-01",to:"2029-12-31" } },now),false);
   for (const status of ["CANCELLED","COMPLETED","UNLISTED","ACTION_REQUIRED"]) assert.equal(P.eventEligible({ ...event,status },now),false);
   assert.equal(P.eventEligible({ ...event,schedule:{ from:"2029-01-01" } },now),false);
   assert.equal(P.publicListing({ ...event,moderation:{ status:"UNLISTED" } }),false);

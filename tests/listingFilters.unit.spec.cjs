@@ -18,3 +18,19 @@ test("venue filters match their labels and return the filtered base price and un
  const res=response();await getListings({query:{listingType:"eventCenter",minCapacity:"50",amenities:["WIFI","PARKING"],bookingType:"INSTANT",minPrice:"100",maxPrice:"200"}},res);
  assert.equal(res.code,200);assert.equal(res.body.data[0].price.amount,150);assert.equal(res.body.data[0].price.unit,"hour");
 });
+test("search trims query and matches comma-separated location tokens across location fields",async t=>{
+ t.mock.method(Venue,"find",()=>({lean:async()=>[]}));
+ t.mock.method(require("../models/client/eventTicketType.schema"),"find",()=>({lean:async()=>[]}));
+ t.mock.method(Event,"find",filter=>{
+  assert.deepEqual(filter.title,{$regex:"Gala",$options:"i"});
+  assert.ok(Array.isArray(filter.$and)&&filter.$and.length===2);
+  assert.ok(filter.$and[0].$or.some(clause=>clause["location.city"]?.$regex==="Abuja"));
+  assert.ok(filter.$and[1].$or.some(clause=>clause["location.country"]?.$regex==="Nigeria"));
+  return {lean:async()=>[{_id:"evt1",title:"Grand Gala",status:"LISTED",entry:{ticketRequired:true,onSiteTickets:true},location:{city:"Abuja",country:"Nigeria"}}]};
+ });
+ const res=response();await getListings({query:{q:"  Gala  ",location:" Abuja , Nigeria "}},res);
+ assert.equal(res.code,200);
+ assert.equal(res.body.data.length,1);
+ assert.equal(res.body.data[0].id,"evt1");
+ assert.equal(res.body.data[0].admission,"ON_SITE");
+});

@@ -297,6 +297,7 @@ const eventCenterTicketSchema = new mongoose.Schema(
         toUser: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
         transferredAt: { type: Date, default: Date.now },
         previousTicketNumber: { type: String },
+        previousQrHash: { type: String },
       },
     ],
   },
@@ -322,6 +323,7 @@ eventCenterTicketSchema.index({ eventCenter: 1, status: 1 });
 eventCenterTicketSchema.index({ status: 1, reviewDeadline: 1 });
 eventCenterTicketSchema.index({ eventCenter: 1, "rescheduleRequest.status": 1 });
 eventCenterTicketSchema.index({ "refund.state": 1, "refund.leaseUntil": 1 });
+eventCenterTicketSchema.index({ "transferHistory.previousTicketNumber": 1 }, { sparse: true });
 
 
 eventCenterTicketSchema.pre("save", function () {

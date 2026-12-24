@@ -1,10 +1,10 @@
 const Review = require("../../models/client/ticketVoidReview.schema");
-const { allowed } = require("./paymentExceptions.controller");
+const { allowed, allowedRead } = require("./paymentExceptions.controller");
 
 const VALID_STATUSES = ["PENDING", "APPROVED", "REJECTED", "ALL"];
 
 exports.list = async (req, res) => {
-  if (!allowed(req)) return res.status(403).json({ success: false, message: "Finance access required" });
+  if (!allowedRead(req)) return res.status(403).json({ success: false, message: "Finance access required" });
   try {
     const page = Math.max(1, Math.min(100000, parseInt(req.query.page, 10) || 1));
     const requestedStatus = typeof req.query.status === "string" ? req.query.status.toUpperCase() : "PENDING";

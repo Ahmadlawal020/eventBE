@@ -355,6 +355,7 @@ const ORGANISER_SCREENS = [
   "EventAnalytics",
   "CoOrganiserList",
   "StaffList",
+  "MunasabaVerification",
 ];
 
 const USER_SCREENS = [

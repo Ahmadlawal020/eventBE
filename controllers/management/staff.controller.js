@@ -7,7 +7,15 @@ const { sendEmail } = require("../../services/email.service");
 const escapeRegex = (value = "") => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 const crypto = require("crypto");
-const ASSIGNABLE_ROLES = ["super_admin", "finance_admin", "moderator", "support_admin"];
+const ASSIGNABLE_ROLES = [
+  "super_admin",
+  "compliance_auditor",
+  "finance_admin",
+  "finance_ops",
+  "moderator",
+  "marketplace_ops",
+  "support_admin",
+];
 const isAssignableRole = (role) => ASSIGNABLE_ROLES.includes(role);
 const cleanStringArray = (value) => Array.isArray(value) ? value.filter((item) => typeof item === "string" && item.trim()).map((item) => item.trim()) : [];
 
@@ -79,16 +87,6 @@ const inviteStaff = asyncHandler(async (req, res) => {
     phoneNumber,
     gender,
     dob,
-    department,
-    jobTitle,
-    employmentType,
-    branch,
-    team,
-    organization,
-    employeeId,
-    manager,
-    startDate,
-    accessExpiresAt,
     accessScope,
     dataRestrictions,
     segregationRules,
@@ -110,9 +108,6 @@ const inviteStaff = asyncHandler(async (req, res) => {
     return res.status(409).json({ success: false, message: "Staff member with this email already exists" });
   }
 
-  if (accessExpiresAt && startDate && new Date(accessExpiresAt) <= new Date(startDate)) {
-    return res.status(400).json({ success: false, message: "Access expiration must be after the access start date" });
-  }
   if (authenticationMethod === "sso" && !identityProviderId?.trim()) {
     return res.status(400).json({ success: false, message: "An identity-provider identifier is required for SSO" });
   }
@@ -139,22 +134,12 @@ const inviteStaff = asyncHandler(async (req, res) => {
     phoneNumber,
     gender,
     dateOfBirth: dob ? new Date(dob) : undefined,
-    department,
-    jobTitle,
-    employmentType,
-    branch,
-    team,
-    organization,
-    employeeId,
-    manager: manager || undefined,
-    startDate: startDate ? new Date(startDate) : undefined,
-    accessExpiresAt: accessExpiresAt ? new Date(accessExpiresAt) : null,
     accessScope: accessScope && typeof accessScope === "object" ? accessScope : undefined,
     dataRestrictions: cleanStringArray(dataRestrictions),
     segregationRules: cleanStringArray(segregationRules),
     authenticationMethod: authenticationMethod || "password",
     identityProviderId,
-    mfaRequired: role === "super_admin" ? true : Boolean(mfaRequired),
+    mfaRequired: role === "super_admin" || (role === "finance_admin" && mfaRequired !== false) ? true : Boolean(mfaRequired),
     preferredLanguage: preferredLanguage || "en",
     timezone: timezone || "Africa/Lagos",
     notificationPreferences,
@@ -162,7 +147,7 @@ const inviteStaff = asyncHandler(async (req, res) => {
   });
 
   // Send the invitation email
-  const baseUrl = process.env.ADMIN_WEB_URL || process.env.CLIENT_URL || "http://localhost:3000";
+  const baseUrl = (process.env.ADMIN_WEB_URL || "https://munasabamanagement.netlify.app").trim();
   const inviteLink = `${baseUrl.replace(/\/+$/, "")}/accept-invite?token=${encodeURIComponent(inviteToken)}`;
 
   try {
@@ -323,7 +308,6 @@ const getStaffById = asyncHandler(async (req, res) => {
   const { id } = req.params;
   const staff = await Staff.findById(id)
     .select("-password -refreshToken +identityProviderId")
-    .populate("manager", "firstName surname email")
     .lean();
 
   if (!staff) {
@@ -354,8 +338,17 @@ const updateStaffPassword = asyncHandler(async (req, res) => {
     return res.status(404).json({ success: false, message: "Staff member not found" });
   }
 
+  if (staff.roles?.includes("super_admin") && String(staff._id) !== String(req.user?.id)) {
+    return res.status(403).json({
+      success: false,
+      message: "Super administrator passwords cannot be overwritten by another administrator. Use password reset instead.",
+    });
+  }
+
   staff.password = newPassword;
   staff.refreshToken = "";
+  staff.previousRefreshToken = null;
+  staff.previousRefreshTokenExpiresAt = null;
   staff.$inc("sessionVersion", 1);
   staff.passwordChangedAt = new Date();
   staff.failedLoginAttempts = 0;
@@ -417,7 +410,7 @@ const getStaffActivity = asyncHandler(async (req, res) => {
 // @route PATCH /api/admin/staff/:id
 const updateStaffProfile = asyncHandler(async (req, res) => {
   const { id } = req.params;
-  const { firstName, surname, phoneNumber, department, jobTitle, employmentType, branch, team, organization, employeeId, manager, startDate, accessExpiresAt, accessScope, dataRestrictions, segregationRules, authenticationMethod, identityProviderId, mfaRequired, preferredLanguage, timezone, notificationPreferences } = req.body;
+  const { firstName, surname, phoneNumber, accessScope, dataRestrictions, segregationRules, authenticationMethod, identityProviderId, mfaRequired, preferredLanguage, timezone, notificationPreferences } = req.body;
 
   const staff = await Staff.findById(id);
   if (!staff) {
@@ -428,16 +421,6 @@ const updateStaffProfile = asyncHandler(async (req, res) => {
     firstName: staff.firstName,
     surname: staff.surname,
     phoneNumber: staff.phoneNumber,
-    department: staff.department,
-    jobTitle: staff.jobTitle,
-    employmentType: staff.employmentType,
-    branch: staff.branch,
-    team: staff.team,
-    organization: staff.organization,
-    employeeId: staff.employeeId,
-    manager: staff.manager,
-    startDate: staff.startDate,
-    accessExpiresAt: staff.accessExpiresAt,
     geographicAccess: staff.geographicAccess,
     accessScope: staff.accessScope,
     dataRestrictions: staff.dataRestrictions,
@@ -453,17 +436,6 @@ const updateStaffProfile = asyncHandler(async (req, res) => {
   if (firstName !== undefined) staff.firstName = firstName;
   if (surname !== undefined) staff.surname = surname;
   if (phoneNumber !== undefined) staff.phoneNumber = phoneNumber;
-  if (department !== undefined) staff.department = department;
-  if (jobTitle !== undefined) staff.jobTitle = jobTitle;
-  if (employmentType !== undefined) staff.employmentType = employmentType;
-  if (branch !== undefined) staff.branch = branch;
-  if (team !== undefined) staff.team = team;
-  if (organization !== undefined) staff.organization = organization;
-  if (employeeId !== undefined) staff.employeeId = employeeId;
-  if (manager !== undefined) staff.manager = manager || null;
-  if (startDate !== undefined) staff.startDate = startDate ? new Date(startDate) : null;
-  if (accessExpiresAt !== undefined) staff.accessExpiresAt = accessExpiresAt ? new Date(accessExpiresAt) : null;
-  if (staff.accessExpiresAt && staff.startDate && staff.accessExpiresAt <= staff.startDate) return res.status(400).json({ success: false, message: "Access expiration must be after the access start date" });
   if (accessScope !== undefined) staff.accessScope = accessScope;
   if (dataRestrictions !== undefined) staff.dataRestrictions = cleanStringArray(dataRestrictions);
   if (segregationRules !== undefined) staff.segregationRules = cleanStringArray(segregationRules);
@@ -485,7 +457,7 @@ const updateStaffProfile = asyncHandler(async (req, res) => {
     targetType: "Staff",
     targetId: staff._id,
     previousValue,
-    newValue: { firstName: staff.firstName, surname: staff.surname, department: staff.department, geographicAccess: staff.geographicAccess },
+    newValue: { firstName: staff.firstName, surname: staff.surname, geographicAccess: staff.geographicAccess },
   });
 
   res.status(200).json({
@@ -506,30 +478,31 @@ const deleteStaff = asyncHandler(async (req, res) => {
   }
 
   // Prevent deleting oneself
-  if (req.user && req.user.id === id) {
+  if (req.user && String(req.user.id) === String(staff._id)) {
     return res.status(403).json({ success: false, message: "Cannot delete your own account" });
   }
 
-  // Deactivate & lock staff account instead of hard-deleting (preserves foreign-key attribution in AdminAuditLog, refunds & moderation)
-  staff.isActive = false;
-  staff.status = "terminated";
-  staff.accountStatus = "Locked";
-  staff.refreshToken = null;
-  staff.sessionVersion = (staff.sessionVersion || 0) + 1;
-  staff.suspendedAt = new Date();
-  staff.suspendedBy = req.user?.id || null;
-  staff.suspensionReason = "Account terminated by administrator";
-  await staff.save();
+  await Staff.deleteOne({ _id: staff._id });
 
   await recordAdminAction({
     req,
-    action: "STAFF_TERMINATED",
+    action: "STAFF_DELETED",
     targetType: "Staff",
     targetId: staff._id,
-    metadata: { email: staff.email, employeeId: staff.employeeId },
+    previousValue: {
+      firstName: staff.firstName,
+      surname: staff.surname,
+      email: staff.email,
+      roles: staff.roles,
+    },
+    metadata: {
+      email: staff.email,
+      name: `${staff.firstName || ""} ${staff.surname || ""}`.trim(),
+      roles: staff.roles,
+    },
   });
 
-  res.status(200).json({ success: true, message: "Staff member terminated and access revoked" });
+  res.status(200).json({ success: true, message: "Staff member deleted successfully" });
 });
 
 module.exports = {

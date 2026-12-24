@@ -71,8 +71,28 @@ const getConversations = async (req, res) => {
     const limitNum = Math.min(100, Math.max(1, parseInt(limit, 10) || 20));
     const skip = (pageNum - 1) * limitNum;
 
+    const callerRoles = (req.managementStaff?.roles || req.user?.roles || []).map((r) =>
+      String(r).toLowerCase(),
+    );
+    const hasFullSupportRead = callerRoles.some((r) =>
+      ["admin", "super_admin", "superadmin", "compliance_auditor", "auditor", "support_admin", "support"].includes(r),
+    );
     const matchStage = {};
-    if (contextType && ["Support", "Event", "EventCenter"].includes(contextType)) {
+    if (!hasFullSupportRead) {
+      // Moderators can inspect customer-to-organiser inquiry threads for abuse review,
+      // but cannot read private Support desk tickets.
+      if (contextType === "Support" || scope === "support") {
+        return res.status(403).json({
+          success: false,
+          message: "Customer support access required to view support tickets.",
+        });
+      }
+      if (contextType && ["Event", "EventCenter"].includes(contextType)) {
+        matchStage.contextType = contextType;
+      } else {
+        matchStage.contextType = { $in: ["Event", "EventCenter"] };
+      }
+    } else if (contextType && ["Support", "Event", "EventCenter"].includes(contextType)) {
       matchStage.contextType = contextType;
     } else if (scope === "inquiries") {
       matchStage.contextType = { $in: ["Event", "EventCenter"] };
@@ -192,6 +212,19 @@ const getConversationMessages = async (req, res) => {
         .json({ success: false, message: "Conversation not found" });
     }
 
+    const callerRoles = (req.managementStaff?.roles || req.user?.roles || []).map((r) =>
+      String(r).toLowerCase(),
+    );
+    const hasFullSupportRead = callerRoles.some((r) =>
+      ["admin", "super_admin", "superadmin", "compliance_auditor", "auditor", "support_admin", "support"].includes(r),
+    );
+    if (!hasFullSupportRead && conversation.contextType === "Support") {
+      return res.status(403).json({
+        success: false,
+        message: "Customer support access required to view support ticket messages.",
+      });
+    }
+
     const [messages, total] = await Promise.all([
       Message.find({ conversationId: id })
         .populate("sender", "firstName surname email profilePicture")
@@ -265,6 +298,19 @@ const sendReply = async (req, res) => {
       return res
         .status(404)
         .json({ success: false, message: "Conversation not found" });
+    }
+
+    const callerRoles = (req.managementStaff?.roles || req.user?.roles || []).map((r) =>
+      String(r).toLowerCase(),
+    );
+    const hasFullSupportRead = callerRoles.some((r) =>
+      ["admin", "super_admin", "superadmin", "compliance_auditor", "auditor", "support_admin", "support"].includes(r),
+    );
+    if (!hasFullSupportRead && conversation.contextType === "Support") {
+      return res.status(403).json({
+        success: false,
+        message: "Customer support access required to view support ticket messages.",
+      });
     }
 
     // Strict separation of concerns: administrators reply only in Support

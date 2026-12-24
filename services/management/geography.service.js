@@ -2,10 +2,19 @@ const Location = require("../../models/management/geographicLocation.schema");
 const Settings = require("../../models/management/regionalSettings.schema");
 const Platform = require("../../models/management/platformSettings.schema");
 const EventSettings = require("../../models/management/eventSettings.schema");
+const { getPlatformEmailDefaults } = require("../../config/platformEmails");
 const policy = require("./geographicPolicy");
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 const validId = value => typeof value === "string" && /^[a-f0-9]{24}$/i.test(value);
 const SETTING_KEYS = ["supportEmail", "supportPhone", "defaultTimezone", "defaultCurrency", "onSiteTicketsEnabled", "maxTicketsPerOrder"];
+const ALLOWED_PARENTS = {
+  continent: [],
+  country: ["continent"],
+  subdivision: ["country"],
+  city: ["subdivision", "country"],
+  district: ["city", "subdivision"],
+  area: ["district", "city", "subdivision"],
+};
 async function locationsFor(staff, action = "records.read") {
   const locations = await Location.find({}).sort({ name: 1 }).lean();
   const inactive = new Set(locations.filter(l => !l.active).map(l => String(l._id)));
@@ -41,7 +50,7 @@ async function settingsFor(id) {
   const [rows, platform, event] = await Promise.all([
     Settings.find({ scope: { $in: chain } }).lean(), Platform.findOne({ key: "platform_settings" }).lean(), EventSettings.getSingleton(),
   ]);
-  const defaults = { supportEmail: platform?.supportEmail || "support@munasabahub.com", supportPhone: platform?.supportPhone || "", defaultTimezone: event.general.defaultTimezone, defaultCurrency: event.general.defaultCurrency, onSiteTicketsEnabled: event.ticketing.onSiteTicketsEnabled, maxTicketsPerOrder: event.ticketing.maxTicketsPerOrder };
+  const defaults = { supportEmail: platform?.supportEmail || getPlatformEmailDefaults().supportEmail, supportPhone: platform?.supportPhone || "", defaultTimezone: event.general.defaultTimezone, defaultCurrency: event.general.defaultCurrency, onSiteTicketsEnabled: event.ticketing.onSiteTicketsEnabled, maxTicketsPerOrder: event.ticketing.maxTicketsPerOrder };
   const ordered = chain.map(scope => rows.find(r => r.scope === scope) || { scope, overrides: {}, locks: [], revision: 0 });
   return { ...policy.mergeSettings(defaults, ordered), inherited: policy.mergeSettings(defaults, ordered.slice(0, -1)), local: ordered.at(-1), chain };
 }
@@ -68,4 +77,4 @@ async function recordFilter(staff, selected, action = "records.read") {
   } else if (policy.isGlobal(staff) && policy.can(staff, null, action)) return {};
   return { managementLocation: { $in: ids } };
 }
-module.exports = { ...policy, fail, validId, locationsFor, locationFor, validateAccess, settingsFor, validateSettings, recordFilter, SETTING_KEYS };
+module.exports = { ...policy, fail, validId, locationsFor, locationFor, validateAccess, settingsFor, validateSettings, recordFilter, SETTING_KEYS, ALLOWED_PARENTS };

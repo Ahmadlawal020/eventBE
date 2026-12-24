@@ -142,9 +142,16 @@ test("deleteUserAccount self-service anonymizes PII when zero obligations exist 
     },
   };
 
+  const EventPayout = require("../models/client/eventPayout.schema");
+  const TicketTransferRequest = require("../models/client/ticketTransferRequest.schema");
+  const ReferralEarning = require("../models/client/referralEarning.schema");
+  const ReferralPayout = require("../models/client/referralPayout.schema");
+  mock.method(ReferralEarning, "aggregate", async () => []);
+  mock.method(ReferralPayout, "aggregate", async () => []);
   mock.method(User, "findById", () => ({ exec: async () => fakeUser }));
   mock.method(User, "exists", async () => null);
   mock.method(Event, "countDocuments", async () => 1);
+  mock.method(Event, "find", () => ({ distinct: async () => [] }));
   for (const M of [
     EventCenter,
     UserEventTicket,
@@ -153,6 +160,8 @@ test("deleteUserAccount self-service anonymizes PII when zero obligations exist 
     EventRefund,
     EventCenterRefund,
     VenuePayout,
+    EventPayout,
+    TicketTransferRequest,
   ]) {
     mock.method(M, "countDocuments", async () => 0);
   }
@@ -169,7 +178,7 @@ test("deleteUserAccount self-service anonymizes PII when zero obligations exist 
   const blocked = await request(app).delete(`/api/user-info/${userId}`);
   assert.equal(blocked.status, 409);
   assert.equal(blocked.body.code, "ACCOUNT_CLOSURE_REQUIRES_SUPPORT");
-  assert.deepEqual(blocked.body.blockers, ["Active published or action-required listings"]);
+  assert.deepEqual(blocked.body.blockers, ["Active, pending review, or action-required listings"]);
   assert.equal(saved, false);
 
   // Zero obligations -> self-service anonymization succeeds (200)
@@ -178,6 +187,8 @@ test("deleteUserAccount self-service anonymizes PII when zero obligations exist 
   mock.method(EventCenter, "updateMany", async () => ({}));
   mock.method(CoOrganiserInvitation, "updateMany", async () => ({}));
   mock.method(StaffInvitation, "updateMany", async () => ({}));
+  mock.method(TicketTransferRequest, "updateMany", async () => ({}));
+  mock.method(IdentityVerification, "updateMany", async () => ({}));
   let destroyedId = null;
   mock.method(cloudinary.uploader, "destroy", async (id) => {
     destroyedId = id;
