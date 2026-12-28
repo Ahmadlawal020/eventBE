@@ -243,6 +243,16 @@ const userSchema = new mongoose.Schema(
       type: Number,
       default: 0,
     },
+    referralBankDetails: {
+      accountName: { type: String, trim: true },
+      accountNumber: { type: String, trim: true },
+      bankName: { type: String, trim: true },
+      bankCode: { type: String, trim: true },
+    },
+    referralRecipientCode: {
+      type: String,
+      default: null,
+    },
   },
   {
     timestamps: true, // Adds createdAt and updatedAt automatically

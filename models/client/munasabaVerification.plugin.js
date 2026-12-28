@@ -82,8 +82,12 @@ module.exports = function munasabaVerificationPlugin(schema) {
                 uploadedAt: { type: Date, default: Date.now },
                 uploadedBy: {
                   type: mongoose.Schema.Types.ObjectId,
-                  ref: "Staff",
                   default: null,
+                },
+                uploadedByModel: {
+                  type: String,
+                  enum: ["User", "Staff"],
+                  default: "Staff",
                 },
               },
             ],

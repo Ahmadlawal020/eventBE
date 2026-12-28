@@ -148,28 +148,118 @@ const getFinanceStats = async (req, res) => {
     const todayEarnings = Number((venueTodayRev + ticketTodayRev).toFixed(2));
 
     const primaryPayoutSummary = venueFinance.find((row) => row.currency === primaryCurrency);
-    const EVENT_PENDING_STATUSES = new Set([
-      "HOLDING",
-      "READY",
-      "PREPARING",
-      "SUBMITTING",
-      "PENDING",
-      "FROZEN",
-    ]);
-    let eventPendingPayouts = 0;
-    let eventSuccessfulPayouts = 0;
-    for (const ep of eventPayoutRecords || []) {
-      if ((ep.currency || "NGN") !== primaryCurrency) continue;
-      const major = (ep.amountMinor || 0) / 100;
-      if (ep.status === "SUCCESS") eventSuccessfulPayouts += major;
-      else if (EVENT_PENDING_STATUSES.has(ep.status)) eventPendingPayouts += major;
+    const EVENT_READY_STATUSES = new Set(["READY", "PREPARING", "SUBMITTING", "PENDING"]);
+    const round2 = (v) => Math.round(Number(v || 0) * 100) / 100;
+
+    let holdingInEscrow = 0;
+    let holdingCount = 0;
+    let readyForRelease = 0;
+    let readyCount = 0;
+    let frozenInEscrow = 0;
+    let frozenCount = 0;
+    let releasedFromEscrow = 0;
+    let releasedCount = 0;
+
+    const trackedEventBookingIds = new Set();
+
+    const tallyPayout = (p) => {
+      if (!p || p.status === "CANCELLED") return;
+      if ((p.currency || "NGN") !== primaryCurrency) return;
+      const major = (p.amountMinor || 0) / 100;
+      if (p.status === "SUCCESS") {
+        releasedFromEscrow += major;
+        releasedCount += 1;
+      } else if (p.status === "HOLDING") {
+        holdingInEscrow += major;
+        holdingCount += 1;
+      } else if (p.status === "FROZEN") {
+        frozenInEscrow += major;
+        frozenCount += 1;
+      } else if (EVENT_READY_STATUSES.has(p.status)) {
+        readyForRelease += major;
+        readyCount += 1;
+      }
+    };
+
+    for (const vp of payoutRecords || []) {
+      tallyPayout(vp);
     }
-    const pendingPayouts = Number(
-      ((primaryPayoutSummary?.pendingPayouts || 0) + eventPendingPayouts).toFixed(2),
-    );
-    const successfulPayouts = Number(
-      ((primaryPayoutSummary?.confirmedPayouts || 0) + eventSuccessfulPayouts).toFixed(2),
-    );
+    for (const ep of eventPayoutRecords || []) {
+      tallyPayout(ep);
+      if ((ep.currency || "NGN") === primaryCurrency && ep.status !== "CANCELLED") {
+        for (const bid of ep.bookingIds || []) {
+          trackedEventBookingIds.add(String(bid));
+        }
+      }
+    }
+
+    // Include newly completed ESCROW ticket sales not yet rolled into an EventPayout doc
+    const unsyncedGroups = new Map();
+    for (const b of populatedEventBookings || []) {
+      if (b.settlementModel !== "ESCROW") continue;
+      if (b.paymentStatus !== "COMPLETED" || b.status !== "ACTIVE") continue;
+      if (b.paymentResolutionRequired === true || b.refund?.state) continue;
+      if ((b.currency || "NGN") !== primaryCurrency) continue;
+      if (trackedEventBookingIds.has(String(b._id))) continue;
+
+      const netMinor = Number.isFinite(b.organiserPayoutAmount)
+        ? Math.max(0, Math.round(b.organiserPayoutAmount))
+        : Math.max(
+            0,
+            Math.round((b.subtotalAmount ?? b.totalAmount ?? 0) - (b.organiserFeeAmount || 0)),
+          );
+      if (netMinor <= 0) continue;
+
+      const key = `${b.eventId}:${b.occurrence || 0}`;
+      const existing = unsyncedGroups.get(key) || {
+        key,
+        eventId: b.eventId,
+        occurrence: b.occurrence || 0,
+        amountMinor: 0,
+        bookingCount: 0,
+        latestDate: b.referralPaymentAt || b.createdAt,
+      };
+      existing.amountMinor += netMinor;
+      existing.bookingCount += 1;
+      const d = b.referralPaymentAt || b.createdAt;
+      if (d && (!existing.latestDate || new Date(d) > new Date(existing.latestDate))) {
+        existing.latestDate = d;
+      }
+      unsyncedGroups.set(key, existing);
+    }
+
+    const unsyncedEscrowItems = [...unsyncedGroups.values()].map((g) => {
+      const amount = round2(g.amountMinor / 100);
+      holdingInEscrow += amount;
+      holdingCount += 1;
+      const eventTitle = eventMap.get(String(g.eventId)) || "Event";
+      return {
+        id: `unsynced-${g.key}`,
+        title: `Event Escrow - ${eventTitle}`,
+        category: "EVENT_PAYOUT",
+        amount,
+        currency: primaryCurrency,
+        status: "HOLDING",
+        rawStatus: "HOLDING",
+        date: g.latestDate || now,
+        releaseEligibleAt: null,
+        settledAt: null,
+        hasReceipt: false,
+        freezeReason: null,
+        bookingCount: g.bookingCount,
+        isUnsynced: true,
+      };
+    });
+
+    holdingInEscrow = round2(holdingInEscrow);
+    readyForRelease = round2(readyForRelease);
+    frozenInEscrow = round2(frozenInEscrow);
+    releasedFromEscrow = round2(releasedFromEscrow);
+    const totalInEscrow = round2(holdingInEscrow + readyForRelease + frozenInEscrow);
+    const pendingPayouts = totalInEscrow;
+    const successfulPayouts = releasedFromEscrow;
+    const directReceived = round2(Math.max(0, totalEarnings - totalInEscrow - releasedFromEscrow));
+    const totalReceived = round2(Math.max(0, totalEarnings - totalInEscrow));
 
     // Weekly Trends (Mon - Sun for current week, cash-basis across events + venues)
     const dayNames = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -364,11 +454,74 @@ const getFinanceStats = async (req, res) => {
           netProfit,
           pendingPayouts,
           successfulPayouts,
+          totalInEscrow,
+          holdingInEscrow,
+          readyForRelease,
+          frozenInEscrow,
+          releasedFromEscrow,
+          directReceived,
+          totalReceived,
           directCollections: primaryPayoutSummary?.directCollections || 0,
           outstandingDirect: primaryPayoutSummary?.outstandingDirect || 0,
           thisMonthEarnings,
           thisWeekEarnings,
           todayEarnings,
+        },
+        escrowSummary: {
+          currency: primaryCurrency,
+          holdingInEscrow,
+          holdingCount,
+          readyForRelease,
+          readyCount,
+          frozenInEscrow,
+          frozenCount,
+          totalInEscrow,
+          releasedFromEscrow,
+          releasedCount,
+          directReceived,
+          totalReceived,
+          totalEarnings,
+          items: [
+            ...unsyncedEscrowItems,
+            ...eventPayoutHistory
+              .filter((p) => (p.currency || "NGN") === primaryCurrency)
+              .map((p) => ({
+                id: p.id,
+                title: p.title,
+                category: p.category,
+                amount: p.amount,
+                currency: p.currency,
+                status: p.status,
+                rawStatus: p.rawStatus,
+                date: p.date,
+                releaseEligibleAt: p.releaseEligibleAt,
+                settledAt: p.rawStatus === "SUCCESS" ? p.date : null,
+                hasReceipt: p.hasReceipt,
+                freezeReason: p.freezeReason,
+                bookingCount: p.bookingCount,
+                isUnsynced: false,
+              })),
+            ...payoutHistory
+              .filter((p) => (p.currency || "NGN") === primaryCurrency)
+              .map((p) => ({
+                id: p.id,
+                title: p.title,
+                category: p.category,
+                amount: p.amount,
+                currency: p.currency,
+                status: p.status,
+                rawStatus: p.rawStatus,
+                date: p.date,
+                releaseEligibleAt: p.releaseEligibleAt,
+                settledAt: p.rawStatus === "SUCCESS" ? p.date : null,
+                hasReceipt: p.hasReceipt,
+                freezeReason: p.freezeReason,
+                bookingCount: 1,
+                isUnsynced: false,
+              })),
+          ]
+            .sort((a, b) => new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime())
+            .slice(0, 10),
         },
         eventMoneyBreakdown: hasEvents ? eventMoneyData.breakdown : [],
         venueFinance: hasEventCenters ? venueFinance : [],
@@ -416,7 +569,7 @@ const getFinanceLedger = async (req, res) => {
   try {
     const ctx = await loadOrganiserFinanceContext(req.user.id, { populateCustomers: true });
     const includePayouts = req.query.includePayouts === "true" || String(req.query.category || "").toUpperCase() === "PAYOUTS";
-    const includeExpenses = req.query.includeExpenses !== "false";
+    const includeExpenses = false;
 
     const allEntries = buildUnifiedLedgerEntries({
       eventBookings: ctx.populatedEventBookings,
@@ -478,7 +631,7 @@ const exportFinanceLedgerCSV = async (req, res) => {
       eventMap: ctx.eventMap,
       venueNameById: ctx.venueNameById,
       includePayouts: req.query.includePayouts === "true",
-      includeExpenses: req.query.includeExpenses !== "false",
+      includeExpenses: false,
     });
 
     const filtered = filterLedgerEntries(allEntries, req.query);
@@ -515,7 +668,7 @@ const getTaxSummary = async (req, res) => {
       eventMap: ctx.eventMap,
       venueNameById: ctx.venueNameById,
       includePayouts: false,
-      includeExpenses: true,
+      includeExpenses: false,
     });
 
     const statements = buildAnnualTaxSummary({ entries, payouts: ctx.payoutRecords });
@@ -561,7 +714,7 @@ const exportTaxSummaryCSV = async (req, res) => {
       eventMap: ctx.eventMap,
       venueNameById: ctx.venueNameById,
       includePayouts: true,
-      includeExpenses: true,
+      includeExpenses: false,
     });
 
     const yearEntries = filterLedgerEntries(entries, {
@@ -604,7 +757,7 @@ const exportTaxSummaryPDF = async (req, res) => {
       eventMap: ctx.eventMap,
       venueNameById: ctx.venueNameById,
       includePayouts: false,
-      includeExpenses: true,
+      includeExpenses: false,
     });
 
     const statements = buildAnnualTaxSummary({ entries, payouts: ctx.payoutRecords });
@@ -1097,6 +1250,12 @@ const submitBuyerPlatformRefundBankDetails = async (req, res) => {
     if (!booking) {
       return res.status(404).json({ success: false, message: "Payment record not found." });
     }
+    if (kind === "event" && booking.settlementModel === "ESCROW") {
+      return res.status(409).json({
+        success: false,
+        message: "Escrow event refunds are returned automatically to your original payment channel via Paystack. Only transferred tickets require bank details inside the ticket screen.",
+      });
+    }
     const needsRefund =
       booking.paymentResolutionRequired ||
       booking.paymentStatus === "FAILED_REFUND" ||
@@ -1203,4 +1362,6 @@ module.exports = {
   getOrganiserEventPayoutReceipt,
   submitBuyerPlatformRefundBankDetails,
   getBuyerPlatformRefundReceipt,
+  getCachedResolvedBankAccount,
+  deleteCachedResolvedBankAccount,
 };

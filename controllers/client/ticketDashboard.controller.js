@@ -4,7 +4,6 @@ const UserEventTicket = require("../../models/client/userEventTicket.schema");
 const EventBooking = require("../../models/client/eventBooking.schema");
 const EventRefund = require("../../models/client/eventRefund.schema");
 const EventActivity = require("../../models/client/eventActivity.schema");
-const OrganiserExpense = require("../../models/client/organiserExpense.schema");
 const User = require("../../models/client/user.schema");
 const CoOrganiserInvitation = require("../../models/client/coOrganiserInvitation.schema");
 const StaffInvitation = require("../../models/client/staffInvitation.schema");
@@ -628,12 +627,9 @@ const getSingleEventTicketStats = async (req, res) => {
     let compTicketsCount = 0;
 
     if (hasFinancePerm) {
-      const [eventBookings, eventRefunds, eventExpenses] = await Promise.all([
+      const [eventBookings, eventRefunds] = await Promise.all([
         EventBooking.find({ eventId: event._id }).lean(),
         EventRefund.find({ eventId: event._id }).lean(),
-        OrganiserExpense.find({ listingType: "Event", listingId: event._id, isDeleted: false })
-          .select("amountMinor currency")
-          .lean(),
       ]);
       const refundedIds = new Set(eventRefunds.map((f) => String(f.bookingId)));
       for (const b of eventBookings) {
@@ -643,7 +639,7 @@ const getSingleEventTicketStats = async (req, res) => {
         if (b.saleChannel === "COMP") compTicketsCount += qty;
       }
       eventMoneyAudit = eventMoneyBreakdown(eventBookings, eventRefunds);
-      eventExpensesTotal = eventExpenses.reduce((sum, e) => sum + (e.amountMinor || 0), 0) / 100;
+      eventExpensesTotal = 0;
     }
 
     const avgTicketPrice = (revenue?.paidQuantity || 0) > 0 ? (inv.grossRevenueCents / revenue.paidQuantity / 100).toFixed(2) : 0;

@@ -33,7 +33,7 @@ const captureRawBody = (req, _res, buf) => {
 const defaultJsonParser = express.json({ limit: "100kb", verify: captureRawBody });
 const managementReceiptJsonParser = express.json({ limit: "8mb", verify: captureRawBody });
 const MANAGEMENT_RECEIPT_UPLOAD_PATH =
-  /^\/api\/admin\/(?:referrals\/(?:payouts\/[^/]+\/settle|referrers\/[^/]+\/payouts)|payments\/(?:venue-payouts|event-payouts|exceptions)\/[^/]+|munasaba-verification\/[^/]+\/[^/]+\/attachments)$/;
+  /^\/api\/(?:admin\/(?:referrals\/(?:payouts\/[^/]+\/settle|referrers\/[^/]+\/payouts)|payments\/(?:venue-payouts|event-payouts|exceptions)\/[^/]+|munasaba-verification\/[^/]+\/[^/]+\/attachments)|munasaba-verification\/[^/]+\/[^/]+\/attachments)$/;
 app.use((req, res, next) =>
   MANAGEMENT_RECEIPT_UPLOAD_PATH.test(req.path)
     ? managementReceiptJsonParser(req, res, next)
@@ -152,7 +152,6 @@ app.use(
   "/api/finance-dashboard",
   require("./routes/client/financeDashboard.route"),
 );
-app.use("/api/expenses", require("./routes/client/expense.route"));
 app.use("/api/platform-fees", require("./routes/client/platformFees.route"));
 app.use("/api/kyc", require("./routes/client/kyc.route"));
 app.use("/api/munasaba-verification", require("./routes/client/munasabaVerification.route"));

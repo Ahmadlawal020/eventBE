@@ -896,27 +896,19 @@ const getSingleVenueBookingStats = async (req, res) => {
       return { ...b, ...balanceFields };
     });
 
-    const [refundRecords, venueExpenses] = hasFinancePerm
-      ? await Promise.all([
-          require("../../models/client/eventCenterRefund.schema")
-            .find({ eventCenterId: venue._id })
-            .select("amountMinor currency markedPaidAt status")
-            .lean(),
-          require("../../models/client/organiserExpense.schema")
-            .find({ listingType: "EventCenter", listingId: venue._id, isDeleted: false })
-            .select("amountMinor currency")
-            .lean(),
-        ])
-      : [[], []];
+    const refundRecords = hasFinancePerm
+      ? await require("../../models/client/eventCenterRefund.schema")
+          .find({ eventCenterId: venue._id })
+          .select("amountMinor currency markedPaidAt status")
+          .lean()
+      : [];
     if (hasFinancePerm) {
       const adjustments = opsRecords.filter((r) => r.rescheduleAdjustment);
       for (const booking of platformBookings) booking.rescheduleLedger = adjustments.find(a => a.bookingId === String(booking._id));
     }
     const financeRows = hasFinancePerm ? require("../../services/venueMoney.service").venueMoney(platformBookings, refundRecords, manualBookings) : [];
     for (const booking of platformBookings) delete booking.rescheduleLedger;
-    const totalExpenses = hasFinancePerm
-      ? venueExpenses.reduce((sum, e) => sum + (e.amountMinor || 0), 0) / 100
-      : null;
+    const totalExpenses = hasFinancePerm ? 0 : null;
     const singleRevenue = hasFinancePerm && financeRows.length === 1 ? financeRows[0].netReceipts : null;
     // Aggregate stats for this specific venue
     const stats = {

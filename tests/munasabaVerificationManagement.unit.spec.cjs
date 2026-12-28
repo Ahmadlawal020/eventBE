@@ -7,6 +7,8 @@ const mongoose = require("mongoose");
 
 const Event = require("../models/client/event.schema");
 const EventCenter = require("../models/client/eventCenter.schema");
+const EventRefund = require("../models/client/eventRefund.schema");
+const EventCenterRefund = require("../models/client/eventCenterRefund.schema");
 const User = require("../models/client/user.schema");
 const AdminAuditLog = require("../models/management/adminAuditLog.schema");
 const cloudinary = require("../utils/cloudinary");
@@ -19,11 +21,17 @@ const {
 const {
   listVerificationRequests,
   getVerificationDetails,
+  updateMeetingAndDossier,
   uploadVerificationDossierAttachment,
   getVerificationAttachmentUrl,
   deleteVerificationDossierAttachment,
   decideVerification,
 } = require("../controllers/management/munasabaVerification.controller");
+const {
+  uploadOrganiserVerificationAttachment,
+  getOrganiserVerificationAttachmentUrl,
+  deleteOrganiserVerificationAttachment,
+} = require("../controllers/client/munasabaVerification.controller");
 
 afterEach(() => mock.restoreAll());
 
@@ -133,6 +141,16 @@ test("listVerificationRequests excludes NONE by default, includes NONE with incl
   const f3 = JSON.stringify(capturedEventFilters[2]);
   assert.ok(f3.includes('"archivedAt":null'));
   assert.ok(f3.includes('"munasabaVerification.status":"NONE"'));
+
+  // status=PENDING_ACTION: matches REQUESTED, MEETING_SCHEDULED, UNDER_REVIEW
+  const res4 = createRes();
+  await listVerificationRequests(
+    { query: { type: "event", status: "PENDING_ACTION" }, headers: {}, managementStaff: { roles: ["super_admin"] } },
+    res4,
+  );
+  assert.equal(res4.statusCode, 200);
+  const f4 = JSON.stringify(capturedEventFilters[3]);
+  assert.ok(f4.includes('"munasabaVerification.status":{"$in":["REQUESTED","MEETING_SCHEDULED","UNDER_REVIEW"]}'));
 });
 
 test("uploadVerificationDossierAttachment validates label, uploads, transitions NONE -> UNDER_REVIEW, and cleans up on DB failure", async () => {
@@ -335,6 +353,8 @@ test("decideVerification notifies organiser with targetRole=organiser and screen
   mock.method(User, "findById", () =>
     makeQuery({ isIdentityVerified: true, vendorAccountCode: "ACCT_123" }),
   );
+  mock.method(EventRefund, "find", () => makeQuery([]));
+  mock.method(EventCenterRefund, "find", () => makeQuery([]));
   mock.method(EventCenter, "findByIdAndUpdate", () =>
     makeQuery({ munasabaVerification: { status: "VERIFIED" } }),
   );
@@ -362,4 +382,324 @@ test("decideVerification notifies organiser with targetRole=organiser and screen
   assert.equal(dispatched[0].data.screen, "MunasabaVerification");
   assert.equal(dispatched[0].data.listingType, "event-center");
   assert.equal(dispatched[0].data.listingId, venueId);
+});
+
+test("updateMeetingAndDossier notifies organiser on schedule, reschedule, and UNDER_REVIEW transition", async () => {
+  const eventId = String(new mongoose.Types.ObjectId());
+  const ownerId = new mongoose.Types.ObjectId();
+  const staffId = new mongoose.Types.ObjectId();
+
+  mock.method(geo, "recordFilter", async () => ({}));
+  mock.method(AdminAuditLog, "create", async () => ({}));
+  const dispatched = [];
+  mock.method(notificationService, "dispatchNotification", async (payload) => {
+    dispatched.push(payload);
+    return payload;
+  });
+
+  // 1. REQUESTED -> MEETING_SCHEDULED
+  mock.method(Event, "findOne", () =>
+    makeQuery({
+      _id: eventId,
+      title: "Eid Durbar",
+      createdBy: ownerId,
+      munasabaVerification: { status: "REQUESTED", meeting: {} },
+    }),
+  );
+  mock.method(Event, "findByIdAndUpdate", () =>
+    makeQuery({
+      munasabaVerification: {
+        status: "MEETING_SCHEDULED",
+        meeting: {
+          scheduledAt: new Date("2026-12-30T10:00:00.000Z"),
+          mode: "VIDEO",
+          location: "https://meet.example/durbar",
+        },
+      },
+    }),
+  );
+
+  const res1 = createRes();
+  await updateMeetingAndDossier(
+    {
+      params: { type: "event", id: eventId },
+      body: {
+        meeting: {
+          scheduledAt: "2026-12-30T10:00:00.000Z",
+          mode: "VIDEO",
+          location: "https://meet.example/durbar",
+        },
+      },
+      headers: {},
+      managementStaff: { _id: staffId, roles: ["moderator"] },
+    },
+    res1,
+  );
+  assert.equal(res1.statusCode, 200);
+  assert.equal(dispatched.length, 1);
+  assert.equal(dispatched[0].title, "Verification meeting scheduled");
+  assert.equal(dispatched[0].data.screen, "MunasabaVerification");
+
+  // 2. Reschedule notifies "Verification meeting updated"
+  mock.method(Event, "findOne", () =>
+    makeQuery({
+      _id: eventId,
+      title: "Eid Durbar",
+      createdBy: ownerId,
+      munasabaVerification: {
+        status: "MEETING_SCHEDULED",
+        meeting: {
+          scheduledAt: new Date("2026-12-30T10:00:00.000Z"),
+          mode: "VIDEO",
+        },
+      },
+    }),
+  );
+  mock.method(Event, "findByIdAndUpdate", () =>
+    makeQuery({
+      munasabaVerification: {
+        status: "MEETING_SCHEDULED",
+        meeting: {
+          scheduledAt: new Date("2026-12-31T14:00:00.000Z"),
+          mode: "IN_PERSON",
+          location: "Abuja Office",
+        },
+      },
+    }),
+  );
+
+  const res2 = createRes();
+  await updateMeetingAndDossier(
+    {
+      params: { type: "event", id: eventId },
+      body: {
+        meeting: {
+          scheduledAt: "2026-12-31T14:00:00.000Z",
+          mode: "IN_PERSON",
+          location: "Abuja Office",
+        },
+      },
+      headers: {},
+      managementStaff: { _id: staffId, roles: ["moderator"] },
+    },
+    res2,
+  );
+  assert.equal(res2.statusCode, 200);
+  assert.equal(dispatched.length, 2);
+  assert.equal(dispatched[1].title, "Verification meeting updated");
+
+  // 3. MEETING_SCHEDULED -> UNDER_REVIEW
+  mock.method(Event, "findByIdAndUpdate", () =>
+    makeQuery({
+      munasabaVerification: {
+        status: "UNDER_REVIEW",
+        meeting: { completedAt: new Date("2026-12-31T15:00:00.000Z") },
+      },
+    }),
+  );
+
+  const res3 = createRes();
+  await updateMeetingAndDossier(
+    {
+      params: { type: "event", id: eventId },
+      body: {
+        meeting: { completedAt: "2026-12-31T15:00:00.000Z" },
+      },
+      headers: {},
+      managementStaff: { _id: staffId, roles: ["moderator"] },
+    },
+    res3,
+  );
+  assert.equal(res3.statusCode, 200);
+  assert.equal(dispatched.length, 3);
+  assert.equal(dispatched[2].title, "Verification under review");
+});
+
+test("decideVerification blocks approval when organiser has overdue or disputed refund obligations", async () => {
+  const eventId = String(new mongoose.Types.ObjectId());
+  const ownerId = new mongoose.Types.ObjectId();
+  const staffId = new mongoose.Types.ObjectId();
+
+  mock.method(geo, "recordFilter", async () => ({}));
+  mock.method(Event, "findOne", () =>
+    makeQuery({
+      _id: eventId,
+      title: "Blocked Event",
+      createdBy: ownerId,
+      munasabaVerification: { status: "UNDER_REVIEW" },
+    }),
+  );
+  mock.method(User, "findById", () =>
+    makeQuery({ isIdentityVerified: true, vendorAccountCode: "ACCT_123" }),
+  );
+  mock.method(EventRefund, "find", () =>
+    makeQuery([{ amountMinor: 500000, currency: "NGN", status: "OVERDUE", markedPaidAt: null }]),
+  );
+  mock.method(EventCenterRefund, "find", () =>
+    makeQuery([{ amountMinor: 200000, sentMinor: 0, currency: "NGN", status: "DISPUTED", markedPaidAt: null }]),
+  );
+  let updateCalled = false;
+  mock.method(Event, "findByIdAndUpdate", async () => {
+    updateCalled = true;
+    return {};
+  });
+
+  const res = createRes();
+  await decideVerification(
+    {
+      params: { type: "event", id: eventId },
+      body: { decision: "VERIFY" },
+      headers: {},
+      managementStaff: { _id: staffId, roles: ["super_admin"] },
+    },
+    res,
+  );
+  assert.equal(res.statusCode, 409);
+  assert.equal(updateCalled, false);
+  assert.match(res.body.message, /2 overdue or disputed refund obligations/i);
+});
+
+test("organiser attachment endpoints enforce ownership, Staff/User isolation, and VERIFIED lock", async () => {
+  const eventId = String(new mongoose.Types.ObjectId());
+  const ownerId = new mongoose.Types.ObjectId();
+  const otherId = new mongoose.Types.ObjectId();
+
+  mock.method(cloudinary, "config", () => ({
+    cloud_name: "demo",
+    api_key: "key",
+    api_secret: "secret",
+  }));
+  mock.method(cloudinary.uploader, "upload", async (_uri, opts) => ({
+    public_id: opts.public_id,
+    format: "png",
+  }));
+  mock.method(cloudinary.utils, "private_download_url", (pubId, format) =>
+    `https://signed.cloudinary.test/image/${pubId}.${format}`,
+  );
+  const destroyed = [];
+  mock.method(cloudinary.uploader, "destroy", async (pubId) => {
+    destroyed.push(pubId);
+    return { result: "ok" };
+  });
+
+  // Non-owner upload -> 403
+  mock.method(Event, "findById", () =>
+    makeQuery({
+      _id: eventId,
+      createdBy: ownerId,
+      munasabaVerification: { status: "REQUESTED", dossier: { attachments: [] } },
+    }),
+  );
+  const nonOwnerRes = createRes();
+  await uploadOrganiserVerificationAttachment(
+    {
+      params: { type: "event", id: eventId },
+      body: { label: "CAC Certificate", fileBase64: VALID_PNG_BASE64 },
+      user: { id: String(otherId) },
+    },
+    nonOwnerRes,
+  );
+  assert.equal(nonOwnerRes.statusCode, 403);
+
+  // Owner upload succeeds with uploadedByModel = "User"
+  mock.method(User, "findById", () => makeQuery({ isIdentityVerified: true }));
+  let savedAttachment = null;
+  mock.method(Event, "findByIdAndUpdate", async (_id, update) => {
+    if (update.$push?.["munasabaVerification.dossier.attachments"]) {
+      savedAttachment = update.$push["munasabaVerification.dossier.attachments"];
+    }
+    return {};
+  });
+  const okRes = createRes();
+  await uploadOrganiserVerificationAttachment(
+    {
+      params: { type: "event", id: eventId },
+      body: { label: "CAC Certificate", fileBase64: VALID_PNG_BASE64 },
+      user: { id: String(ownerId) },
+    },
+    okRes,
+  );
+  assert.equal(okRes.statusCode, 201);
+  assert.equal(savedAttachment.uploadedByModel, "User");
+  assert.equal(okRes.body.data.attachment.uploadedByModel, "User");
+  assert.equal(okRes.body.data.attachment.publicId, undefined);
+
+  // Organiser can view own attachment, blocked from viewing Staff attachment
+  const staffAtt = {
+    attachmentId: "staff-att",
+    label: "Internal Notes Scan",
+    publicId: "munasaba-verification/staff.png",
+    format: "png",
+    resourceType: "image",
+    uploadedByModel: "Staff",
+  };
+  mock.method(Event, "findById", () =>
+    makeQuery({
+      _id: eventId,
+      createdBy: ownerId,
+      munasabaVerification: { status: "UNDER_REVIEW", dossier: { attachments: [savedAttachment, staffAtt] } },
+    }),
+  );
+
+  const viewOwnRes = createRes();
+  await getOrganiserVerificationAttachmentUrl(
+    {
+      params: { type: "event", id: eventId, attachmentId: savedAttachment.attachmentId },
+      user: { id: String(ownerId) },
+    },
+    viewOwnRes,
+  );
+  assert.equal(viewOwnRes.statusCode, 200);
+  assert.match(viewOwnRes.body.data.url, /^https:\/\/signed\.cloudinary\.test\/image\//);
+
+  const viewStaffRes = createRes();
+  await getOrganiserVerificationAttachmentUrl(
+    {
+      params: { type: "event", id: eventId, attachmentId: "staff-att" },
+      user: { id: String(ownerId) },
+    },
+    viewStaffRes,
+  );
+  assert.equal(viewStaffRes.statusCode, 403);
+
+  // Organiser cannot delete Staff attachment -> 403
+  const delStaffRes = createRes();
+  await deleteOrganiserVerificationAttachment(
+    {
+      params: { type: "event", id: eventId, attachmentId: "staff-att" },
+      user: { id: String(ownerId) },
+    },
+    delStaffRes,
+  );
+  assert.equal(delStaffRes.statusCode, 403);
+
+  // Organiser can delete own attachment while not VERIFIED
+  const delOwnRes = createRes();
+  await deleteOrganiserVerificationAttachment(
+    {
+      params: { type: "event", id: eventId, attachmentId: savedAttachment.attachmentId },
+      user: { id: String(ownerId) },
+    },
+    delOwnRes,
+  );
+  assert.equal(delOwnRes.statusCode, 200);
+  assert.equal(destroyed.length, 1);
+
+  // Cannot delete after VERIFIED -> 409
+  mock.method(Event, "findById", () =>
+    makeQuery({
+      _id: eventId,
+      createdBy: ownerId,
+      munasabaVerification: { status: "VERIFIED", dossier: { attachments: [savedAttachment] } },
+    }),
+  );
+  const delVerifiedRes = createRes();
+  await deleteOrganiserVerificationAttachment(
+    {
+      params: { type: "event", id: eventId, attachmentId: savedAttachment.attachmentId },
+      user: { id: String(ownerId) },
+    },
+    delVerifiedRes,
+  );
+  assert.equal(delVerifiedRes.statusCode, 409);
 });

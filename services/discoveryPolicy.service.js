@@ -18,7 +18,7 @@ function eventEligible(item, now = new Date()) {
 function ageEligible(event, dob, now = new Date()) {
   const min = event.ageRestriction?.minAge, max = event.ageRestriction?.maxAge;
   if (min == null && max == null) return true;
-  if (!dob || !Number.isFinite(+new Date(dob))) return false;
+  if (!dob || !Number.isFinite(+new Date(dob))) return true;
   const birth = new Date(dob), date = new Date(event.schedule?.from || now);
   let age = date.getUTCFullYear() - birth.getUTCFullYear();
   if (date.getUTCMonth() < birth.getUTCMonth() ||

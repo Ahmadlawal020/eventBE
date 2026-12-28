@@ -1,3 +1,4 @@
+const mongoose = require("mongoose");
 const UserEventTicket = require("../../models/client/userEventTicket.schema");
 const Ticket = require("../../models/client/eventTicketType.schema");
 const Event = require("../../models/client/event.schema");
@@ -86,15 +87,53 @@ const getTicketDetails = async (req, res) => {
     const ticket = await UserEventTicket.findOne({ _id: id, owner: userId })
       .populate("eventId")
       .populate("ticketTypeId")
-      .populate("bookingId", "_id buyer");
+      .populate(
+        "bookingId",
+        "_id buyer settlementModel currency subtotalAmount totalAmount platformFeeAmount organiserPayoutAmount items paymentStatus refund",
+      );
 
     if (!ticket) {
       return res.status(404).json({ success: false, message: "Ticket not found" });
     }
 
+    const rawObj = ticket.toObject();
+    const populatedBooking =
+      rawObj.bookingId && typeof rawObj.bookingId === "object"
+        ? rawObj.bookingId
+        : null;
+    const escrowRefund = rawObj.escrowRefund
+      ? {
+          ...rawObj.escrowRefund,
+          hasReceipt: Boolean(rawObj.escrowRefund.receipt?.uploadedAt),
+          receipt: rawObj.escrowRefund.receipt?.uploadedAt
+            ? {
+                format: rawObj.escrowRefund.receipt.format,
+                uploadedAt: rawObj.escrowRefund.receipt.uploadedAt,
+              }
+            : undefined,
+        }
+      : undefined;
+
     res.status(200).json({
       success: true,
-      data: { ...ticket.toObject(), bookingId: ticket.bookingId?._id || ticket.bookingId },
+      data: {
+        ...rawObj,
+        bookingId: populatedBooking?._id || rawObj.bookingId,
+        escrowRefund,
+        bookingSummary: populatedBooking
+          ? {
+              _id: populatedBooking._id,
+              buyer: populatedBooking.buyer,
+              settlementModel: populatedBooking.settlementModel,
+              currency: populatedBooking.currency,
+              totalAmount: populatedBooking.totalAmount,
+              platformFeeAmount: populatedBooking.platformFeeAmount,
+              organiserPayoutAmount: populatedBooking.organiserPayoutAmount,
+              paymentStatus: populatedBooking.paymentStatus,
+              refund: populatedBooking.refund,
+            }
+          : null,
+      },
     });
   } catch (error) {
     console.error("[GET TICKET DETAILS ERROR]", error);
@@ -782,9 +821,145 @@ const verifyTicket = async (req, res) => {
   }
 };
 
+const submitTransferredEscrowBankDetails = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { bankCode, bankName, accountNumber } = req.body || {};
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ success: false, message: "Invalid ticket ID." });
+    }
+    const cleanBankCode = String(bankCode || "").trim();
+    const cleanAccountNumber = String(accountNumber || "").replace(/\D/g, "");
+    if (!cleanBankCode || !cleanAccountNumber) {
+      return res.status(400).json({
+        success: false,
+        message: "Bank code and account number are required.",
+      });
+    }
+
+    const ticket = await UserEventTicket.findOne({ _id: id, owner: req.user.id });
+    if (!ticket) {
+      return res.status(404).json({ success: false, message: "Ticket not found." });
+    }
+    if (ticket.escrowRefund?.required !== true) {
+      return res.status(409).json({
+        success: false,
+        message: "Only transferred tickets on cancelled escrow events require bank details.",
+      });
+    }
+    if (ticket.escrowRefund.status === "SETTLED") {
+      return res.status(409).json({
+        success: false,
+        message: "This transferred ticket refund has already been settled.",
+      });
+    }
+    if (["TRANSFER_OTP_REQUIRED", "TRANSFER_PENDING"].includes(ticket.escrowRefund.status)) {
+      return res.status(409).json({
+        success: false,
+        message: "A Paystack transfer is already in progress for this refund.",
+      });
+    }
+    const currency = String(ticket.escrowRefund.currency || "NGN").toUpperCase();
+    if (currency === "NGN" && cleanAccountNumber.length !== 10) {
+      return res.status(400).json({
+        success: false,
+        message: "Enter a valid 10-digit NGN account number.",
+      });
+    }
+
+    let resolvedAccount;
+    try {
+      const { getPaymentGateway } = require("../../services/payment");
+      resolvedAccount = await getPaymentGateway().resolveBankAccount(
+        cleanAccountNumber,
+        cleanBankCode,
+      );
+    } catch {
+      return res.status(400).json({
+        success: false,
+        message: "Could not verify bank account details. Check the account number and selected bank.",
+      });
+    }
+    const resolvedAccountName = String(resolvedAccount?.account_name || "").trim();
+    if (!resolvedAccountName) {
+      return res.status(400).json({
+        success: false,
+        message: "Could not resolve bank account holder name.",
+      });
+    }
+
+    ticket.escrowRefund.bankDetails = {
+      bankName: String(bankName || cleanBankCode).trim(),
+      bankCode: cleanBankCode,
+      accountName: resolvedAccountName,
+      accountNumber: String(resolvedAccount?.account_number || cleanAccountNumber).trim(),
+      submittedAt: new Date(),
+    };
+    ticket.escrowRefund.status = "PENDING_MANAGEMENT_TRANSFER";
+    if (ticket.escrowRefund.paystackTransfer) {
+      ticket.escrowRefund.paystackTransfer.recipientCode = undefined;
+      ticket.escrowRefund.paystackTransfer.lastError = "";
+    }
+    await ticket.save();
+
+    return res.json({
+      success: true,
+      message: "Bank details saved. Munasaba management will transfer your refund and upload the receipt.",
+      data: ticket.escrowRefund,
+    });
+  } catch (error) {
+    console.error("[SUBMIT TRANSFERRED ESCROW BANK DETAILS]", error);
+    return res.status(500).json({
+      success: false,
+      message: "Could not save refund bank details.",
+    });
+  }
+};
+
+const getTransferredEscrowRefundReceipt = async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ success: false, message: "Invalid ticket ID." });
+    }
+    const ticket = await UserEventTicket.findOne({ _id: id, owner: req.user.id })
+      .select("+escrowRefund.receipt.publicId ticketNumber escrowRefund")
+      .lean();
+    if (!ticket) {
+      return res.status(404).json({ success: false, message: "Ticket not found." });
+    }
+    const receipt = ticket.escrowRefund?.receipt;
+    if (!receipt?.publicId) {
+      return res.status(404).json({
+        success: false,
+        message: "No refund transfer receipt has been uploaded yet.",
+      });
+    }
+    const { getSignedReceiptUrl } = require("../../services/management/settlementReceipt.service");
+    const url = getSignedReceiptUrl(receipt);
+    res.set("Cache-Control", "no-store");
+    return res.json({
+      success: true,
+      data: {
+        url,
+        uploadedAt: receipt.uploadedAt,
+        settlementReference: ticket.escrowRefund.settlementReference || "",
+      },
+    });
+  } catch (error) {
+    console.error("[GET TRANSFERRED ESCROW REFUND RECEIPT]", error);
+    return res.status(500).json({
+      success: false,
+      message: "Could not load refund receipt.",
+    });
+  }
+};
+
 module.exports = {
   getMyTickets,
   getTicketDetails,
+  submitTransferredEscrowBankDetails,
+  getTransferredEscrowRefundReceipt,
   createTicketsForBooking,
   validateTicket,
   uncheckInTicket,

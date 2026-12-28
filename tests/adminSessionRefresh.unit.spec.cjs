@@ -13,6 +13,7 @@ const request = require("supertest");
 
 const Staff = require("../models/management/staff.schema");
 const platformSettingsService = require("../services/platformSettings.service");
+const verifyAdmin = require("../middleware/management/verifyAdmin");
 const {
   handleAdminRefreshToken,
 } = require("../controllers/management/auth.controller");
@@ -86,7 +87,7 @@ function mockFindById(doc) {
   }));
 }
 
-test("normal refresh rotates token and saves previousRefreshToken with 30s grace window", async () => {
+test("normal refresh rotates token and saves previousRefreshToken with 60s grace window", async () => {
   const staff = makeStaff();
   const token = signRefresh(staff);
   staff.refreshToken = token;
@@ -121,7 +122,7 @@ test("normal refresh rotates token and saves previousRefreshToken with 30s grace
   assert.notEqual(set.refreshToken, token);
   assert.ok(set.previousRefreshTokenExpiresAt instanceof Date);
   const ttlMs = set.previousRefreshTokenExpiresAt.getTime() - before;
-  assert.ok(ttlMs >= 25_000 && ttlMs <= 35_000);
+  assert.ok(ttlMs >= 55_000 && ttlMs <= 65_000);
   assert.match(res.headers["set-cookie"][0], /munasaba_admin_refresh=/);
   assert.ok(!res.headers["set-cookie"][0].includes(`=${token};`));
 });
@@ -268,4 +269,111 @@ test("idle staff returns 403 IDLE_TIMEOUT and clears both refresh tokens", async
     $unset: { previousRefreshToken: "", previousRefreshTokenExpiresAt: "" },
   });
   assert.match(res.headers["set-cookie"][0], /munasaba_admin_refresh=;/);
+});
+
+test("missing refresh cookie returns 401 when restore is not set", async () => {
+  const res = await request(createApp()).post("/refresh").send({});
+  assert.equal(res.status, 401);
+  assert.equal(res.body.success, false);
+});
+
+test("access token TTL is decoupled at 15m while sessionTimeoutMinutes is 120m", async () => {
+  const staff = makeStaff();
+  const token = signRefresh(staff);
+  staff.refreshToken = token;
+
+  mockFindOne(staff);
+  mock.method(platformSettingsService, "getPlatformSettings", async () => ({
+    sessionTimeoutMinutes: 120,
+  }));
+  mock.method(Staff, "updateOne", async () => ({ modifiedCount: 1 }));
+
+  const res = await request(createApp())
+    .post("/refresh")
+    .set("Cookie", [`munasaba_admin_refresh=${token}`])
+    .send({});
+
+  assert.equal(res.status, 200);
+  assert.equal(res.body.data.user.sessionTimeoutMinutes, 120);
+  const decodedAccess = jwt.decode(res.body.data.accessToken);
+  assert.equal(decodedAccess.exp - decodedAccess.iat, 15 * 60);
+});
+
+test("background refresh with active=false rotates token without updating lastActiveAt", async () => {
+  const staff = makeStaff();
+  const token = signRefresh(staff);
+  staff.refreshToken = token;
+
+  mockFindOne(staff);
+  mock.method(platformSettingsService, "getPlatformSettings", async () => ({
+    sessionTimeoutMinutes: 120,
+  }));
+
+  const updates = [];
+  mock.method(Staff, "updateOne", async (filter, update) => {
+    updates.push({ filter, update });
+    return { modifiedCount: 1 };
+  });
+
+  const res = await request(createApp())
+    .post("/refresh")
+    .set("Cookie", [`munasaba_admin_refresh=${token}`])
+    .send({ active: false });
+
+  assert.equal(res.status, 200);
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].update.$set.lastActiveAt, undefined);
+  assert.equal(updates[0].update.$set.previousRefreshToken, token);
+});
+
+test("aborted client socket during settings lookup skips refresh token rotation", async () => {
+  const staff = makeStaff();
+  const token = signRefresh(staff);
+  staff.refreshToken = token;
+
+  const req = {
+    cookies: { munasaba_admin_refresh: token },
+    body: {},
+    aborted: false,
+  };
+  const res = {
+    writableEnded: false,
+    destroyed: false,
+    cookie() {
+      assert.fail("should not set cookie on disconnected client");
+    },
+    clearCookie() {
+      assert.fail("should not clear cookie on disconnected client");
+    },
+    status() {
+      assert.fail("should not send status on disconnected client");
+    },
+    json() {
+      assert.fail("should not send json on disconnected client");
+    },
+  };
+
+  mockFindOne(staff);
+  mock.method(platformSettingsService, "getPlatformSettings", async () => {
+    req.aborted = true;
+    return { sessionTimeoutMinutes: 120 };
+  });
+
+  const updates = [];
+  mock.method(Staff, "updateOne", async (filter, update) => {
+    updates.push({ filter, update });
+    return { modifiedCount: 1 };
+  });
+
+  await handleAdminRefreshToken(req, res, (err) => {
+    if (err) throw err;
+  });
+
+  assert.equal(updates.length, 0);
+});
+
+test("verifyAdmin exports BACKGROUND_POLL_PATHS excluding notification and geography polls", () => {
+  assert.ok(verifyAdmin.BACKGROUND_POLL_PATHS instanceof Set);
+  assert.ok(verifyAdmin.BACKGROUND_POLL_PATHS.has("/dashboard/notifications"));
+  assert.ok(verifyAdmin.BACKGROUND_POLL_PATHS.has("/geography/context"));
 });

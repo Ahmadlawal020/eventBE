@@ -7,6 +7,21 @@ const EventCenterRefund = require("../models/client/eventCenterRefund.schema");
 const fail = (message, statusCode = 400) =>
   Object.assign(new Error(message), { statusCode });
 
+const MUNASABA_VERIFICATION_PUBLIC_FIELDS = [
+  "munasabaVerification.status",
+  "munasabaVerification.requestedAt",
+  "munasabaVerification.requestedBy",
+  "munasabaVerification.verifiedAt",
+  "munasabaVerification.verifiedBy",
+  "munasabaVerification.verifiedOccurrence",
+  "munasabaVerification.rejectedAt",
+  "munasabaVerification.rejectedBy",
+  "munasabaVerification.rejectionReason",
+  "munasabaVerification.revokedAt",
+  "munasabaVerification.revokedBy",
+  "munasabaVerification.revocationReason",
+].join(" ");
+
 const LISTING_META = {
   event: { model: Event, targetType: "Event", titleField: "title" },
   "event-center": {
@@ -92,6 +107,7 @@ async function loadOrganiserVerificationPrerequisites(userId) {
 }
 
 module.exports = {
+  MUNASABA_VERIFICATION_PUBLIC_FIELDS,
   resolveListingModel,
   isListingMunasabaVerified,
   loadOrganiserVerificationPrerequisites,

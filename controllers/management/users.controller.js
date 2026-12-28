@@ -6,7 +6,6 @@ const EventBooking = require("../../models/client/eventBooking.schema");
 const EventCenterBooking = require("../../models/client/eventCenterBooking.schema");
 const EventRefund = require("../../models/client/eventRefund.schema");
 const EventCenterRefund = require("../../models/client/eventCenterRefund.schema");
-const OrganiserExpense = require("../../models/client/organiserExpense.schema");
 const ReferralEarning = require("../../models/client/referralEarning.schema");
 const ReferralPayout = require("../../models/client/referralPayout.schema");
 const UserEventTicket = require("../../models/client/userEventTicket.schema");
@@ -227,7 +226,6 @@ const getUserDetails = async (req, res) => {
       referralPayoutAgg,
       openEventRefunds,
       openVenueRefunds,
-      allExpensesWithDeleted,
     ] = await Promise.all([
       loadOrganiserFinanceContext(userObjectId, {
         populateCustomers: true,
@@ -279,19 +277,8 @@ const getUserDetails = async (req, res) => {
         .sort({ dueAt: 1 })
         .limit(30)
         .lean(),
-      OrganiserExpense.find({
-        $or: [
-          { organiser: userObjectId },
-          ...(organisedEventIds.length ? [{ listingType: "Event", listingId: { $in: organisedEventIds } }] : []),
-          ...(organisedCenterIds.length ? [{ listingType: "EventCenter", listingId: { $in: organisedCenterIds } }] : []),
-        ],
-      })
-        .populate("recordedBy", "firstName surname email")
-        .populate("deletedBy", "firstName surname email")
-        .sort({ incurredAt: -1, createdAt: -1 })
-        .limit(40)
-        .lean(),
     ]);
+    const allExpensesWithDeleted = [];
 
     const totalsByCurrency = combineCurrencyTotals(
       financeCtx.eventMoneyData.breakdown,
@@ -451,7 +438,7 @@ const getUserDetails = async (req, res) => {
       eventMap: financeCtx.eventMap,
       venueNameById: financeCtx.venueNameById,
       includePayouts: false,
-      includeExpenses: true,
+      includeExpenses: false,
     });
     const taxStatements = buildAnnualTaxSummary({
       entries: fullUnifiedEntries,
@@ -487,6 +474,76 @@ const getUserDetails = async (req, res) => {
       }),
     ];
 
+    const { bookingNetMinor } = require("../../services/eventMoney.service");
+    const EVENT_READY_PAYOUT_STATUSES = new Set(["READY", "PREPARING", "SUBMITTING", "PENDING"]);
+    const round2 = (v) => Math.round(Number(v || 0) * 100) / 100;
+    const trackedEventBookingIds = new Set();
+    let evHolding = 0;
+    let evReady = 0;
+    let evFrozen = 0;
+    let evSettled = 0;
+    let evPayoutCount = 0;
+
+    for (const p of financeCtx.eventPayoutRecords || []) {
+      if (!p || p.status === "CANCELLED") continue;
+      const curr = p.currency || "NGN";
+      if (curr === primaryCurrency) {
+        evPayoutCount += 1;
+        const major = (p.amountMinor || 0) / 100;
+        if (p.status === "SUCCESS") evSettled += major;
+        else if (p.status === "HOLDING") evHolding += major;
+        else if (p.status === "FROZEN") evFrozen += major;
+        else if (EVENT_READY_PAYOUT_STATUSES.has(p.status)) evReady += major;
+      }
+      for (const bid of p.bookingIds || []) {
+        trackedEventBookingIds.add(String(bid));
+      }
+    }
+
+    const unsyncedEventEscrowBookings = [];
+    let evUnsynced = 0;
+    for (const b of financeCtx.eventMoneyData.bookings || []) {
+      if (b.settlementModel !== "ESCROW") continue;
+      if (b.paymentStatus !== "COMPLETED" || b.status !== "ACTIVE") continue;
+      if (b.paymentResolutionRequired === true || b.refund?.state) continue;
+      if (trackedEventBookingIds.has(String(b._id))) continue;
+      const netMinor = bookingNetMinor(b);
+      if (netMinor <= 0) continue;
+      const amount = round2(netMinor / 100);
+      const curr = b.currency || "NGN";
+      if (curr === primaryCurrency) evUnsynced += amount;
+      unsyncedEventEscrowBookings.push({
+        _id: String(b._id),
+        eventId: String(b.eventId?._id || b.eventId || ""),
+        eventTitle:
+          financeCtx.eventMap?.get(String(b.eventId?._id || b.eventId)) ||
+          b.eventId?.title ||
+          "Event",
+        paymentReference: b.paymentReference || String(b._id),
+        amount,
+        currency: curr,
+        createdAt: b.createdAt,
+      });
+    }
+
+    evHolding = round2(evHolding);
+    evReady = round2(evReady);
+    evFrozen = round2(evFrozen);
+    evSettled = round2(evSettled);
+    evUnsynced = round2(evUnsynced);
+
+    const eventEscrowSummary = {
+      currency: primaryCurrency,
+      holding: evHolding,
+      ready: evReady,
+      frozen: evFrozen,
+      settled: evSettled,
+      unsynced: evUnsynced,
+      totalInEscrow: round2(evHolding + evReady + evFrozen + evUnsynced),
+      unsyncedCount: unsyncedEventEscrowBookings.length,
+      payoutCount: evPayoutCount,
+    };
+
     const organiserFinanceAudit = {
       primaryCurrency,
       payoutAccount: {
@@ -505,6 +562,30 @@ const getUserDetails = async (req, res) => {
       totalsByCurrency,
       eventMoneyBreakdown: financeCtx.eventMoneyData.breakdown,
       venueMoneyBreakdown: financeCtx.venueMoneyData.breakdown,
+      eventEscrowSummary,
+      eventPayouts: (financeCtx.eventPayoutRecords || []).slice(0, 30).map((p) => ({
+        _id: String(p._id),
+        reference: p.settlementReference || p.reference || String(p._id),
+        eventId: String(p.event?._id || p.event || ""),
+        eventTitle:
+          p.event?.title ||
+          financeCtx.eventMap?.get(String(p.event?._id || p.event)) ||
+          "Event",
+        occurrence: p.occurrence ?? 0,
+        amount: round2((p.amountMinor || 0) / 100),
+        grossAmount: round2((p.grossMinor || 0) / 100),
+        platformFee: round2((p.platformFeeMinor || 0) / 100),
+        bookingCount: p.bookingCount ?? 0,
+        currency: p.currency || "NGN",
+        status: p.status,
+        releaseEligibleAt: p.releaseEligibleAt || null,
+        frozenAt: p.frozenAt || null,
+        freezeReason: p.freezeReason || null,
+        hasReceipt: Boolean(p.receipt?.uploadedAt),
+        settledAt: p.settledAt || null,
+        createdAt: p.createdAt,
+      })),
+      unsyncedEventEscrowBookings,
       venuePayoutSummary,
       venuePayouts: (financeCtx.payoutRecords || []).slice(0, 30).map((p) => ({
         _id: String(p._id),
@@ -1140,7 +1221,7 @@ const getAdminOrganiserFinanceLedger = async (req, res) => {
     const includePayouts =
       req.query.includePayouts !== "false" ||
       String(req.query.category || "").toUpperCase() === "PAYOUTS";
-    const includeExpenses = req.query.includeExpenses !== "false";
+    const includeExpenses = false;
 
     const allEntries = buildUnifiedLedgerEntries({
       eventBookings: ctx.populatedEventBookings,
@@ -1210,7 +1291,7 @@ const exportAdminOrganiserFinanceLedgerCsv = async (req, res) => {
       eventMap: ctx.eventMap,
       venueNameById: ctx.venueNameById,
       includePayouts: req.query.includePayouts !== "false",
-      includeExpenses: req.query.includeExpenses !== "false",
+      includeExpenses: false,
     });
     const filtered = filterLedgerEntries(allEntries, req.query);
     const csv = formatLedgerCsv(filtered);

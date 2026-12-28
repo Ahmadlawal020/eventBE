@@ -26,9 +26,10 @@ test("ticket price comes only from sellable inventory, not expired early-bird or
   assert.equal(P.priceFor([ticket]).amount,2500);
   assert.equal(P.priceFor([{ ...ticket,ticketType:"DONATION",donationRange:{ minCents:50000 } }]).donation,true);
 });
-test("known age limits use age on event day; unknown ages are not guessed", () => {
+test("known age limits use age on event day; guests/unknown ages can browse public events", () => {
   const restricted = { ...event,ageRestriction:{ minAge:18 } };
-  assert.equal(P.ageEligible(restricted,null,now),false);
+  assert.equal(P.ageEligible(restricted,null,now),true);
+  assert.equal(P.ageEligible({ ...event,ageRestriction:{ minAge:1,maxAge:100 } },null,now),true);
   assert.equal(P.ageEligible(restricted,"2012-02-02",now),false);
   assert.equal(P.ageEligible(restricted,"2012-02-01",now),true);
 });

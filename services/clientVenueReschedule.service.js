@@ -155,6 +155,9 @@ async function complete(reference, transaction, actor) {
    await release(attempt, session);
    attempt.status = "CANCELLED"; attempt.paymentStatus = "COMPLETED"; attempt.paymentResolutionRequired = true;
    attempt.refund = undefined;
+   const rawFee = Number(transaction?.fees);
+   if (Number.isFinite(rawFee) && rawFee >= 0) attempt.gatewayFeeMinor = Math.round(rawFee);
+   if (typeof transaction?.channel === "string" && transaction.channel.trim()) attempt.paymentChannel = transaction.channel.trim().toLowerCase();
    await attempt.save({ session });
    await require("./eventCenterRefundNotifications.service").queueNotices([{
     key: `reschedule-payment-return:${attempt._id}`,
@@ -167,7 +170,11 @@ async function complete(reference, transaction, actor) {
    return { completed: false, manualRefundRequired: true, refundState: "MANUAL_REQUIRED" };
   }
   const result = await apply(booking, venue, record, attempt.review, attempt.buyer, attempt.reason, session, attempt);
-  attempt.status = "COMPLETED"; attempt.paymentStatus = "COMPLETED"; await attempt.save({ session });
+  attempt.status = "COMPLETED"; attempt.paymentStatus = "COMPLETED";
+  const rawFee = Number(transaction?.fees);
+  if (Number.isFinite(rawFee) && rawFee >= 0) attempt.gatewayFeeMinor = Math.round(rawFee);
+  if (typeof transaction?.channel === "string" && transaction.channel.trim()) attempt.paymentChannel = transaction.channel.trim().toLowerCase();
+  await attempt.save({ session });
   return result;
  });
 }

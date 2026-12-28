@@ -19,7 +19,6 @@ const {
   generateVenueInvoicePDF,
 } = require("../services/venueExport.service");
 const EventActivity = require("../models/client/eventActivity.schema");
-const { summarizeExpenses } = require("../controllers/client/expense.controller");
 
 test("cash-basis venuePeriodMoney attributes manual installments and refunds to actual payment dates", () => {
   const janStart = new Date("2026-01-01T00:00:00Z");
@@ -195,28 +194,28 @@ test("full financial ledger handles >30 items, search, date range, tax summary, 
     eventBookings,
     expenses,
     eventMap,
-    includeExpenses: true,
+    includeExpenses: false,
   });
-  assert.equal(all.length, 41); // No 30-row cap!
+  assert.equal(all.length, 40); // No 30-row cap, expenses excluded!
 
   const onlyExpenses = filterLedgerEntries(all, { category: "EXPENSES" });
-  assert.equal(onlyExpenses.length, 1);
+  assert.equal(onlyExpenses.length, 0);
 
-  const searchHit = filterLedgerEntries(all, { search: "PowerCo" });
+  const searchHit = filterLedgerEntries(all, { search: "REF-0" });
   assert.equal(searchHit.length, 1);
 
   const summary = summarizeLedgerEntries(all);
-  assert.equal(summary.totalExpenses, 50000);
+  assert.equal(summary.totalExpenses, 0);
   // 8 manual * 10,000 + 32 online * 9,000 = 80,000 + 288,000 = 368,000
   assert.equal(summary.totalIn, 368000);
-  assert.equal(summary.net, 318000);
+  assert.equal(summary.net, 368000);
 
   const statements = buildAnnualTaxSummary({ entries: all, payouts: [], currentYear: 2026 });
   const stmt2026 = statements.find((s) => s.year === 2026);
   assert.equal(stmt2026.grossRevenue, 400000);
   assert.equal(stmt2026.platformFeesDeducted, 32000);
-  assert.equal(stmt2026.totalExpenses, 50000);
-  assert.equal(stmt2026.netTaxableIncome, 318000);
+  assert.equal(stmt2026.totalExpenses, 0);
+  assert.equal(stmt2026.netTaxableIncome, 368000);
 
   // CSV starts with UTF-8 BOM and neutralizes Excel formula injection
   const csv = formatLedgerCsv(all);
@@ -309,7 +308,7 @@ test("venue CSV export respects finance redaction and PDF invoice never leaks pr
   assert.ok(renderedText.includes("Facilitated via Munasaba"), "Platform attribution should appear in generated invoice PDF");
 });
 
-test("EventActivity audit entries cannot be modified or deleted and summarizeExpenses groups cleanly", async () => {
+test("EventActivity audit entries cannot be modified or deleted", async () => {
   await assert.rejects(
     async () => EventActivity.findOneAndUpdate({ _id: "x" }, { summary: "tampered" }),
     /cannot be modified/,
@@ -318,14 +317,73 @@ test("EventActivity audit entries cannot be modified or deleted and summarizeExp
     async () => EventActivity.deleteOne({ _id: "x" }),
     /cannot be deleted/,
   );
+});
 
-  const summary = summarizeExpenses([
-    { amountMinor: 2500000, currency: "NGN", category: "SECURITY" },
-    { amountMinor: 1500000, currency: "NGN", category: "GENERATOR_FUEL" },
-    { amountMinor: 1000000, currency: "NGN", category: "SECURITY" },
-  ]);
-  assert.equal(summary.totalCount, 3);
-  assert.equal(summary.byCurrency[0].total, 50000);
-  assert.equal(summary.byCategory[0].category, "SECURITY");
-  assert.equal(summary.byCategory[0].total, 35000);
+test("venueMoney, venuePeriodMoney, bookingOperations.paymentSummary, and financeLedger exclude buyerGatewayFeeAmount and map paymentChannel", () => {
+  const { venueMoney } = require("../services/venueMoney.service");
+  const { paymentSummary } = require("../services/bookingOperations.service");
+
+  const venueBooking = {
+    _id: "vb-gw-1",
+    eventCenter: { _id: "ec-1", venueName: "Emerald Hall" },
+    status: "ACTIVE",
+    paymentStatus: "COMPLETED",
+    bookingMode: "INSTANT",
+    totalPrice: { amount: 11776.65, currency: "NGN" },
+    platformFeeAmount: 1500,
+    buyerGatewayFeeAmount: 276.65,
+    paymentChannel: "bank_transfer",
+    createdAt: new Date("2026-12-28T10:00:00Z"),
+  };
+
+  const [vm] = venueMoney([venueBooking], [], []);
+  assert.equal(vm.grossCollections, 11500);
+  assert.equal(vm.fees, 1500);
+  assert.equal(vm.netReceipts, 10000);
+
+  const [vp] = venuePeriodMoney(
+    [venueBooking],
+    [],
+    [],
+    [],
+    new Date("2026-12-01T00:00:00Z"),
+    new Date("2026-12-31T23:59:59Z"),
+  );
+  assert.equal(vp.grossCollections, 11500);
+  assert.equal(vp.netReceipts, 10000);
+
+  const ps = paymentSummary(venueBooking, {});
+  assert.equal(ps.organiserTotalMinor, 1000000);
+  assert.equal(ps.organiserPaidMinor, 1000000);
+
+  const eventBooking = {
+    _id: "eb-gw-1",
+    eventId: "ev-1",
+    saleChannel: "ONLINE",
+    paymentStatus: "COMPLETED",
+    status: "ACTIVE",
+    currency: "NGN",
+    subtotalAmount: 10000,
+    platformFeeAmount: 1500,
+    organiserPayoutAmount: 10000,
+    totalAmount: 11675,
+    buyerGatewayFeeAmount: 175,
+    paymentMethod: "CARD",
+    paymentChannel: "bank_transfer",
+    createdAt: new Date("2026-12-28T10:00:00Z"),
+  };
+
+  const entries = buildUnifiedLedgerEntries({
+    eventBookings: [eventBooking],
+    venueBookings: [venueBooking],
+    eventMap: new Map([["ev-1", "Test Event"]]),
+    venueNameById: new Map([["ec-1", "Emerald Hall"]]),
+  });
+
+  const evEntry = entries.find((e) => e.id === "eb-gw-1");
+  const vEntry = entries.find((e) => e.id === "vb-gw-1");
+  assert.equal(evEntry.paymentMethod, "BANK_TRANSFER");
+  assert.equal(vEntry.paymentMethod, "BANK_TRANSFER");
+  assert.equal(vEntry.grossAmount, 11500);
+  assert.equal(vEntry.amount, 10000);
 });

@@ -7,6 +7,8 @@ const VenuePayout = require("../../models/client/venuePayout.schema");
 const EventPayout = require("../../models/client/eventPayout.schema");
 const EventBooking = require("../../models/client/eventBooking.schema");
 const EventCenterBooking = require("../../models/client/eventCenterBooking.schema");
+const UserEventTicket = require("../../models/client/userEventTicket.schema");
+const ReferralPayout = require("../../models/client/referralPayout.schema");
 const OperationalAlert = require("../../models/client/operationalAlert.schema");
 
 const gateway = getPaymentGateway();
@@ -22,14 +24,116 @@ async function handleTransferEvent(event) {
         ? { status: "FAILED", providerStatus: "reversed", lastError: event.reason || "Transfer reversed to balance" }
         : { status: "FAILED", providerStatus: "failed", lastError: event.reason || "Transfer failed" };
 
-  await VenuePayout.updateOne(
+  const venueRes = await VenuePayout.updateOne(
     { reference: event.reference, status: { $in: NON_TERMINAL_PAYOUT_STATUSES } },
     { $set: update },
   );
-  await EventPayout.updateOne(
+  const eventRes = await EventPayout.updateOne(
     { reference: event.reference, status: { $in: NON_TERMINAL_PAYOUT_STATUSES } },
     { $set: update },
   );
+  if (venueRes?.matchedCount || eventRes?.matchedCount) return;
+
+  // Also reconcile Paystack transfers for cancelled transferred escrow tickets.
+  const ticket = await UserEventTicket.findOne({
+    "escrowRefund.paystackTransfer.reference": event.reference,
+    "escrowRefund.status": { $in: ["TRANSFER_OTP_REQUIRED", "TRANSFER_PENDING"] },
+  });
+  if (ticket?.escrowRefund) {
+    if (!ticket.escrowRefund.paystackTransfer) ticket.escrowRefund.paystackTransfer = {};
+    if (event.event === "transfer.success") {
+      ticket.escrowRefund.status = "SETTLED";
+      ticket.escrowRefund.settledAt = new Date();
+      ticket.escrowRefund.settlementReference = event.reference;
+      ticket.escrowRefund.paystackTransfer.status = "success";
+      ticket.escrowRefund.paystackTransfer.lastError = "";
+      await ticket.save();
+      try {
+        const { queueNotices } = require("../../services/refundNotifications.service");
+        await queueNotices([
+          {
+            key: `escrow-transferred-ticket-refunded:${ticket._id}`,
+            recipient: ticket.owner,
+            type: "SYSTEM",
+            title: "Transferred ticket refund sent",
+            message: `Munasaba transferred ${ticket.escrowRefund.currency || "NGN"} ${((ticket.escrowRefund.amountMinor || 0) / 100).toLocaleString()} via Paystack for your cancelled transferred ticket ${ticket.ticketNumber} (Ref: ${event.reference}).`,
+            data: {
+              screen: "Tickets",
+              ticketId: String(ticket._id),
+              eventId: String(ticket.eventId),
+            },
+          },
+        ]);
+      } catch (err) {
+        console.warn("[WEBHOOK TRANSFERRED TICKET NOTICE]", err?.message || err);
+      }
+    } else {
+      ticket.escrowRefund.status = "TRANSFER_FAILED";
+      ticket.escrowRefund.paystackTransfer.status =
+        event.event === "transfer.reversed" ? "reversed" : "failed";
+      ticket.escrowRefund.paystackTransfer.lastError =
+        event.reason ||
+        (event.event === "transfer.reversed"
+          ? "Transfer reversed to balance"
+          : "Transfer failed");
+      await ticket.save();
+    }
+    if (ticket.escrowRefund.batchId) {
+      try {
+        const { refreshBatchCounters } = require("../../services/eventEscrowRefund.service");
+        await refreshBatchCounters(ticket.escrowRefund.batchId);
+      } catch (err) {
+        console.warn("[WEBHOOK TRANSFERRED TICKET BATCH REFRESH]", err?.message || err);
+      }
+    }
+    return;
+  }
+
+  // Also reconcile Paystack transfers for referral payouts.
+  const referralPayout = await ReferralPayout.findOne({
+    "paystackTransfer.reference": event.reference,
+    status: "REQUESTED",
+  });
+  if (referralPayout) {
+    if (!referralPayout.paystackTransfer) referralPayout.paystackTransfer = {};
+    if (event.event === "transfer.success") {
+      referralPayout.status = "PAID";
+      referralPayout.paidAt = new Date();
+      referralPayout.settlementMethod = "PAYSTACK_TRANSFER";
+      referralPayout.settlementReference = event.reference;
+      referralPayout.paystackTransfer.status = "success";
+      referralPayout.paystackTransfer.lastError = "";
+      await referralPayout.save();
+      try {
+        const { dispatchNotification } = require("../../services/notification");
+        const { NOTIFICATION_TYPES } = require("../../constants/notificationTypes");
+        await dispatchNotification({
+          recipient: referralPayout.referrer,
+          type: NOTIFICATION_TYPES.REFERRAL_REWARD,
+          title: "Referral payout sent",
+          message: `Munasaba transferred NGN ${Number(referralPayout.amount || 0).toLocaleString()} to your referral bank account (Ref: ${event.reference}).`,
+          referenceId: referralPayout._id,
+          referenceType: "ReferralPayout",
+          data: {
+            screen: "Wallet",
+            mode: "user_referral",
+            payoutId: String(referralPayout._id),
+          },
+        });
+      } catch (err) {
+        console.warn("[WEBHOOK REFERRAL PAYOUT NOTICE]", err?.message || err);
+      }
+    } else {
+      referralPayout.paystackTransfer.status =
+        event.event === "transfer.reversed" ? "reversed" : "failed";
+      referralPayout.paystackTransfer.lastError =
+        event.reason ||
+        (event.event === "transfer.reversed"
+          ? "Transfer reversed to balance"
+          : "Transfer failed");
+      await referralPayout.save();
+    }
+  }
 }
 
 async function handleRefundEvent(event) {

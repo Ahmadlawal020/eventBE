@@ -47,7 +47,12 @@ async function list(req, res) {
   try {
     if (!allowedRead(req)) return res.status(403).json({ success: false, message: "Finance access required" });
     const page = Math.max(1, Math.min(100000, Number.parseInt(req.query.page) || 1));
-    const eventFilter = { paymentResolutionRequired: true };
+    const eventFilter = {
+      paymentResolutionRequired: true,
+      "refund.state": {
+        $nin: ["PENDING_APPROVAL", "QUEUED", "SUBMITTING", "PENDING", "PROCESSED"],
+      },
+    };
     const venueFilter = {
       $or: [
         { paymentResolutionRequired: true },
@@ -115,6 +120,8 @@ async function list(req, res) {
     const normalizedEventItems = eventItems.map((item) => ({
       ...item,
       bookingType: "event",
+      paidAmount: item.totalAmount,
+      totalAmount: item.refund?.amountMinor > 0 ? item.refund.amountMinor : item.totalAmount,
       refundBankDetails: resolveBuyerBankDetails(item),
       hasReceipt: Boolean(item.paymentResolution?.receipt?.uploadedAt),
     }));
@@ -192,7 +199,9 @@ async function update(req, res) {
       const amountMinor =
         isVenue || isReschedule
           ? booking.refund?.amountMinor || Math.round((booking.totalPrice?.amount || 0) * 100)
-          : booking.totalAmount;
+          : booking.refund?.amountMinor > 0
+            ? booking.refund.amountMinor
+            : booking.totalAmount;
       const currency = isVenue || isReschedule ? booking.totalPrice?.currency || "NGN" : booking.currency;
       const targetType = isReschedule
         ? "VenueRescheduleCheckout"
@@ -245,6 +254,15 @@ async function update(req, res) {
           throw fail(
             "This booking has a direct organiser refund record. Resolve it in the venue refund workspace to avoid double refunds.",
           );
+        if (
+          !isVenue &&
+          !isReschedule &&
+          ["PENDING_APPROVAL", "QUEUED", "SUBMITTING", "PENDING"].includes(booking.refund?.state)
+        )
+          throw fail(
+            "This booking has an active Paystack escrow refund in progress. Manage it in Cancelled Event Batches.",
+            409,
+          );
         booking.paymentResolution = {
           ...before,
           resolvedAt: new Date(),
@@ -255,7 +273,7 @@ async function update(req, res) {
         };
         booking.paymentResolutionRequired = false;
         booking.paymentStatus = "REFUNDED";
-        if ((isVenue || isReschedule) && booking.refund?.state) {
+        if (booking.refund?.state) {
           booking.refund.state = "PROCESSED";
           booking.refund.lastError = "";
         }
@@ -311,8 +329,17 @@ async function update(req, res) {
         ],
         { session },
       );
-      return { booking, isVenue };
+      return {
+        booking,
+        isVenue,
+        batchId: !isVenue && !isReschedule ? booking.refund?.batchId || null : null,
+      };
     });
+    if (req.body.action === "RECORD_REFUND" && result.batchId) {
+      await require("../../services/eventEscrowRefund.service")
+        .refreshBatchCounters(result.batchId)
+        .catch(() => {});
+    }
     if (
       req.body.action === "RETRY_PROVIDER_REFUND" &&
       result.isVenue &&

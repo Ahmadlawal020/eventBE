@@ -31,6 +31,8 @@ const {
 } = require("../../controllers/management/venuePayouts.controller");
 const {
   getPaystackBalance,
+  getPaystackSettlementSummary,
+  syncEventPayoutsAdmin,
   listEventPayouts,
   getEventPayoutDetail,
   getEventPayoutReceiptAdmin,
@@ -41,6 +43,7 @@ const ticketVoidReviews = require("../../controllers/management/ticketVoidReview
 const {
   computeManagementAccountingSummary,
   formatAccountingSummaryCsv,
+  syncMissingGatewayFees,
 } = require("../../services/management/accountingSummary.service");
 
 router.get("/accounting-summary", verifyAdmin, requireFinanceRead, async (req, res) => {
@@ -75,10 +78,24 @@ router.get("/accounting-summary/export.csv", verifyAdmin, requireFinanceRead, as
   }
 });
 
+router.post("/sync-gateway-fees", verifyAdmin, requireFinanceOps, async (req, res) => {
+  try {
+    const result = await syncMissingGatewayFees({
+      limit: req.body?.limit ?? req.query?.limit,
+    });
+    return res.json({ success: true, data: result });
+  } catch (err) {
+    console.error("[ADMIN SYNC GATEWAY FEES]", err);
+    return res.status(500).json({ success: false, message: "Could not sync Paystack gateway fees" });
+  }
+});
+
 router.get("/", verifyAdmin, requireFinanceRead, getPayments);
 router.get("/export.csv", verifyAdmin, requireFinanceRead, exportPaymentsCsv);
 router.get("/verify/:reference", verifyAdmin, requireFinanceRead, verifyPaymentReference);
 router.get("/paystack-balance", verifyAdmin, requireFinanceRead, getPaystackBalance);
+router.get("/paystack-settlement-summary", verifyAdmin, requireFinanceRead, getPaystackSettlementSummary);
+router.post("/event-payouts/sync", verifyAdmin, requireFinanceOps, syncEventPayoutsAdmin);
 router.get("/event-payouts", verifyAdmin, requireFinanceRead, listEventPayouts);
 router.get("/event-payouts/:id/receipt", verifyAdmin, requireFinanceRead, getEventPayoutReceiptAdmin);
 router.get("/event-payouts/:id", verifyAdmin, requireFinanceRead, getEventPayoutDetail);

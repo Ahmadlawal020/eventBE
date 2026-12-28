@@ -22,12 +22,18 @@ const VenueBooking = require("../models/client/eventCenterBooking.schema");
 const VenuePayout = require("../models/client/venuePayout.schema");
 const EventCenterRefund = require("../models/client/eventCenterRefund.schema");
 const EventCenterSettings = require("../models/management/eventCenterSettings.schema");
+const EventSettings = require("../models/management/eventSettings.schema");
+const User = require("../models/client/user.schema");
 const OperationalAlert = require("../models/client/operationalAlert.schema");
 const Adapter = require("../services/payment/adapters/paystack.adapter");
 
 const {
   computeEventReleaseEligibleAt,
   buildEventPayoutReference,
+  syncHoldingEventPayouts,
+  processEventPayout,
+  initiateEventPayoutTransfer,
+  finalizeEventPayoutTransfer,
 } = require("../services/eventPayout.service");
 const {
   confirmReviewBooking,
@@ -331,6 +337,7 @@ test("triggerEventRefundBatch queues bookings and processEventEscrowRefund calls
   mock.method(EventBooking, "findOneAndUpdate", async () => booking);
   mock.method(EventBooking, "updateOne", async () => ({ modifiedCount: 1 }));
   mock.method(EventBooking, "find", () => query([{ refund: { state: "PROCESSED" } }]));
+  mock.method(UserEventTicket, "find", () => query([]));
   mock.method(EventRefundBatch, "updateOne", async () => ({ modifiedCount: 1 }));
   mock.method(require("../models/client/notificationOutbox.schema"), "bulkWrite", async () => ({ upsertedCount: 1 }));
 
@@ -490,6 +497,7 @@ test("EventBooking accepts FAILED_REFUND and refund webhook refreshes EventRefun
   mock.method(EventBooking, "find", () =>
     query([{ refund: { state: "PROCESSED" } }]),
   );
+  mock.method(UserEventTicket, "find", () => query([]));
   let batchUpdate;
   mock.method(EventRefundBatch, "updateOne", async (filter, update) => {
     batchUpdate = { filter, update };
@@ -513,4 +521,968 @@ test("EventBooking accepts FAILED_REFUND and refund webhook refreshes EventRefun
   assert.equal(String(batchUpdate.filter._id), String(batchId));
   assert.equal(batchUpdate.update.$set.status, "COMPLETED");
   assert.equal(batchUpdate.update.$set.processedCount, 1);
+});
+
+test("cancelEvent freezes and resizes EventPayout to retained scanned-ticket share instead of cancelling it", async () => {
+  tx();
+  const eventDoc = {
+    _id: oid,
+    title: "Partially Scanned Event",
+    createdBy: "host",
+    status: "LISTED",
+    occurrence: 0,
+    async save() { return this; },
+  };
+  const scannedBooking = {
+    _id: "b-scanned",
+    buyer: "u-scanned",
+    paymentStatus: "COMPLETED",
+    settlementModel: "ESCROW",
+    totalAmount: 115000,
+    platformFeeAmount: 15000,
+    organiserPayoutAmount: 100000,
+    currency: "NGN",
+    items: [{ ticketId: "t-type", quantity: 1, pricePerUnit: 100000 }],
+    async save() { return this; },
+  };
+  const unscannedBooking = {
+    _id: "b-unscanned",
+    buyer: "u-unscanned",
+    paymentStatus: "COMPLETED",
+    settlementModel: "ESCROW",
+    totalAmount: 115000,
+    platformFeeAmount: 15000,
+    organiserPayoutAmount: 100000,
+    currency: "NGN",
+    items: [{ ticketId: "t-type", quantity: 1, pricePerUnit: 100000 }],
+    async save() { return this; },
+  };
+  const tickets = [
+    { _id: "tk-scanned", bookingId: "b-scanned", ticketTypeId: "t-type", owner: "u-scanned", status: "REDEEMED", occurrence: 0 },
+    { _id: "tk-unscanned", bookingId: "b-unscanned", ticketTypeId: "t-type", owner: "u-unscanned", status: "UNREDEEMED", occurrence: 0 },
+  ];
+  const holdingPayout = {
+    _id: "ep-mixed",
+    status: "HOLDING",
+    currency: "NGN",
+    amountMinor: 200000,
+    grossMinor: 230000,
+    platformFeeMinor: 30000,
+    bookingCount: 2,
+    bookingIds: ["b-scanned", "b-unscanned"],
+    async save() { return this; },
+  };
+
+  mock.method(Event, "findById", () => query(eventDoc));
+  mock.method(EventBooking, "find", () => query([scannedBooking, unscannedBooking]));
+  mock.method(UserEventTicket, "find", () => query(tickets));
+  mock.method(UserEventTicket, "updateMany", async () => ({}));
+  mock.method(UserEventTicket, "distinct", () => query(["u-scanned", "u-unscanned"]));
+  mock.method(TicketTransferRequest, "updateMany", async () => ({}));
+  mock.method(EventPayout, "find", () => query([holdingPayout]));
+
+  let createdBatch;
+  mock.method(EventRefundBatch, "findOne", () => query(null));
+  mock.method(EventRefundBatch, "create", async (docs) => {
+    createdBatch = { ...docs[0], _id: oid2 };
+    return [createdBatch];
+  });
+  mock.method(EventRefund, "insertMany", async () => {});
+  mock.method(require("../models/client/notificationOutbox.schema"), "bulkWrite", async () => ({ upsertedCount: 1 }));
+
+  const res = {
+    code: 200,
+    status(c) { this.code = c; return this; },
+    json(b) { this.body = b; return this; },
+  };
+  await cancelEvent(
+    { params: { id: oid }, user: { id: "host" }, body: { message: "Cancelled", confirm: true } },
+    res,
+  );
+
+  assert.equal(res.code, 200);
+  assert.equal(createdBatch.totalBookings, 1);
+  assert.equal(createdBatch.totalRefundMinor, 100000);
+  assert.equal(scannedBooking.refund, undefined);
+  assert.equal(unscannedBooking.refund.state, "PENDING_APPROVAL");
+  assert.equal(unscannedBooking.refund.amountMinor, 100000);
+  assert.equal(holdingPayout.status, "FROZEN");
+  assert.equal(holdingPayout.amountMinor, 100000);
+  assert.equal(holdingPayout.grossMinor, 115000);
+  assert.equal(holdingPayout.platformFeeMinor, 15000);
+  assert.equal(holdingPayout.bookingCount, 1);
+  assert.deepEqual(holdingPayout.bookingIds, ["b-scanned"]);
+  assert.match(holdingPayout.freezeReason, /management review/i);
+});
+
+test("stageEscrowEventRefunds creates FROZEN EventPayout for scanned escrow order when payout sync has not run yet", async () => {
+  const eventDoc = {
+    _id: oid,
+    createdBy: "host",
+    occurrence: 0,
+    schedule: { to: new Date("2030-05-01T18:00:00.000Z") },
+  };
+  const scannedBooking = {
+    _id: "b-scanned-nosync",
+    paymentStatus: "COMPLETED",
+    settlementModel: "ESCROW",
+    totalAmount: 115000,
+    platformFeeAmount: 15000,
+    organiserPayoutAmount: 100000,
+    currency: "NGN",
+    items: [{ ticketId: "t-type", quantity: 1, pricePerUnit: 100000 }],
+    async save() { return this; },
+  };
+  const tickets = [
+    { _id: "tk-s", bookingId: "b-scanned-nosync", status: "REDEEMED", occurrence: 0 },
+  ];
+
+  mock.method(EventPayout, "find", () => query([]));
+  mock.method(EventBooking, "findOne", () => query(null));
+  mock.method(User, "findById", () =>
+    query({
+      bankDetails: {
+        accountName: "Host Name",
+        accountNumber: "0123456789",
+        bankCode: "057",
+      },
+    }),
+  );
+  mock.method(EventSettings, "getSingleton", async () => ({
+    escrow: { releaseDelayHours: 24 },
+  }));
+
+  const createdPayouts = [];
+  mock.method(EventPayout, "create", async (docs) => {
+    createdPayouts.push(...docs);
+    return docs;
+  });
+
+  const result = await stageEscrowEventRefunds({
+    event: eventDoc,
+    bookings: [scannedBooking],
+    tickets,
+    session: { s: true },
+  });
+
+  assert.equal(result.stagedBookings.length, 0);
+  assert.equal(result.batches.length, 0);
+  assert.equal(createdPayouts.length, 1);
+  assert.equal(createdPayouts[0].status, "FROZEN");
+  assert.equal(createdPayouts[0].amountMinor, 100000);
+  assert.equal(createdPayouts[0].grossMinor, 115000);
+  assert.equal(createdPayouts[0].platformFeeMinor, 15000);
+  assert.equal(createdPayouts[0].bookingCount, 1);
+  assert.deepEqual(createdPayouts[0].bookingIds, ["b-scanned-nosync"]);
+  assert.equal(
+    createdPayouts[0].releaseEligibleAt.toISOString(),
+    "2030-05-02T18:00:00.000Z",
+  );
+  assert.match(createdPayouts[0].freezeReason, /management review/i);
+});
+
+test("syncHoldingEventPayouts and processEventPayout allow unfrozen retained escrow on cancelled events but abort when retained net is zero", async () => {
+  mock.method(EventSettings, "getSingleton", async () => ({
+    escrow: { releaseDelayHours: 24 },
+  }));
+
+  // 1) syncHoldingEventPayouts: promotes retained cancelled HOLDING payout and cancels zero-retained one
+  const holdingCalls = [];
+  mock.method(EventBooking, "find", (filter) => {
+    if (filter.status === "ACTIVE") return query([]);
+    if (String(filter.eventId) === oid) {
+      return query([
+        {
+          _id: "b-keep",
+          occurrence: 0,
+          currency: "NGN",
+          totalAmount: 115000,
+          platformFeeAmount: 15000,
+          organiserPayoutAmount: 100000,
+          paymentStatus: "COMPLETED",
+        },
+        {
+          _id: "b-ref",
+          occurrence: 0,
+          currency: "NGN",
+          totalAmount: 115000,
+          platformFeeAmount: 15000,
+          organiserPayoutAmount: 100000,
+          paymentStatus: "COMPLETED",
+          refund: { state: "PENDING", amountMinor: 100000 },
+        },
+      ]);
+    }
+    return query([
+      {
+        _id: "b-only-ref",
+        occurrence: 0,
+        currency: "NGN",
+        totalAmount: 115000,
+        platformFeeAmount: 15000,
+        organiserPayoutAmount: 100000,
+        paymentStatus: "COMPLETED",
+        refund: { state: "PENDING", amountMinor: 100000 },
+      },
+    ]);
+  });
+  mock.method(EventPayout, "find", () =>
+    query([
+      { _id: "ep-keep", event: oid, occurrence: 0, currency: "NGN", amountMinor: 200000 },
+      { _id: "ep-zero", event: oid2, occurrence: 0, currency: "NGN", amountMinor: 100000 },
+    ]),
+  );
+  mock.method(Event, "findById", () => query({ status: "CANCELLED" }));
+  mock.method(EventPayout, "updateOne", async (filter, update) => {
+    holdingCalls.push({ id: filter._id, set: update.$set });
+    return { modifiedCount: 1 };
+  });
+
+  const syncRes = await syncHoldingEventPayouts();
+  assert.equal(syncRes.promoted, 1);
+  assert.deepEqual(holdingCalls, [
+    {
+      id: "ep-keep",
+      set: {
+        status: "READY",
+        amountMinor: 100000,
+        grossMinor: 115000,
+        platformFeeMinor: 15000,
+        bookingCount: 1,
+        bookingIds: ["b-keep"],
+      },
+    },
+    {
+      id: "ep-zero",
+      set: {
+        status: "CANCELLED",
+        lastError: "Event is cancelled with no retained escrow",
+      },
+    },
+  ]);
+
+  // 2) processEventPayout: clamps and transfers retained escrow when event is CANCELLED
+  mock.restoreAll();
+  const payoutKeep = {
+    _id: "ep-proc-keep",
+    event: oid,
+    occurrence: 0,
+    currency: "NGN",
+    status: "READY",
+    reference: `evpay-${oid}-0`,
+    amountMinor: 200000,
+    recipientCode: "RCP_TEST",
+    destination: { accountName: "Host", accountNumber: "0123456789", bankCode: "057" },
+  };
+  const procWrites = [];
+  let transferArgs = null;
+  mock.method(EventPayout, "findOneAndUpdate", () => query(payoutKeep));
+  mock.method(EventPayout, "updateOne", async (filter, update) => {
+    procWrites.push(update.$set);
+    return { matchedCount: 1, modifiedCount: 1 };
+  });
+  mock.method(Event, "findById", () => query({ status: "CANCELLED" }));
+  mock.method(EventBooking, "find", () =>
+    query([
+      {
+        _id: "b-keep",
+        occurrence: 0,
+        currency: "NGN",
+        totalAmount: 115000,
+        platformFeeAmount: 15000,
+        organiserPayoutAmount: 100000,
+        paymentStatus: "COMPLETED",
+      },
+    ]),
+  );
+  mock.method(Adapter.prototype, "transferToOrganiser", async (args) => {
+    transferArgs = args;
+    return { status: "success" };
+  });
+
+  await processEventPayout("ep-proc-keep");
+  assert.equal(transferArgs.amount, 100000);
+  assert.ok(procWrites.some((w) => w.amountMinor === 100000 && w.bookingCount === 1));
+  assert.ok(procWrites.some((w) => w.status === "SUCCESS"));
+
+  // 3) processEventPayout: aborts to CANCELLED when retained net is zero
+  mock.restoreAll();
+  const payoutZero = {
+    _id: "ep-proc-zero",
+    event: oid2,
+    occurrence: 0,
+    currency: "NGN",
+    status: "READY",
+    reference: `evpay-${oid2}-0`,
+    amountMinor: 100000,
+    recipientCode: "RCP_TEST",
+    destination: { accountName: "Host", accountNumber: "0123456789", bankCode: "057" },
+  };
+  const zeroWrites = [];
+  mock.method(EventPayout, "findOneAndUpdate", () => query(payoutZero));
+  mock.method(EventPayout, "updateOne", async (filter, update) => {
+    zeroWrites.push(update.$set);
+    return { matchedCount: 1, modifiedCount: 1 };
+  });
+  mock.method(Event, "findById", () => query({ status: "CANCELLED" }));
+  mock.method(EventBooking, "find", () =>
+    query([
+      {
+        _id: "b-only-ref",
+        occurrence: 0,
+        currency: "NGN",
+        totalAmount: 115000,
+        platformFeeAmount: 15000,
+        organiserPayoutAmount: 100000,
+        paymentStatus: "COMPLETED",
+        refund: { state: "PENDING", amountMinor: 100000 },
+      },
+    ]),
+  );
+  const transferSpy = mock.method(Adapter.prototype, "transferToOrganiser", async () => {
+    assert.fail("must not transfer when retained escrow is zero");
+  });
+
+  await processEventPayout("ep-proc-zero");
+  assert.equal(transferSpy.mock.callCount(), 0);
+  assert.ok(
+    zeroWrites.some((w) => w.status === "CANCELLED" && /aborted/i.test(w.lastError || "")),
+  );
+});
+
+test("paymentExceptions.list excludes active Paystack escrow refunds and surfaces net refund amount for NEEDS_ATTENTION", async () => {
+  const paymentExceptions = require("../controllers/management/paymentExceptions.controller");
+  const VenueRescheduleCheckout = require("../models/client/venueRescheduleCheckout.schema");
+
+  let capturedEventFilter = null;
+  mock.method(EventBooking, "find", (filter) => {
+    capturedEventFilter = filter;
+    return query([
+      {
+        _id: oid,
+        paymentReference: "MNB_ORD_NEEDS_ATTN",
+        totalAmount: 115000,
+        currency: "NGN",
+        refund: { state: "NEEDS_ATTENTION", amountMinor: 100000, lastError: "Reconcile" },
+        createdAt: new Date("2026-12-27T09:00:00.000Z"),
+      },
+    ]);
+  });
+  mock.method(EventBooking, "countDocuments", async () => 1);
+  mock.method(EventBooking, "findOne", () => query({ createdAt: new Date("2026-12-27T09:00:00.000Z") }));
+  mock.method(VenueBooking, "find", () => query([]));
+  mock.method(VenueBooking, "countDocuments", async () => 0);
+  mock.method(VenueBooking, "findOne", () => query(null));
+  mock.method(VenueRescheduleCheckout, "find", () => query([]));
+  mock.method(VenueRescheduleCheckout, "countDocuments", async () => 0);
+  mock.method(VenueRescheduleCheckout, "findOne", () => query(null));
+
+  const res = {
+    code: 200,
+    status(c) { this.code = c; return this; },
+    json(b) { this.body = b; return this; },
+  };
+  await paymentExceptions.list(
+    { query: { page: "1" }, managementStaff: { roles: ["finance_admin"] } },
+    res,
+  );
+
+  assert.equal(res.code, 200);
+  assert.deepEqual(capturedEventFilter["refund.state"], {
+    $nin: ["PENDING_APPROVAL", "QUEUED", "SUBMITTING", "PENDING", "PROCESSED"],
+  });
+  assert.equal(res.body.data.items.length, 1);
+  assert.equal(res.body.data.items[0].totalAmount, 100000);
+  assert.equal(res.body.data.items[0].paidAmount, 115000);
+});
+
+test("getEventPayoutDetail and getEventRefundBatchDetail cross-link payout, batch, and scanned tickets", async () => {
+  const eventPayoutsController = require("../controllers/management/eventPayouts.controller");
+  const escrowRefundBatchesController = require("../controllers/management/escrowRefundBatches.controller");
+
+  const payoutDoc = {
+    _id: oid,
+    event: { _id: oid2, title: "Cancelled Gala", status: "CANCELLED", occurrence: 0 },
+    occurrence: 0,
+    organiser: { _id: "org-1", firstName: "Ali", surname: "Host", email: "ali@example.test" },
+    currency: "NGN",
+    amountMinor: 100000,
+    grossMinor: 115000,
+    platformFeeMinor: 15000,
+    bookingCount: 1,
+    bookingIds: ["b-scan"],
+    status: "FROZEN",
+    freezeReason: "Event cancelled after ticket check-in; management review required before releasing retained escrow.",
+  };
+  const batchDoc = {
+    _id: "batch-1",
+    eventId: { _id: oid2, title: "Cancelled Gala", status: "CANCELLED", occurrence: 0 },
+    occurrence: 0,
+    status: "PROCESSING",
+    currency: "NGN",
+    totalBookings: 1,
+    totalTickets: 1,
+    totalRefundMinor: 100000,
+    processedCount: 0,
+    needsAttentionCount: 0,
+  };
+
+  mock.method(EventPayout, "findById", () => query(payoutDoc));
+  mock.method(EventRefund, "find", () => query([]));
+  mock.method(EventCenterRefund, "find", () => query([]));
+  mock.method(EventBooking, "find", () =>
+    query([
+      {
+        _id: "b-scan",
+        paymentReference: "MNB_SCAN_1",
+        totalAmount: 115000,
+        platformFeeAmount: 15000,
+        organiserPayoutAmount: 100000,
+        currency: "NGN",
+        status: "ACTIVE",
+        paymentStatus: "COMPLETED",
+      },
+    ]),
+  );
+  mock.method(UserEventTicket, "find", () =>
+    query([
+      { bookingId: "b-scan", status: "REDEEMED", ticketName: "VIP", ticketNumber: "T1" },
+    ]),
+  );
+  mock.method(EventRefundBatch, "findOne", () => query(batchDoc));
+
+  const res1 = {
+    code: 200,
+    status(c) { this.code = c; return this; },
+    json(b) { this.body = b; return this; },
+  };
+  await eventPayoutsController.getEventPayoutDetail(
+    { params: { id: oid }, managementStaff: { roles: ["finance_admin"] } },
+    res1,
+  );
+  assert.equal(res1.code, 200);
+  assert.equal(res1.body.data.relatedRefundBatch._id, "batch-1");
+  assert.equal(res1.body.data.includedBookings[0].ticketCounts.redeemed, 1);
+
+  mock.restoreAll();
+  mock.method(EventRefundBatch, "findById", () => query(batchDoc));
+  mock.method(EventBooking, "find", () =>
+    query([
+      {
+        _id: "b-ref",
+        paymentReference: "MNB_REF_1",
+        totalAmount: 115000,
+        platformFeeAmount: 15000,
+        currency: "NGN",
+        refund: { state: "PENDING", amountMinor: 100000 },
+      },
+    ]),
+  );
+  mock.method(EventPayout, "findOne", () => query(payoutDoc));
+  mock.method(UserEventTicket, "find", () =>
+    query([
+      { bookingId: "b-scan", status: "REDEEMED" },
+      { bookingId: "b-ref", status: "CANCELLED" },
+    ]),
+  );
+
+  const res2 = {
+    code: 200,
+    status(c) { this.code = c; return this; },
+    json(b) { this.body = b; return this; },
+  };
+  await escrowRefundBatchesController.getEventRefundBatchDetail(
+    { params: { id: oid } },
+    res2,
+  );
+  assert.equal(res2.code, 200);
+  assert.equal(res2.body.data.relatedPayout._id, oid);
+  assert.equal(res2.body.data.eventTicketSummary.redeemedTickets, 1);
+  assert.equal(res2.body.data.eventTicketSummary.unscannedCancelledTickets, 1);
+  assert.equal(res2.body.data.bookings[0].ticketCounts.refunded, 1);
+});
+
+test("stageEscrowEventRefunds routes non-transferred tickets to Paystack and transferred tickets to holder bank details", async () => {
+  const eventDoc = { _id: oid, createdBy: "host", occurrence: 0 };
+  const mixedBooking = {
+    _id: "b-mixed-xfer",
+    buyer: "orig-buyer",
+    paymentStatus: "COMPLETED",
+    settlementModel: "ESCROW",
+    totalAmount: 230000,
+    platformFeeAmount: 30000,
+    organiserPayoutAmount: 200000,
+    currency: "NGN",
+    items: [{ ticketId: "t-tier", quantity: 2, pricePerUnit: 100000 }],
+    async save() { return this; },
+  };
+  const keptTicket = {
+    _id: "507f1f77bcf86cd799439021",
+    bookingId: "b-mixed-xfer",
+    ticketTypeId: "t-tier",
+    owner: "orig-buyer",
+    status: "UNREDEEMED",
+    occurrence: 0,
+    transferHistory: [],
+  };
+  const transferredTicket = {
+    _id: "507f1f77bcf86cd799439022",
+    bookingId: "b-mixed-xfer",
+    ticketTypeId: "t-tier",
+    owner: "new-holder",
+    status: "UNREDEEMED",
+    occurrence: 0,
+    transferHistory: [{ fromUser: "orig-buyer", toUser: "new-holder" }],
+  };
+
+  mock.method(EventPayout, "find", () => query([]));
+  mock.method(EventRefundBatch, "findOne", () => query(null));
+  let createdBatch;
+  mock.method(EventRefundBatch, "create", async (docs) => {
+    createdBatch = { ...docs[0], _id: "batch-mixed" };
+    return [createdBatch];
+  });
+  const ticketUpdates = [];
+  mock.method(UserEventTicket, "updateOne", async (filter, update) => {
+    ticketUpdates.push({ filter, update });
+    return { modifiedCount: 1 };
+  });
+
+  const result = await stageEscrowEventRefunds({
+    event: eventDoc,
+    bookings: [mixedBooking],
+    tickets: [keptTicket, transferredTicket],
+    session: { s: true },
+  });
+
+  assert.equal(result.stagedBookings.length, 1);
+  assert.equal(createdBatch.status, "PENDING_APPROVAL");
+  assert.equal(createdBatch.totalBookings, 1);
+  assert.equal(createdBatch.totalTickets, 1);
+  assert.equal(createdBatch.totalRefundMinor, 100000);
+  assert.equal(createdBatch.transferredTicketsCount, 1);
+  assert.equal(createdBatch.transferredRefundMinor, 100000);
+  assert.equal(mixedBooking.refund.state, "PENDING_APPROVAL");
+  assert.equal(mixedBooking.refund.amountMinor, 100000);
+  assert.equal(ticketUpdates.length, 1);
+  assert.equal(ticketUpdates[0].filter._id, "507f1f77bcf86cd799439022");
+  assert.equal(ticketUpdates[0].update.$set.escrowRefund.required, true);
+  assert.equal(ticketUpdates[0].update.$set.escrowRefund.amountMinor, 100000);
+  assert.equal(ticketUpdates[0].update.$set.escrowRefund.originalBuyer, "orig-buyer");
+  assert.equal(
+    ticketUpdates[0].update.$set.escrowRefund.status,
+    "AWAITING_HOLDER_BANK_DETAILS",
+  );
+});
+
+test("transferred-only escrow booking skips Paystack reversal, collects holder bank details, and completes batch after settlement", async () => {
+  const userEventTicketController = require("../controllers/client/userEventTicket.controller");
+  const escrowRefundBatchesController = require("../controllers/management/escrowRefundBatches.controller");
+  const settlementReceipt = require("../services/management/settlementReceipt.service");
+
+  const eventDoc = { _id: oid, createdBy: "host", occurrence: 0 };
+  const booking = {
+    _id: "b-xfer-only",
+    buyer: "orig-buyer",
+    paymentStatus: "COMPLETED",
+    settlementModel: "ESCROW",
+    totalAmount: 115000,
+    platformFeeAmount: 15000,
+    organiserPayoutAmount: 100000,
+    currency: "NGN",
+    items: [{ ticketId: "t-tier", quantity: 1, pricePerUnit: 100000 }],
+    async save() { return this; },
+  };
+  const ticketDoc = {
+    _id: oid2,
+    eventId: oid,
+    bookingId: "b-xfer-only",
+    ticketTypeId: "t-tier",
+    ticketNumber: "MNB-XFER-1",
+    owner: "new-holder",
+    status: "UNREDEEMED",
+    occurrence: 0,
+    transferHistory: [{ fromUser: "orig-buyer", toUser: "new-holder" }],
+    escrowRefund: {},
+    async save() { return this; },
+  };
+
+  mock.method(EventPayout, "find", () => query([]));
+  mock.method(EventRefundBatch, "findOne", () => query(null));
+  let createdBatch;
+  mock.method(EventRefundBatch, "create", async (docs) => {
+    createdBatch = { ...docs[0], _id: "batch-xfer-only" };
+    return [createdBatch];
+  });
+  mock.method(UserEventTicket, "updateOne", async (_f, u) => {
+    ticketDoc.escrowRefund = u.$set.escrowRefund;
+    return { modifiedCount: 1 };
+  });
+
+  await stageEscrowEventRefunds({
+    event: eventDoc,
+    bookings: [booking],
+    tickets: [ticketDoc],
+    session: { s: true },
+  });
+
+  assert.equal(booking.status, "CANCELLED");
+  assert.equal(booking.paymentResolutionRequired, false);
+  assert.equal(booking.refund, undefined);
+  assert.equal(createdBatch.status, "PROCESSING");
+  assert.equal(createdBatch.totalBookings, 0);
+  assert.equal(createdBatch.transferredTicketsCount, 1);
+
+  // Holder submits bank details
+  mock.method(UserEventTicket, "findOne", () => query(ticketDoc));
+  mock.method(Adapter.prototype, "resolveBankAccount", async () => ({
+    account_name: "New Holder",
+    account_number: "0123456789",
+  }));
+  const bankRes = {
+    code: 200,
+    status(c) { this.code = c; return this; },
+    json(b) { this.body = b; return this; },
+  };
+  await userEventTicketController.submitTransferredEscrowBankDetails(
+    {
+      params: { id: oid2 },
+      user: { id: "new-holder" },
+      body: { bankCode: "057", bankName: "Zenith Bank", accountNumber: "0123456789" },
+    },
+    bankRes,
+  );
+  assert.equal(bankRes.code, 200);
+  assert.equal(ticketDoc.escrowRefund.status, "PENDING_MANAGEMENT_TRANSFER");
+  assert.equal(ticketDoc.escrowRefund.bankDetails.accountName, "New Holder");
+
+  // Management settles transferred ticket refund with receipt
+  const cloudinary = require("../utils/cloudinary");
+  mock.method(UserEventTicket, "findById", () => query(ticketDoc));
+  mock.method(cloudinary, "config", () => ({
+    cloud_name: "test-cloud",
+    api_key: "test-key",
+    api_secret: "test-secret",
+  }));
+  mock.method(cloudinary.uploader, "upload", async () => ({
+    public_id: "management-receipts/escrow-transferred-tickets/test",
+    format: "png",
+  }));
+  mock.method(settlementReceipt, "uploadManagementReceipt", async () => ({
+    publicId: "management-receipts/escrow-transferred-tickets/test",
+    format: "png",
+    uploadedAt: new Date(),
+  }));
+  mock.method(require("../models/client/notificationOutbox.schema"), "bulkWrite", async () => ({ upsertedCount: 1 }));
+  mock.method(require("../models/management/adminAuditLog.schema"), "create", async () => ({}));
+  mock.method(EventBooking, "find", () => query([]));
+  mock.method(UserEventTicket, "find", () => query([{ escrowRefund: { status: "SETTLED" } }]));
+  let batchUpdate;
+  mock.method(EventRefundBatch, "updateOne", async (_f, u) => {
+    batchUpdate = u.$set;
+    return { modifiedCount: 1 };
+  });
+
+  const settleRes = {
+    code: 200,
+    status(c) { this.code = c; return this; },
+    json(b) { this.body = b; return this; },
+  };
+  await escrowRefundBatchesController.settleTransferredEscrowTicketRefund(
+    {
+      params: { ticketId: oid2 },
+      managementStaff: { _id: "staff-1" },
+      user: { id: "staff-1" },
+      body: {
+        settlementReference: "NIP-XFER-9999",
+        notes: "Paid holder",
+        receiptBase64: "data:image/png;base64,iVBORw0KGgo=",
+      },
+    },
+    settleRes,
+  );
+  assert.equal(settleRes.code, 200);
+  assert.equal(ticketDoc.escrowRefund.status, "SETTLED");
+  assert.equal(batchUpdate.transferredSettledCount, 1);
+  assert.equal(batchUpdate.status, "COMPLETED");
+});
+
+test("transferred escrow ticket Paystack transfer supports OTP initiate + finalize flow", async () => {
+  const escrowRefundBatchesController = require("../controllers/management/escrowRefundBatches.controller");
+  const oid2 = new mongoose.Types.ObjectId().toString();
+  const batchId = new mongoose.Types.ObjectId().toString();
+  const ticketDoc = {
+    _id: oid2,
+    ticketNumber: "EVT-XFER-OTP-1",
+    eventId: new mongoose.Types.ObjectId().toString(),
+    owner: "holder-otp-1",
+    escrowRefund: {
+      required: true,
+      batchId,
+      amountMinor: 10000,
+      currency: "NGN",
+      status: "PENDING_MANAGEMENT_TRANSFER",
+      bankDetails: {
+        bankName: "GTBank",
+        bankCode: "058",
+        accountName: "Holder One",
+        accountNumber: "0123456789",
+      },
+      paystackTransfer: {},
+    },
+    save: async () => ticketDoc,
+  };
+
+  mock.method(UserEventTicket, "findById", () => query(ticketDoc));
+  mock.method(Adapter.prototype, "createTransferRecipient", async () => ({
+    recipient_code: "RCP_otp_test_1",
+  }));
+  mock.method(Adapter.prototype, "transferToOrganiser", async ({ amount, recipient, reference }) => {
+    assert.equal(amount, 10000);
+    assert.equal(recipient, "RCP_otp_test_1");
+    assert.match(reference, /^evtxref-[a-f0-9]{24}$/);
+    return { status: "otp", transfer_code: "TRF_otp_test_1", reference };
+  });
+  mock.method(Adapter.prototype, "finalizeTransfer", async ({ transferCode, otp }) => {
+    assert.equal(transferCode, "TRF_otp_test_1");
+    assert.equal(otp, "123456");
+    return { status: "success", transfer_code: "TRF_otp_test_1" };
+  });
+  mock.method(require("../models/client/notificationOutbox.schema"), "bulkWrite", async () => ({ upsertedCount: 1 }));
+  mock.method(require("../models/management/adminAuditLog.schema"), "create", async () => ({}));
+  mock.method(EventBooking, "find", () => query([]));
+  mock.method(UserEventTicket, "find", () => query([{ escrowRefund: { status: "SETTLED" } }]));
+  let batchUpdate;
+  mock.method(EventRefundBatch, "updateOne", async (_f, u) => {
+    batchUpdate = u.$set;
+    return { modifiedCount: 1 };
+  });
+
+  const makeRes = () => ({
+    code: 200,
+    status(c) { this.code = c; return this; },
+    json(b) { this.body = b; return this; },
+  });
+
+  const initRes = makeRes();
+  await escrowRefundBatchesController.initiateTransferredEscrowPaystackTransfer(
+    { params: { ticketId: oid2 }, managementStaff: { _id: "staff-1" }, user: { id: "staff-1" } },
+    initRes,
+  );
+  assert.equal(initRes.code, 200);
+  assert.equal(initRes.body.data.requiresOtp, true);
+  assert.equal(ticketDoc.escrowRefund.status, "TRANSFER_OTP_REQUIRED");
+  assert.equal(ticketDoc.escrowRefund.paystackTransfer.transferCode, "TRF_otp_test_1");
+
+  const finalRes = makeRes();
+  await escrowRefundBatchesController.finalizeTransferredEscrowPaystackTransferOtp(
+    {
+      params: { ticketId: oid2 },
+      managementStaff: { _id: "staff-1" },
+      user: { id: "staff-1" },
+      body: { otp: "123456" },
+    },
+    finalRes,
+  );
+  assert.equal(finalRes.code, 200);
+  assert.equal(ticketDoc.escrowRefund.status, "SETTLED");
+  assert.equal(ticketDoc.escrowRefund.settlementReference, `evtxref-${oid2.toLowerCase()}`);
+  assert.equal(batchUpdate.transferredSettledCount, 1);
+  assert.equal(batchUpdate.status, "COMPLETED");
+});
+
+test("transfer.success webhook settles TRANSFER_PENDING transferred escrow ticket", async () => {
+  const oid2 = new mongoose.Types.ObjectId().toString();
+  const batchId = new mongoose.Types.ObjectId().toString();
+  const ref = `evtxref-${oid2.toLowerCase()}`;
+  const ticketDoc = {
+    _id: oid2,
+    ticketNumber: "EVT-XFER-WH-1",
+    eventId: new mongoose.Types.ObjectId().toString(),
+    owner: "holder-wh-1",
+    escrowRefund: {
+      required: true,
+      batchId,
+      amountMinor: 10000,
+      currency: "NGN",
+      status: "TRANSFER_PENDING",
+      paystackTransfer: { reference: ref, status: "pending" },
+    },
+    save: async () => ticketDoc,
+  };
+
+  const VenuePayout = require("../models/client/venuePayout.schema");
+  const EventPayout = require("../models/client/eventPayout.schema");
+  mock.method(VenuePayout, "updateOne", async () => ({ matchedCount: 0 }));
+  mock.method(EventPayout, "updateOne", async () => ({ matchedCount: 0 }));
+  mock.method(UserEventTicket, "findOne", () => query(ticketDoc));
+  mock.method(require("../models/client/notificationOutbox.schema"), "bulkWrite", async () => ({ upsertedCount: 1 }));
+  mock.method(EventBooking, "find", () => query([]));
+  mock.method(UserEventTicket, "find", () => query([{ escrowRefund: { status: "SETTLED" } }]));
+  let batchUpdate;
+  mock.method(EventRefundBatch, "updateOne", async (_f, u) => {
+    batchUpdate = u.$set;
+    return { modifiedCount: 1 };
+  });
+  mock.method(Adapter.prototype, "validateWebhookSignature", () => true);
+
+  const webhookController = require("../controllers/client/paymentWebhook.controller");
+  const res = {
+    code: 200,
+    status(c) { this.code = c; return this; },
+    send(b) { this.body = b; return this; },
+  };
+  await webhookController.handlePaymentWebhook(
+    {
+      rawBody: Buffer.from("{}"),
+      headers: { "x-paystack-signature": "sig" },
+      body: { event: "transfer.success", data: { reference: ref, status: "success" } },
+    },
+    res,
+  );
+  assert.equal(res.code, 200);
+  assert.equal(ticketDoc.escrowRefund.status, "SETTLED");
+  assert.equal(ticketDoc.escrowRefund.settlementReference, ref);
+  assert.equal(batchUpdate.status, "COMPLETED");
+});
+
+test("syncHoldingEventPayouts re-opens legacy auto-CANCELLED payout into FROZEN when retained escrow remains, but respects management cancellations", async () => {
+  const eventAutoId = new mongoose.Types.ObjectId().toString();
+  const eventAdminId = new mongoose.Types.ObjectId().toString();
+  const booking1 = {
+    _id: new mongoose.Types.ObjectId().toString(),
+    eventId: eventAutoId,
+    occurrence: 0,
+    currency: "NGN",
+    totalAmount: 115000,
+    platformFeeAmount: 15000,
+    organiserPayoutAmount: 100000,
+    payoutDestination: {
+      bankName: "GTBank",
+      bankCode: "058",
+      accountName: "Host One",
+      accountNumber: "0123456789",
+    },
+  };
+  const booking2 = {
+    _id: new mongoose.Types.ObjectId().toString(),
+    eventId: eventAdminId,
+    occurrence: 0,
+    currency: "NGN",
+    totalAmount: 115000,
+    platformFeeAmount: 15000,
+    organiserPayoutAmount: 100000,
+    payoutDestination: {
+      bankName: "GTBank",
+      bankCode: "058",
+      accountName: "Host Two",
+      accountNumber: "0987654321",
+    },
+  };
+
+  mock.method(EventSettings, "getSingleton", async () => ({
+    escrow: { releaseDelayHours: 24 },
+  }));
+  mock.method(EventBooking, "find", () => query([booking1, booking2]));
+  mock.method(Event, "findById", (id) =>
+    query({
+      _id: id,
+      createdBy: "org-1",
+      status: "CANCELLED",
+      occurrence: 0,
+      schedule: { start: new Date(Date.now() - 86400000), end: new Date(Date.now() - 3600000) },
+    }),
+  );
+  mock.method(EventPayout, "findOne", ({ event }) => {
+    if (String(event) === eventAutoId) {
+      return query({
+        _id: "ep-auto",
+        reference: `evpay-${eventAutoId}-0`,
+        status: "CANCELLED",
+        lastError: "",
+      });
+    }
+    return query({
+      _id: "ep-admin",
+      reference: `evpay-${eventAdminId}-0`,
+      status: "CANCELLED",
+      lastError: "Cancelled by management: duplicate payout",
+    });
+  });
+  const updates = [];
+  mock.method(EventPayout, "updateOne", async (filter, update) => {
+    updates.push({ filter, update });
+    return { modifiedCount: 1 };
+  });
+  mock.method(EventPayout, "find", () => query([]));
+
+  const res = await syncHoldingEventPayouts();
+  assert.equal(res.synced, 1);
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].filter._id, "ep-auto");
+  assert.equal(updates[0].update.$set.status, "FROZEN");
+  assert.equal(updates[0].update.$set.amountMinor, 100000);
+});
+
+test("initiateEventPayoutTransfer (OTP) + finalizeEventPayoutTransfer settles EventPayout to SUCCESS", async () => {
+  const payoutId = new mongoose.Types.ObjectId().toString();
+  const eventId = new mongoose.Types.ObjectId().toString();
+  const payoutDoc = {
+    _id: payoutId,
+    event: eventId,
+    occurrence: 0,
+    organiser: new mongoose.Types.ObjectId().toString(),
+    reference: `evpay-${eventId}-0`,
+    amountMinor: 100000,
+    grossMinor: 115000,
+    platformFeeMinor: 15000,
+    bookingCount: 1,
+    bookingIds: [],
+    currency: "NGN",
+    destination: {
+      bankName: "GTBank",
+      bankCode: "058",
+      accountName: "Host One",
+      accountNumber: "0123456789",
+    },
+    status: "READY",
+    attemptHistory: [],
+    save: async () => payoutDoc,
+  };
+
+  mock.method(EventPayout, "findById", () => query(payoutDoc));
+  mock.method(Event, "findById", () => query({ _id: eventId, status: "PUBLISHED" }));
+
+  const mockGateway = {
+    createTransferRecipient: async () => ({ recipient_code: "RCP_evp_1" }),
+    transferToOrganiser: async ({ amount, recipient, reference }) => {
+      assert.equal(amount, 100000);
+      assert.equal(recipient, "RCP_evp_1");
+      assert.match(reference, /^evpay_[a-f0-9]{12}_[a-z0-9]+$/);
+      return { status: "otp", transfer_code: "TRF_evp_otp_1", reference };
+    },
+    finalizeTransfer: async ({ transferCode, otp }) => {
+      assert.equal(transferCode, "TRF_evp_otp_1");
+      assert.equal(otp, "654321");
+      return { status: "success", transfer_code: "TRF_evp_otp_1" };
+    },
+  };
+
+  const init = await initiateEventPayoutTransfer(payoutId, {
+    actorId: "staff-1",
+    gateway: mockGateway,
+  });
+  assert.equal(init.requiresOtp, true);
+  assert.equal(payoutDoc.status, "PENDING");
+  assert.equal(payoutDoc.providerStatus, "otp");
+  assert.equal(payoutDoc.providerTransferCode, "TRF_evp_otp_1");
+
+  await finalizeEventPayoutTransfer(payoutId, {
+    otp: "654321",
+    actorId: "staff-1",
+    gateway: mockGateway,
+  });
+  assert.equal(payoutDoc.status, "SUCCESS");
+  assert.equal(payoutDoc.settlementReference, payoutDoc.reference);
+  assert.ok(payoutDoc.settledAt instanceof Date);
 });

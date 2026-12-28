@@ -8,6 +8,7 @@ function response(booking, pending = false) {
     checkoutPending: pending, ...(pending ? {} : { access_code: booking.checkoutAccessCode, authorization_url: booking.checkoutUrl }),
     pricing: { subtotalAmount: booking.subtotalPrice?.amount, totalAmount: booking.totalPrice.amount,
       platformFeeAmount: booking.platformFeeAmount, buyerFeeAmount: booking.buyerFeeAmount,
+      gatewayFeeAmount: booking.buyerGatewayFeeAmount || 0,
       organiserFeeAmount: booking.organiserFeeAmount, organiserPayoutAmount: booking.organiserPayoutAmount,
       percentage: booking.feePercentage, mode: booking.feeMode },
   } };
@@ -91,6 +92,14 @@ async function resumeVenueCheckout(id, gateway, Booking = require("../models/cli
       { $set: { checkoutAccessCode: payment.access_code, checkoutUrl: payment.authorization_url } }, { new: true }).select("+checkoutAccessCode +checkoutUrl");
     return saved ? response(saved) : response(booking, true);
   } catch (error) {
+    console.error("[VENUE CHECKOUT INIT ERROR]", {
+      reference: booking.paymentReference,
+      settlementModel: booking.settlementModel,
+      status: error.response?.status,
+      code: error.code,
+      data: error.response?.data,
+      message: error.message,
+    });
     // Preserve the reference even if the gateway or persistence response was lost.
     return response(booking, true);
   } finally {

@@ -75,6 +75,14 @@ async function respond(bookingId, res) {
     return result(payment);
   } catch (error) {
     if (error.statusCode) throw error;
+    console.error("[EVENT CHECKOUT INIT ERROR]", {
+      reference: booking.paymentReference,
+      settlementModel: booking.settlementModel,
+      status: error.response?.status,
+      code: error.code,
+      data: error.response?.data,
+      message: error.message,
+    });
     // Recover a payment completed during a lost initialization response using the original reference.
     try {
       const transaction = await require("./payment").getPaymentGateway().verifyPayment(booking.paymentReference);
@@ -84,6 +92,13 @@ async function respond(bookingId, res) {
       }
     } catch { /* Unknown provider state remains pending for reconciliation. */ }
     // A timed-out initialization is uncertain. Keep the same reference; never create another reservation.
+    const providerStatus = error.response?.status;
+    const providerMessage = typeof error.response?.data?.message === "string"
+      ? error.response.data.message.trim()
+      : "";
+    if (providerStatus >= 400 && providerStatus < 500 && providerMessage) {
+      throw fail(`Payment setup could not be confirmed: ${providerMessage}`, 502, { paymentReference: booking.paymentReference });
+    }
     throw fail("Payment setup could not be confirmed. Retry this order or check payment status.", 502, { paymentReference: booking.paymentReference });
   } finally {
     await Booking.updateOne({ _id: bookingId, initializationToken: token }, { $set: { initializationLockedUntil: new Date(0) } });

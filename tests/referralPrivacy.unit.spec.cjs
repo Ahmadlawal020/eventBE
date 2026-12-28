@@ -32,7 +32,13 @@ require.cache[policyPath] = {
   },
 };
 delete require.cache[servicePath];
-const { getReferralStats, requestReferralPayout } = require("../services/referral.service");
+const {
+  getReferralStats,
+  requestReferralPayout,
+  setupReferralPayoutMethod,
+  removeReferralPayoutMethod,
+} = require("../services/referral.service");
+const paymentService = require("../services/payment");
 
 afterEach(() => mock.restoreAll());
 
@@ -243,7 +249,7 @@ test("requestReferralPayout rejects with 409 when an open REQUESTED payout alrea
         surname: "Bello",
         email: "amina@example.com",
         isActive: true,
-        bankDetails: { bankName: "GTBank", bankCode: "058", accountName: "Amina Bello", accountNumber: "0123456789" },
+        referralBankDetails: { bankName: "GTBank", bankCode: "058", accountName: "Amina Bello", accountNumber: "0123456789" },
       }),
     }),
   }));
@@ -261,6 +267,8 @@ test("requestReferralPayout rejects with 409 when an open REQUESTED payout alrea
 test("settleOrRejectReferralPayout rejects SETTLE with 409 if requested amount exceeds live unpaid balance", async () => {
   const payoutId = new mongoose.Types.ObjectId().toString();
   const referrerId = new mongoose.Types.ObjectId();
+  const AdminAuditLog = require("../models/management/adminAuditLog.schema");
+  const Notification = require("../models/client/notification.schema");
   const { settleOrRejectReferralPayout } = require("../controllers/management/referrals.controller");
 
   mock.method(ReferralPayout, "findById", () => ({
@@ -299,4 +307,277 @@ test("settleOrRejectReferralPayout rejects SETTLE with 409 if requested amount e
   assert.equal(statusCode, 409);
   assert.equal(body.success, false);
   assert.match(body.message, /current unpaid balance/i);
+});
+
+test("organiser bankDetails never populate referral payoutMethod and cannot be used for referral payouts", async () => {
+  const userId = new mongoose.Types.ObjectId().toString();
+  const orgBank = {
+    bankName: "Access Bank",
+    bankCode: "044",
+    accountName: "Amina Events Ltd",
+    accountNumber: "0987654321",
+  };
+
+  mock.method(User, "findById", () => ({
+    _id: userId,
+    referralCode: "MNBREF999",
+    referredBy: null,
+    vendorAccountCode: "ACCT_org_123",
+    bankDetails: orgBank,
+    referralBankDetails: null,
+    select: () => ({
+      lean: async () => ({
+        _id: userId,
+        firstName: "Amina",
+        surname: "Bello",
+        email: "amina@example.com",
+        isActive: true,
+        vendorAccountCode: "ACCT_org_123",
+        bankDetails: orgBank,
+        referralBankDetails: null,
+      }),
+    }),
+  }));
+  mock.method(User, "findOneAndUpdate", () => ({
+    select: () => ({
+      lean: async () => ({ referralCode: "MNBREF999" }),
+    }),
+  }));
+  mock.method(User, "find", () => ({
+    select: () => ({ sort: () => ({ lean: async () => [] }) }),
+  }));
+  mock.method(ReferralEarning, "aggregate", async () => []);
+  mock.method(ReferralEarning, "find", () => {
+    const chain = {
+      populate: () => chain,
+      sort: () => ({ limit: () => ({ lean: async () => [] }) }),
+    };
+    return chain;
+  });
+  mock.method(ReferralPayout, "aggregate", async () => []);
+  mock.method(ReferralPayout, "find", () => ({
+    sort: () => ({ limit: () => ({ lean: async () => [] }) }),
+  }));
+
+  const stats = await getReferralStats(userId);
+  assert.equal(stats.payoutMethod, null);
+
+  await assert.rejects(
+    () => requestReferralPayout(userId, { amount: 500 }),
+    (err) => err.statusCode === 400 && /referral payout bank account/i.test(err.message),
+  );
+});
+
+test("setupReferralPayoutMethod and removeReferralPayoutMethod only touch referral fields", async () => {
+  const userId = new mongoose.Types.ObjectId().toString();
+  const financeCtrlPath = require.resolve("../controllers/client/financeDashboard.controller");
+  const financeCtrl = require(financeCtrlPath);
+  const originalCacheLookup = financeCtrl.getCachedResolvedBankAccount;
+  const updateCalls = [];
+
+  mock.method(paymentService, "getPaymentGateway", () => ({
+    resolveBankAccount: async (accountNumber, bankCode) => {
+      assert.equal(accountNumber, "0123456789");
+      assert.equal(bankCode, "058");
+      return { account_name: "Amina Bello", account_number: "0123456789" };
+    },
+  }));
+
+  mock.method(User, "findById", () => ({
+    select: (fields) => ({
+      lean: async () => {
+        if (fields.includes("+password")) {
+          return {
+            _id: userId,
+            authProvider: "google",
+            password: null,
+            referralBankDetails: {
+              bankName: "GTBank",
+              bankCode: "058",
+              accountName: "Amina Bello",
+              accountNumber: "0123456789",
+            },
+          };
+        }
+        return {
+          _id: userId,
+          firstName: "Amina",
+          surname: "Bello",
+          vendorAccountCode: "ACCT_org_123",
+          bankDetails: { bankName: "Access", bankCode: "044", accountNumber: "0987654321" },
+          referralBankDetails: null,
+        };
+      },
+    }),
+  }));
+
+  mock.method(User, "findByIdAndUpdate", async (_id, update) => {
+    updateCalls.push(update);
+    return {};
+  });
+  mock.method(ReferralPayout, "exists", async () => null);
+
+  assert.equal(typeof originalCacheLookup, "function");
+
+  const setupRes = await setupReferralPayoutMethod(userId, {
+    bankCode: "058",
+    bankName: "GTBank",
+    accountNumber: "0123456789",
+  });
+  assert.equal(setupRes.data.accountNumber, "0123456789");
+  assert.deepEqual(Object.keys(updateCalls[0].$set).sort(), [
+    "referralBankDetails",
+    "referralRecipientCode",
+  ]);
+  assert.equal("bankDetails" in updateCalls[0].$set, false);
+  assert.equal("vendorAccountCode" in updateCalls[0].$set, false);
+
+  await removeReferralPayoutMethod(userId, {});
+  assert.deepEqual(Object.keys(updateCalls[1].$unset).sort(), [
+    "referralBankDetails",
+    "referralRecipientCode",
+  ]);
+  assert.equal("bankDetails" in updateCalls[1].$unset, false);
+  assert.equal("vendorAccountCode" in updateCalls[1].$unset, false);
+});
+
+test("settleOrRejectReferralPayout initiates and finalizes Paystack transfer using referralBankDetails", async () => {
+  const payoutId = new mongoose.Types.ObjectId().toString();
+  const referrerId = new mongoose.Types.ObjectId();
+  const AdminAuditLog = require("../models/management/adminAuditLog.schema");
+  const Notification = require("../models/client/notification.schema");
+  const { settleOrRejectReferralPayout } = require("../controllers/management/referrals.controller");
+
+  const payoutDoc = {
+    _id: payoutId,
+    referrer: referrerId,
+    amount: 7500,
+    currency: "NGN",
+    status: "REQUESTED",
+    settlementMethod: "PAYSTACK_TRANSFER",
+    bankDetails: {
+      bankName: "GTBank",
+      bankCode: "058",
+      accountName: "Amina Bello",
+      accountNumber: "0123456789",
+    },
+    paystackTransfer: {},
+    save: async function () {
+      return this;
+    },
+    toObject: function () {
+      const { save, toObject, ...rest } = this;
+      void save;
+      void toObject;
+      return { ...rest };
+    },
+  };
+
+  let createdRecipientArgs = null;
+  let transferArgs = null;
+  let finalizeArgs = null;
+  const userUpdates = [];
+
+  mock.method(ReferralPayout, "findById", () => ({
+    select: async () => payoutDoc,
+  }));
+  mock.method(ReferralEarning, "aggregate", async () => [{ _id: null, total: 10000 }]);
+  mock.method(ReferralPayout, "aggregate", async () => [{ _id: null, total: 0 }]);
+  mock.method(User, "findById", () => ({
+    select: () => ({
+      lean: async () => ({
+        _id: referrerId,
+        firstName: "Amina",
+        surname: "Bello",
+        email: "amina@example.com",
+        referralBankDetails: payoutDoc.bankDetails,
+        referralRecipientCode: null,
+      }),
+    }),
+  }));
+  mock.method(User, "findByIdAndUpdate", async (_id, update) => {
+    userUpdates.push(update);
+    return {};
+  });
+  mock.method(AdminAuditLog, "create", async (payload) => payload);
+  mock.method(Notification, "create", async (payload) => payload);
+  mock.method(paymentService, "getPaymentGateway", () => ({
+    createTransferRecipient: async (args) => {
+      createdRecipientArgs = args;
+      return { recipient_code: "RCP_ref_123" };
+    },
+    transferToOrganiser: async (args) => {
+      transferArgs = args;
+      return { transfer_code: "TRF_ref_456", status: "otp" };
+    },
+    finalizeTransfer: async (args) => {
+      finalizeArgs = args;
+      return { transfer_code: "TRF_ref_456", status: "success", reference: transferArgs.reference };
+    },
+  }));
+
+  const makeRes = () => {
+    const out = { statusCode: 200, body: null };
+    out.res = {
+      status(code) {
+        out.statusCode = code;
+        return this;
+      },
+      json(payload) {
+        out.body = payload;
+        return this;
+      },
+    };
+    return out;
+  };
+
+  const staffCtx = {
+    _id: new mongoose.Types.ObjectId(),
+    firstName: "Finance",
+    surname: "Admin",
+    email: "finance@munasaba.test",
+    roles: ["finance_manager"],
+  };
+
+  const initOut = makeRes();
+  await settleOrRejectReferralPayout(
+    {
+      params: { payoutId },
+      body: { action: "INITIATE_TRANSFER" },
+      user: { id: String(staffCtx._id) },
+      managementStaff: staffCtx,
+    },
+    initOut.res,
+    () => {},
+  );
+
+  assert.equal(initOut.statusCode, 200);
+  assert.equal(initOut.body.requiresOtp, true);
+  assert.equal(initOut.body.transferCode, "TRF_ref_456");
+  assert.equal(createdRecipientArgs.accountNumber, "0123456789");
+  assert.equal(createdRecipientArgs.bankCode, "058");
+  assert.equal(transferArgs.amount, 750000);
+  assert.equal(transferArgs.recipient, "RCP_ref_123");
+  assert.match(transferArgs.reference, /^refpay_[a-z0-9_]+$/);
+  assert.equal(userUpdates[0].$set.referralRecipientCode, "RCP_ref_123");
+  assert.equal(payoutDoc.status, "REQUESTED");
+  assert.equal(payoutDoc.paystackTransfer.status, "otp");
+
+  const finalOut = makeRes();
+  await settleOrRejectReferralPayout(
+    {
+      params: { payoutId },
+      body: { action: "FINALIZE_TRANSFER", otp: "123456" },
+      user: { id: String(staffCtx._id) },
+      managementStaff: staffCtx,
+    },
+    finalOut.res,
+    () => {},
+  );
+
+  assert.equal(finalOut.statusCode, 200);
+  assert.deepEqual(finalizeArgs, { transferCode: "TRF_ref_456", otp: "123456" });
+  assert.equal(payoutDoc.status, "PAID");
+  assert.equal(payoutDoc.settlementMethod, "PAYSTACK_TRANSFER");
+  assert.equal(payoutDoc.settlementReference, transferArgs.reference);
 });

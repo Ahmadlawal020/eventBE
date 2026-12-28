@@ -40,6 +40,8 @@ const eventBookingSchema = new Schema(
     // Immutable checkout totals in the currency's smallest unit.
     subtotalAmount: { type: Number, min: 0 },
     platformFeeAmount: { type: Number, min: 0 },
+    gatewayFeeMinor: { type: Number, min: 0, default: 0 },
+    buyerGatewayFeeAmount: { type: Number, min: 0, default: 0 },
     buyerFeeAmount: { type: Number, min: 0 },
     organiserFeeAmount: { type: Number, min: 0 },
     organiserPayoutAmount: { type: Number, min: 0 },
@@ -66,6 +68,12 @@ const eventBookingSchema = new Schema(
       type: String,
       enum: ["CARD", "TRANSFER", "FREE", "PAYSTACK", "CASH", "POS"], // PAYSTACK kept for migration
       required: true,
+    },
+    paymentChannel: {
+      type: String,
+      trim: true,
+      lowercase: true,
+      default: null,
     },
     saleChannel: {
       type: String,

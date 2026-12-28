@@ -3,6 +3,8 @@ const router = express.Router();
 const {
   getMyTickets,
   getTicketDetails,
+  submitTransferredEscrowBankDetails,
+  getTransferredEscrowRefundReceipt,
   validateTicket,
   uncheckInTicket,
   verifyTicket,
@@ -15,6 +17,8 @@ router.use(verifyJWT);
 
 // User-facing
 router.get("/my-tickets", getMyTickets);
+router.post("/:id/escrow-refund-bank-details", submitTransferredEscrowBankDetails);
+router.get("/:id/escrow-refund-receipt", getTransferredEscrowRefundReceipt);
 router.get("/:id", getTicketDetails);
 
 // Entry control (organisers/staff)

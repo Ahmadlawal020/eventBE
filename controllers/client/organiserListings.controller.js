@@ -2,6 +2,7 @@ const Event = require("../../models/client/event.schema");
 const EventCenter = require("../../models/client/eventCenter.schema");
 const CoOrganiserInvitation = require("../../models/client/coOrganiserInvitation.schema");
 const { occurrenceEnded } = require("../../services/eventOccurrence.service");
+const { isListingMunasabaVerified } = require("../../services/munasabaVerification.service");
 
 /**
  * 📋 Get Aggregated Organiser Listings (My Events and My Event Centers)
@@ -48,6 +49,7 @@ const getOrganiserListings = async (req, res) => {
         coOrganisers: 1,
         staff: 1,
         performance: 1,
+        munasabaVerification: 1,
       })
       .sort({ createdAt: -1 });
 
@@ -74,6 +76,7 @@ const getOrganiserListings = async (req, res) => {
           images: obj.images || [],
           createdAt: obj.createdAt,
           type: "event",
+          isMunasabaVerified: isListingMunasabaVerified(obj, "event"),
           isCoOrganiser: obj.createdBy?.toString() !== userId,
           coOrganisers: obj.coOrganisers || [],
           staff: obj.staff || [],
@@ -98,6 +101,7 @@ const getOrganiserListings = async (req, res) => {
         coOrganisers: 1,
         staff: 1,
         performance: 1,
+        munasabaVerification: 1,
       })
       .sort({ createdAt: -1 });
 
@@ -120,6 +124,7 @@ const getOrganiserListings = async (req, res) => {
           images: obj.images || [],
           createdAt: obj.createdAt,
           type: "event-center",
+          isMunasabaVerified: isListingMunasabaVerified(obj, "event-center"),
           isCoOrganiser: obj.createdBy?.toString() !== userId,
           coOrganisers: obj.coOrganisers || [],
           staff: obj.staff || [],

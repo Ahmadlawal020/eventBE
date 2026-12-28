@@ -13,6 +13,11 @@ const {
 const { dispatchNotification } = require("../../services/notification");
 const { NOTIFICATION_TYPES } = require("../../constants/notificationTypes");
 const paymentExceptions = require("./paymentExceptions.controller");
+const {
+  initiateVenuePayoutTransfer,
+  finalizeVenuePayoutTransfer,
+  resendVenuePayoutTransferOtp,
+} = require("../../services/venuePayout.service");
 
 async function loadOrganiserOpenRefundDebt(organiserId) {
   if (!organiserId || !mongoose.isValidObjectId(organiserId)) {
@@ -100,6 +105,7 @@ function serializeVenuePayout(p, includeFullAccount = false) {
   }
   return {
     ...copy,
+    providerTransferCode: p.providerTransferCode || null,
     hasReceipt,
     destination: p.destination
       ? {
@@ -183,11 +189,30 @@ async function updateVenuePayout(req, res) {
     if (!mongoose.isValidObjectId(id)) {
       return res.status(400).json({ success: false, message: "Invalid payout ID" });
     }
-    if (!["RETRY", "MARK_SETTLED", "FREEZE", "UNFREEZE", "CANCEL"].includes(action)) {
+    if (
+      ![
+        "RETRY",
+        "MARK_SETTLED",
+        "FREEZE",
+        "UNFREEZE",
+        "CANCEL",
+        "INITIATE_TRANSFER",
+        "FINALIZE_TRANSFER",
+        "RESEND_OTP",
+      ].includes(action)
+    ) {
       return res.status(400).json({ success: false, message: "Invalid payout action" });
     }
     if (
-      (["MARK_SETTLED", "RETRY", "CANCEL"].includes(action) || req.body?.acknowledgeRefundDebt === true) &&
+      ([
+        "MARK_SETTLED",
+        "RETRY",
+        "CANCEL",
+        "INITIATE_TRANSFER",
+        "FINALIZE_TRANSFER",
+        "RESEND_OTP",
+      ].includes(action) ||
+        req.body?.acknowledgeRefundDebt === true) &&
       !paymentExceptions.allowedTreasury(req)
     ) {
       return res.status(403).json({
@@ -195,6 +220,7 @@ async function updateVenuePayout(req, res) {
         message: "Finance manager access required to settle, retry, cancel payouts, or override refund debt locks.",
       });
     }
+    const staffActor = req.managementStaff?._id || req.user.id;
     const payout = await Payout.findById(id).select("+receipt.publicId");
     if (!payout) {
       return res.status(404).json({ success: false, message: "Payout not found" });
@@ -205,7 +231,68 @@ async function updateVenuePayout(req, res) {
       providerStatus: payout.providerStatus,
     };
 
-    if (action === "RETRY") {
+    let extraResponse = {};
+    if (action === "INITIATE_TRANSFER") {
+      const refundDebt = await loadOrganiserOpenRefundDebt(payout.organiser);
+      if (
+        (refundDebt.totalOwedMajor > 0 || refundDebt.overdueOrDisputedCount > 0) &&
+        req.body?.acknowledgeRefundDebt !== true
+      ) {
+        return res.status(409).json({
+          success: false,
+          code: "ORGANISER_HAS_UNPAID_REFUNDS",
+          message:
+            "This organiser currently owes unpaid or disputed cancellation refunds to customers. Confirm override before transferring.",
+          data: { organiserRefundDebt: refundDebt },
+        });
+      }
+      const transferResult = await initiateVenuePayoutTransfer(id, {
+        actorId: staffActor,
+        notes,
+      });
+      extraResponse = {
+        requiresOtp: transferResult.requiresOtp,
+        transferCode: transferResult.transferCode,
+      };
+      if (transferResult.payout?.status === "SUCCESS") {
+        dispatchNotification({
+          recipient: payout.organiser,
+          type: NOTIFICATION_TYPES.SYSTEM,
+          title: "Venue payout transferred",
+          message: `Munasaba transferred ${payout.currency} ${(transferResult.payout.amountMinor / 100).toLocaleString()} to your bank account via Paystack (Ref: ${transferResult.payout.settlementReference}).`,
+          referenceId: payout._id,
+          referenceType: "VenuePayout",
+          data: {
+            screen: "Wallet",
+            mode: "organiser_revenue",
+            payoutId: String(payout._id),
+          },
+        }).catch((err) => console.error("[VENUE PAYOUT NOTIFY]", err?.message || err));
+      }
+    } else if (action === "FINALIZE_TRANSFER") {
+      const finalizeResult = await finalizeVenuePayoutTransfer(id, {
+        otp: req.body?.otp,
+        actorId: staffActor,
+      });
+      if (finalizeResult.payout?.status === "SUCCESS") {
+        dispatchNotification({
+          recipient: payout.organiser,
+          type: NOTIFICATION_TYPES.SYSTEM,
+          title: "Venue payout transferred",
+          message: `Munasaba transferred ${payout.currency} ${(finalizeResult.payout.amountMinor / 100).toLocaleString()} to your bank account via Paystack (Ref: ${finalizeResult.payout.settlementReference}).`,
+          referenceId: payout._id,
+          referenceType: "VenuePayout",
+          data: {
+            screen: "Wallet",
+            mode: "organiser_revenue",
+            payoutId: String(payout._id),
+          },
+        }).catch((err) => console.error("[VENUE PAYOUT NOTIFY]", err?.message || err));
+      }
+    } else if (action === "RESEND_OTP") {
+      const resendResult = await resendVenuePayoutTransferOtp(id);
+      return res.json({ success: true, data: resendResult });
+    } else if (action === "RETRY") {
       if (process.env.ENABLE_AUTO_PROVIDER_SETTLEMENTS !== "true") {
         return res.status(409).json({
           success: false,
@@ -402,7 +489,10 @@ async function updateVenuePayout(req, res) {
         acknowledgedRefundDebt: Boolean(req.body?.acknowledgeRefundDebt),
       },
     });
-    return res.json({ success: true, data: serializeVenuePayout(updated, true) });
+    return res.json({
+      success: true,
+      data: { ...serializeVenuePayout(updated, true), ...extraResponse },
+    });
   } catch (error) {
     if (uploadedReceipt?.publicId) await destroyManagementReceipt(uploadedReceipt.publicId);
     console.error("[ADMIN UPDATE VENUE PAYOUT]", error);

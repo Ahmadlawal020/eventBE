@@ -7,6 +7,29 @@ const isValidDate = (v) => {
   return Number.isFinite(d.getTime());
 };
 
+const LEDGER_CHANNEL_MAP = {
+  bank_transfer: "BANK_TRANSFER",
+  card: "CARD",
+  ussd: "USSD",
+  bank: "BANK",
+  qr: "QR",
+  mobile_money: "MOBILE_MONEY",
+  apple_pay: "APPLE_PAY",
+};
+
+function formatLedgerPaymentMethod(record, fallback = "PAYSTACK") {
+  const saleChannel = String(record?.saleChannel || "").toUpperCase();
+  if (saleChannel === "COMP") return "COMP";
+  if (saleChannel === "MANUAL" || saleChannel === "MERCHANT") {
+    return record?.customerPaymentMethod || record?.paymentMethod || saleChannel;
+  }
+  const channel = String(record?.paymentChannel || "").trim().toLowerCase();
+  if (channel) {
+    return LEDGER_CHANNEL_MAP[channel] || channel.toUpperCase();
+  }
+  return record?.paymentMethod || fallback;
+}
+
 /**
  * Build complete normalized financial ledger entries from all organiser revenue,
  * refund, payout, and expense streams. Pure function so it is deterministic and
@@ -24,7 +47,7 @@ function buildUnifiedLedgerEntries({
   eventMap = new Map(),
   venueNameById = new Map(),
   includePayouts = false,
-  includeExpenses = true,
+  includeExpenses = false,
 }) {
   const entries = [];
   const opsByBookingId = new Map(operations.map((o) => [String(o.bookingId), o]));
@@ -69,7 +92,7 @@ function buildUnifiedLedgerEntries({
       platformFee: feeAmount,
       currency: t.currency || "NGN",
       type: "in",
-      paymentMethod: isComp ? "COMP" : t.paymentMethod || "PAYSTACK",
+      paymentMethod: isComp ? "COMP" : formatLedgerPaymentMethod(t, "PAYSTACK"),
       status: t.paymentResolutionRequired
         ? "UNDER_REVIEW"
         : settledBeforeEventCancel
@@ -128,8 +151,14 @@ function buildUnifiedLedgerEntries({
     const netAmount =
       b.organiserPayoutAmount ??
       b.subtotalPrice?.amount ??
-      Math.max(0, (b.totalPrice?.amount ?? 0) - (b.platformFeeAmount ?? 0));
-    const grossAmount = b.totalPrice?.amount ?? netAmount;
+      Math.max(
+        0,
+        (b.totalPrice?.amount ?? 0) -
+          (b.platformFeeAmount ?? 0) -
+          (b.buyerGatewayFeeAmount ?? 0),
+      );
+    const rawGross = b.totalPrice?.amount ?? netAmount;
+    const grossAmount = Math.max(0, rawGross - (b.buyerGatewayFeeAmount ?? 0));
     const feeAmount = b.platformFeeAmount ?? Math.max(0, grossAmount - netAmount);
     const modeLabel = b.bookingMode === "REVIEW" ? "Review Booking" : "Instant Booking";
     const payerGuest = b.originalGuestDetails?.fullName ? b.originalGuestDetails : b.guestDetails;
@@ -161,7 +190,7 @@ function buildUnifiedLedgerEntries({
       platformFee: feeAmount,
       currency: b.totalPrice?.currency || "NGN",
       type: "in",
-      paymentMethod: "PAYSTACK",
+      paymentMethod: formatLedgerPaymentMethod(b, "PAYSTACK"),
       status: resolvedVenueBookingStatus,
       reference: b.paymentReference || b.paystackReference || `VEN_${String(b._id).slice(-6)}`,
       customerName: buyerName,
@@ -801,8 +830,12 @@ function generateTaxStatementPDF({ statement, organiserName, organiserEmail, ent
         ["Net Venue Booking Collections", fmt(currRow.venueNetRevenue, currRow.currency)],
         ["Direct / Manual Offline Collections (included above)", fmt(currRow.directCollections, currRow.currency)],
         ["Less: Recorded Refunds Sent", `-${fmt(currRow.refundsSent, currRow.currency)}`],
-        ["Net Earnings Before Operating Expenses", fmt(currRow.netEarningsBeforeExpenses, currRow.currency)],
-        ["Less: Logged Operating Expenses", `-${fmt(currRow.totalExpenses, currRow.currency)}`],
+        ...(currRow.totalExpenses > 0
+          ? [
+              ["Net Earnings Before Operating Expenses", fmt(currRow.netEarningsBeforeExpenses, currRow.currency)],
+              ["Less: Logged Operating Expenses", `-${fmt(currRow.totalExpenses, currRow.currency)}`],
+            ]
+          : []),
         ["Estimated Net Taxable Income (P&L)", fmt(currRow.netTaxableIncome, currRow.currency), true],
         ["Venue Bank Payouts Settled", fmt(currRow.payoutsSettled, currRow.currency)],
         ["Total Recorded Ledger Entries", String(currRow.transactionCount || 0)],

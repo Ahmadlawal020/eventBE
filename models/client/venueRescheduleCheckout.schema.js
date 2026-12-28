@@ -7,6 +7,8 @@ const schema = new mongoose.Schema({
  status: { type: String, enum: ["ACTIVE", "COMPLETED", "CANCELLED"], default: "ACTIVE" },
  paymentStatus: { type: String, default: "PENDING" },
  totalPrice: { amount: Number, currency: String }, platformFeeAmount: Number,
+ gatewayFeeMinor: { type: Number, min: 0, default: 0 },
+ paymentChannel: { type: String, trim: true, lowercase: true, default: null },
  guestDetails: { email: String }, bookingMode: { type: String, default: "INSTANT" },
  checkoutSubaccount: { type: String, select: false }, checkoutSnapshotVersion: { type: Number, default: 1 },
  settlementModel: { type: String, enum: ["ESCROW", "SPLIT", "NONE"], default: undefined },

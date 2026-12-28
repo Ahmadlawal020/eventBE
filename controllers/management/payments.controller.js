@@ -7,6 +7,7 @@ const { getPaymentGateway } = require("../../services/payment");
 const {
   paymentLedger,
   formatPaymentLedgerCsv,
+  enrichPaymentRecord,
 } = require("../../services/management/paymentLedger.service");
 const { recordAdminAction } = require("../../services/management/adminAudit.service");
 
@@ -117,6 +118,32 @@ const verifyPaymentReference = async (req, res) => {
     const { reference } = req.params;
     const data = await getPaymentGateway().verifyPayment(reference);
 
+    // Best-effort backfill of real Paystack channel & fee onto the matching ledger record.
+    try {
+      const channel =
+        typeof data?.channel === "string" && data.channel.trim()
+          ? data.channel.trim().toLowerCase()
+          : null;
+      const rawFee = Number(data?.fees);
+      const feeMinor =
+        Number.isFinite(rawFee) && rawFee >= 0 ? Math.round(rawFee) : null;
+      if (channel || feeMinor !== null) {
+        const patch = {};
+        if (channel) patch.paymentChannel = channel;
+        if (feeMinor !== null) patch.gatewayFeeMinor = feeMinor;
+        const models = [EventBooking, EventCenterBooking, VenueRescheduleCheckout];
+        for (const Model of models) {
+          const updated = await Model.updateOne(
+            { paymentReference: reference },
+            { $set: patch },
+          );
+          if (updated?.matchedCount > 0) break;
+        }
+      }
+    } catch (backfillError) {
+      console.error("[ADMIN VERIFY BACKFILL ERROR]", backfillError?.message || backfillError);
+    }
+
     res.status(200).json({
       success: true,
       message: "Payment reference verified",
@@ -154,7 +181,7 @@ const getPaymentDetail = async (req, res) => {
     if (payment) {
       return res.status(200).json({
         success: true,
-        data: { payment: { ...payment, paymentType: "event" } },
+        data: { payment: enrichPaymentRecord({ ...payment, paymentType: "event" }) },
       });
     }
 
@@ -172,7 +199,7 @@ const getPaymentDetail = async (req, res) => {
     if (payment) {
       return res.status(200).json({
         success: true,
-        data: { payment: { ...payment, paymentType: "event-center" } },
+        data: { payment: enrichPaymentRecord({ ...payment, paymentType: "event-center" }) },
       });
     }
 
@@ -189,7 +216,13 @@ const getPaymentDetail = async (req, res) => {
     if (payment) {
       return res.status(200).json({
         success: true,
-        data: { payment: { ...payment, paymentType: "event-center" } },
+        data: {
+          payment: enrichPaymentRecord({
+            ...payment,
+            paymentType: "event-center",
+            isRescheduleCheckout: true,
+          }),
+        },
       });
     }
 

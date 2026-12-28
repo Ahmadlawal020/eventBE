@@ -186,6 +186,7 @@ const getListings = async (req, res, options = {}) => {
           } : null,
           admission,
           type: "event",
+          isMunasabaVerified: isListingMunasabaVerified(event, "event"),
           createdAt: event.createdAt
         };
       });
@@ -256,6 +257,7 @@ const getListings = async (req, res, options = {}) => {
             unit: center.basePrice?.unit,
           } : null,
           type: "eventCenter",
+          isMunasabaVerified: isListingMunasabaVerified(center, "event-center"),
           createdAt: center.createdAt
         };
       });

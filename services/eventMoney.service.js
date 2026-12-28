@@ -9,7 +9,7 @@ function bookingNetMinor(b) {
     const orgFee = Number.isFinite(b.organiserFeeAmount) ? intMinor(b.organiserFeeAmount) : 0;
     return Math.max(0, intMinor(b.subtotalAmount) - orgFee);
   }
-  return Math.max(0, intMinor(b.totalAmount) - intMinor(b.platformFeeAmount));
+  return Math.max(0, intMinor(b.totalAmount) - intMinor(b.platformFeeAmount) - intMinor(b.buyerGatewayFeeAmount));
 }
 
 function bookingGrossMinor(b) {
@@ -199,7 +199,7 @@ async function loadEventMoney(eventIds = []) {
   const [bookings, refunds] = await Promise.all([
     EventBooking.find({ eventId: { $in: eventIds } })
       .select(
-        "eventId buyer guestDetails items subtotalAmount platformFeeAmount buyerFeeAmount organiserFeeAmount organiserPayoutAmount totalAmount currency paymentStatus paymentMethod saleChannel paymentResolutionRequired paymentReference paystackReference status referralPaymentAt createdAt updatedAt notes issuedBy",
+        "eventId buyer guestDetails items subtotalAmount platformFeeAmount buyerFeeAmount organiserFeeAmount organiserPayoutAmount buyerGatewayFeeAmount gatewayFeeMinor totalAmount currency paymentStatus paymentMethod paymentChannel customerPaymentMethod saleChannel settlementModel refund paymentResolutionRequired paymentReference paystackReference status referralPaymentAt createdAt updatedAt notes issuedBy",
       )
       .lean(),
     EventRefund.find({ eventId: { $in: eventIds } })

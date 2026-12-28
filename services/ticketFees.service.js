@@ -65,7 +65,61 @@ const publicTicketFeeSettings = (source) => {
 
 const roundMoney = (value) => Math.round(Number(value || 0) * 100) / 100;
 
-const calculateEventCenterPricing = ({ subtotalAmount, fees, feeMode, feeCollectionMode = "ORGANISER_CHOICE", currency = "NGN" }) => {
+const PAYSTACK_NGN_PERCENT = 0.015;
+const PAYSTACK_NGN_FLAT_THRESHOLD_MINOR = 250000; // ₦2,500.00
+const PAYSTACK_NGN_FLAT_FEE_MINOR = 10000; // ₦100.00
+const PAYSTACK_NGN_CAP_MINOR = 200000; // ₦2,000.00
+
+/**
+ * Paystack NGN local processing fee in kobo for a given charged gross amount.
+ * 1.5% + ₦100 (flat ₦100 waived below ₦2,500), capped at ₦2,000.
+ */
+const paystackNgnFeeMinor = (chargedMinor) => {
+  const gross = Math.round(Number(chargedMinor || 0));
+  if (!Number.isFinite(gross) || gross <= 0) return 0;
+  const flat = gross >= PAYSTACK_NGN_FLAT_THRESHOLD_MINOR ? PAYSTACK_NGN_FLAT_FEE_MINOR : 0;
+  return Math.min(
+    PAYSTACK_NGN_CAP_MINOR,
+    Math.ceil(gross * PAYSTACK_NGN_PERCENT) + flat,
+  );
+};
+
+/**
+ * Minimal integer kobo gateway surcharge added on top of `targetNetMinor` so that
+ * `gross - paystackNgnFeeMinor(gross) >= targetNetMinor`.
+ */
+const calculateBuyerGatewayFeeMinor = (targetNetMinor, currencyCode = "NGN") => {
+  const net = Math.round(Number(targetNetMinor || 0));
+  const code = String(currencyCode || "NGN").trim().toUpperCase();
+  if (!Number.isFinite(net) || net <= 0 || code !== "NGN") return 0;
+
+  let gross = Math.ceil(net / (1 - PAYSTACK_NGN_PERCENT));
+  if (gross >= PAYSTACK_NGN_FLAT_THRESHOLD_MINOR) {
+    gross = Math.min(
+      Math.ceil((net + PAYSTACK_NGN_FLAT_FEE_MINOR) / (1 - PAYSTACK_NGN_PERCENT)),
+      net + PAYSTACK_NGN_CAP_MINOR,
+    );
+  }
+  if (gross < net) gross = net;
+
+  // Tighten to the exact minimal integer kobo around rounding/threshold boundaries.
+  while (gross > net && (gross - 1) - paystackNgnFeeMinor(gross - 1) >= net) {
+    gross -= 1;
+  }
+  while (gross - paystackNgnFeeMinor(gross) < net) {
+    gross += 1;
+  }
+  return Math.max(0, gross - net);
+};
+
+const calculateEventCenterPricing = ({
+  subtotalAmount,
+  fees,
+  feeMode,
+  feeCollectionMode = "ORGANISER_CHOICE",
+  currency = "NGN",
+  passGatewayFeeToBuyer = true,
+}) => {
   const safeSubtotal = roundMoney(Math.max(0, Number(subtotalAmount) || 0));
   const percentage = Number.isFinite(Number(fees?.eventCenterCommission))
     ? Number(fees.eventCenterCommission)
@@ -78,6 +132,10 @@ const calculateEventCenterPricing = ({ subtotalAmount, fees, feeMode, feeCollect
   const organiserFeeAmount = mode === "ABSORB_BY_ORGANISER"
     ? Math.min(platformFeeAmount, safeSubtotal)
     : 0;
+  const baseTotalAmount = roundMoney(safeSubtotal + buyerFeeAmount);
+  const gatewayFeeAmount = passGatewayFeeToBuyer
+    ? roundMoney(calculateBuyerGatewayFeeMinor(Math.round(baseTotalAmount * 100), currency) / 100)
+    : 0;
 
   return {
     currency,
@@ -87,7 +145,9 @@ const calculateEventCenterPricing = ({ subtotalAmount, fees, feeMode, feeCollect
     platformFeeAmount,
     buyerFeeAmount,
     organiserFeeAmount,
-    totalAmount: roundMoney(safeSubtotal + buyerFeeAmount),
+    baseTotalAmount,
+    gatewayFeeAmount,
+    totalAmount: roundMoney(baseTotalAmount + gatewayFeeAmount),
     organiserPayoutAmount: roundMoney(safeSubtotal - organiserFeeAmount),
   };
 };
@@ -143,6 +203,7 @@ const calculateTicketPricing = ({
   items = [],
   fees,
   currency = { code: "NGN", symbol: "₦" },
+  passGatewayFeeToBuyer = true,
 }) => {
   const settings = normaliseTicketFeeSettings(fees);
   const lines = items.map((item) => {
@@ -239,6 +300,11 @@ const calculateTicketPricing = ({
     pricedItems.reduce((sum, item) => sum + item.organiserFeeAmount, 0) +
     fixedOrganiserFeeAmount;
 
+  const baseTotalAmount = subtotalAmount + buyerFeeAmount;
+  const gatewayFeeAmount = passGatewayFeeToBuyer
+    ? calculateBuyerGatewayFeeMinor(baseTotalAmount, currency?.code || "NGN")
+    : 0;
+
   return {
     currency: {
       code: currency?.code || "NGN",
@@ -255,7 +321,9 @@ const calculateTicketPricing = ({
     platformFeeAmount,
     buyerFeeAmount,
     organiserFeeAmount,
-    totalAmount: subtotalAmount + buyerFeeAmount,
+    baseTotalAmount,
+    gatewayFeeAmount,
+    totalAmount: baseTotalAmount + gatewayFeeAmount,
     organiserPayoutAmount: Math.max(
       0,
       subtotalAmount - organiserFeeAmount,
@@ -268,9 +336,11 @@ const calculateTicketPricing = ({
 module.exports = {
   DEFAULT_TICKET_FEES,
   TICKET_FEE_MODES,
+  calculateBuyerGatewayFeeMinor,
   calculateEventCenterPricing,
   calculateTicketPricing,
   getPlatformFees,
   normaliseTicketFeeSettings,
+  paystackNgnFeeMinor,
   publicTicketFeeSettings,
 };

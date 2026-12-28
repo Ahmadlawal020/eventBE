@@ -40,6 +40,13 @@ const ROLE_GROUPS = {
 
 const READ_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
+const BACKGROUND_POLL_PATHS = new Set([
+  "/dashboard/notifications",
+  "/geography/context",
+  "/payments/operations",
+  "/payments/alerts",
+]);
+
 // Owner-only governance prefixes can never be granted via pageOverrides.
 const OWNER_ONLY_PREFIXES = new Set([
   "staff",
@@ -131,6 +138,13 @@ const verifyAdmin = [
   (req, res, next) => (req.managementStaff ? next() : verifyJWT(req, res, next)),
   async (req, res, next) => {
     try {
+      const fullUrl = req.originalUrl ? req.originalUrl.split("?")[0] : "";
+      const adminRelPath = fullUrl.startsWith("/api/admin")
+        ? fullUrl.slice("/api/admin".length)
+        : req.baseUrl?.startsWith("/api/admin")
+          ? req.baseUrl.slice("/api/admin".length) + (req.path === "/" ? "" : req.path)
+          : req.path || "";
+
       let staff = req.managementStaff;
       if (!staff) {
         staff = await Staff.findById(req.user?.id).select("-password -refreshToken").lean();
@@ -140,8 +154,11 @@ const verifyAdmin = [
         req.managementStaff = staff;
         req.user = { ...req.user, roles: staff.roles };
 
+        const isBackgroundPoll =
+          BACKGROUND_POLL_PATHS.has(adminRelPath) ||
+          req.headers?.["x-background-poll"] === "1";
         // Throttle lastActiveAt updates to once per minute for true idle-timeout tracking.
-        if (mongoose.connection.readyState === 1 && staff._id) {
+        if (!isBackgroundPoll && mongoose.connection.readyState === 1 && staff._id) {
           const lastMs = staff.lastActiveAt ? new Date(staff.lastActiveAt).getTime() : 0;
           if (!lastMs || Date.now() - lastMs > 60 * 1000) {
             Staff.updateOne({ _id: staff._id }, { $set: { lastActiveAt: new Date() } }).catch(() => {});
@@ -156,13 +173,6 @@ const verifyAdmin = [
           message: "Compliance auditor accounts have read-only access.",
         });
       }
-
-      const fullUrl = req.originalUrl ? req.originalUrl.split("?")[0] : "";
-      const adminRelPath = fullUrl.startsWith("/api/admin")
-        ? fullUrl.slice("/api/admin".length)
-        : req.baseUrl?.startsWith("/api/admin")
-          ? req.baseUrl.slice("/api/admin".length) + (req.path === "/" ? "" : req.path)
-          : req.path || "";
 
       const overrideResult = evaluatePageOverride(staff, adminRelPath);
       if (overrideResult.denied) {
@@ -188,6 +198,7 @@ module.exports = verifyAdmin;
 module.exports.ADMIN_ROLES = ADMIN_ROLES;
 module.exports.ROLE_GROUPS = ROLE_GROUPS;
 module.exports.READ_METHODS = READ_METHODS;
+module.exports.BACKGROUND_POLL_PATHS = BACKGROUND_POLL_PATHS;
 module.exports.requireAdminRoles = requireAdminRoles;
 module.exports.evaluatePageOverride = evaluatePageOverride;
 module.exports.isAuditorOnly = isAuditorOnly;

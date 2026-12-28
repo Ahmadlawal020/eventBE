@@ -24,6 +24,7 @@ const eventPayoutSchema = new Schema(
     currency: { type: String, required: true, default: "NGN" },
     destination: { type: Schema.Types.Mixed, required: true, select: false },
     recipientCode: String,
+    providerTransferCode: String,
     status: {
       type: String,
       enum: [

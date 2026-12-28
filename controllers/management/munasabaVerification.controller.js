@@ -4,6 +4,7 @@ const Event = require("../../models/client/event.schema");
 const EventCenter = require("../../models/client/eventCenter.schema");
 const User = require("../../models/client/user.schema");
 const {
+  MUNASABA_VERIFICATION_PUBLIC_FIELDS,
   resolveListingModel,
   isListingMunasabaVerified,
   loadOrganiserVerificationPrerequisites,
@@ -137,7 +138,13 @@ const listVerificationRequests = async (req, res) => {
       typeof status === "string" ? status.trim().toUpperCase() : "";
 
     let statusFilter = {};
-    if (normalizedStatus && normalizedStatus !== "ALL") {
+    if (normalizedStatus === "PENDING_ACTION") {
+      statusFilter = {
+        "munasabaVerification.status": {
+          $in: ["REQUESTED", "MEETING_SCHEDULED", "UNDER_REVIEW"],
+        },
+      };
+    } else if (normalizedStatus && normalizedStatus !== "ALL") {
       if (!VERIFICATION_STATUSES.includes(normalizedStatus)) {
         return res.status(400).json({
           success: false,
@@ -287,7 +294,7 @@ const getVerificationDetails = async (req, res) => {
       req,
       model,
       id,
-      `${titleField} status occurrence schedule bookingSettings location createdBy managementLocation munasabaVerification +munasabaVerification.dossier +munasabaVerification.meeting +munasabaVerification.history +munasabaVerification.requestNotes`,
+      `${titleField} status occurrence schedule bookingSettings location createdBy managementLocation ${MUNASABA_VERIFICATION_PUBLIC_FIELDS} +munasabaVerification.dossier +munasabaVerification.meeting +munasabaVerification.history +munasabaVerification.requestNotes`,
     );
     if (authErr) {
       return res
@@ -331,13 +338,13 @@ const getVerificationDetails = async (req, res) => {
 
 const updateMeetingAndDossier = async (req, res) => {
   try {
-    const { model, type, targetType } = resolveListingModel(req.params.type);
+    const { model, type, targetType, titleField } = resolveListingModel(req.params.type);
     const { id } = req.params;
     const { error: authErr, listing } = await findAuthorizedListing(
       req,
       model,
       id,
-      "munasabaVerification +munasabaVerification.meeting +munasabaVerification.dossier",
+      `${titleField} createdBy ${MUNASABA_VERIFICATION_PUBLIC_FIELDS} +munasabaVerification.meeting +munasabaVerification.dossier`,
     );
     if (authErr) {
       return res
@@ -347,6 +354,7 @@ const updateMeetingAndDossier = async (req, res) => {
 
     const staffId = getStaffId(req);
     const previousStatus = listing.munasabaVerification?.status || "NONE";
+    const previousMeeting = listing.munasabaVerification?.meeting || {};
     const { meeting, dossier, status } = req.body || {};
     const $set = {};
 
@@ -457,7 +465,7 @@ const updateMeetingAndDossier = async (req, res) => {
         { new: true, runValidators: true },
       )
       .select(
-        "munasabaVerification +munasabaVerification.meeting +munasabaVerification.dossier",
+        `${MUNASABA_VERIFICATION_PUBLIC_FIELDS} +munasabaVerification.meeting +munasabaVerification.dossier`,
       );
 
     await recordAdminAction({
@@ -470,6 +478,78 @@ const updateMeetingAndDossier = async (req, res) => {
       newValue: { status: nextStatus },
       metadata: { listingType: type },
     });
+
+    const nextMeeting = updated?.munasabaVerification?.meeting || {};
+    const prevScheduledMs = previousMeeting.scheduledAt
+      ? new Date(previousMeeting.scheduledAt).getTime()
+      : null;
+    const nextScheduledMs = nextMeeting.scheduledAt
+      ? new Date(nextMeeting.scheduledAt).getTime()
+      : null;
+    const meetingDetailsChanged = Boolean(
+      meeting &&
+        typeof meeting === "object" &&
+        nextScheduledMs &&
+        (prevScheduledMs !== nextScheduledMs ||
+          (meeting.mode !== undefined && previousMeeting.mode !== nextMeeting.mode) ||
+          (meeting.location !== undefined && previousMeeting.location !== nextMeeting.location)),
+    );
+
+    const listingTitle = listing[titleField] || "your listing";
+    const modeLabels = {
+      IN_PERSON: "In person",
+      VIDEO: "Video call",
+      SITE_VISIT: "Site visit",
+    };
+
+    if (previousStatus !== "UNDER_REVIEW" && nextStatus === "UNDER_REVIEW") {
+      await safeNotifyOrganiser({
+        recipient: listing.createdBy,
+        title: "Verification under review",
+        message: `Your Munasaba Verified request for "${listingTitle}" is now under review.`,
+        data: {
+          screen: "MunasabaVerification",
+          targetRole: "organiser",
+          listingType: type,
+          listingId: String(id),
+        },
+      });
+    } else if (
+      meetingDetailsChanged ||
+      (previousStatus !== "MEETING_SCHEDULED" && nextStatus === "MEETING_SCHEDULED")
+    ) {
+      const formattedDate = nextMeeting.scheduledAt
+        ? new Date(nextMeeting.scheduledAt).toLocaleString("en-GB", {
+            day: "numeric",
+            month: "short",
+            year: "numeric",
+            hour: "2-digit",
+            minute: "2-digit",
+          })
+        : null;
+      const modeText = nextMeeting.mode ? modeLabels[nextMeeting.mode] || nextMeeting.mode : null;
+      const detailParts = [
+        formattedDate,
+        modeText,
+        nextMeeting.location ? `Location: ${nextMeeting.location}` : null,
+      ].filter(Boolean);
+      const isReschedule = Boolean(prevScheduledMs && prevScheduledMs !== nextScheduledMs);
+      await safeNotifyOrganiser({
+        recipient: listing.createdBy,
+        title: isReschedule
+          ? "Verification meeting updated"
+          : "Verification meeting scheduled",
+        message: detailParts.length
+          ? `Verification meeting for "${listingTitle}": ${detailParts.join(" · ")}.`
+          : `Management scheduled a verification meeting for "${listingTitle}". Open Event Settings to view details.`,
+        data: {
+          screen: "MunasabaVerification",
+          targetRole: "organiser",
+          listingType: type,
+          listingId: String(id),
+        },
+      });
+    }
 
     return res.status(200).json({
       success: true,
@@ -530,21 +610,26 @@ const decideVerification = async (req, res) => {
     let nextStatus;
 
     if (normalizedDecision === "VERIFY") {
-      const owner = await User.findById(listing.createdBy)
-        .select("isIdentityVerified vendorAccountCode")
-        .lean();
-      if (!owner?.isIdentityVerified) {
+      const prereq = await loadOrganiserVerificationPrerequisites(listing.createdBy);
+      if (!prereq.isIdentityVerified) {
         return res.status(409).json({
           success: false,
           message:
             "Organiser must complete KYC identity verification before receiving Munasaba Verified.",
         });
       }
-      if (!owner?.vendorAccountCode) {
+      if (!prereq.hasSubaccount) {
         return res.status(409).json({
           success: false,
           message:
             "Organiser must connect a Paystack subaccount before this listing can be Munasaba Verified.",
+        });
+      }
+      if (prereq.openRefundDebt.overdueOrDisputedCount > 0) {
+        const n = prereq.openRefundDebt.overdueOrDisputedCount;
+        return res.status(409).json({
+          success: false,
+          message: `Cannot approve Munasaba Verified while the organiser has ${n} overdue or disputed refund obligation${n === 1 ? "" : "s"}. Resolve those refunds first.`,
         });
       }
       nextStatus = "VERIFIED";
@@ -676,7 +761,7 @@ const uploadVerificationDossierAttachment = async (req, res) => {
       req,
       model,
       id,
-      "munasabaVerification +munasabaVerification.dossier",
+      "munasabaVerification.status +munasabaVerification.dossier",
     );
     if (authErr) {
       return res
@@ -702,6 +787,7 @@ const uploadVerificationDossierAttachment = async (req, res) => {
       bytes: uploaded.bytes,
       uploadedAt: uploaded.uploadedAt,
       uploadedBy: staffId,
+      uploadedByModel: "Staff",
     };
 
     await model.findByIdAndUpdate(
@@ -770,7 +856,7 @@ const getVerificationAttachmentUrl = async (req, res) => {
       req,
       model,
       id,
-      "munasabaVerification +munasabaVerification.dossier",
+      "munasabaVerification.status +munasabaVerification.dossier",
     );
     if (authErr) {
       return res
@@ -828,7 +914,7 @@ const deleteVerificationDossierAttachment = async (req, res) => {
       req,
       model,
       id,
-      "munasabaVerification +munasabaVerification.dossier",
+      "munasabaVerification.status +munasabaVerification.dossier",
     );
     if (authErr) {
       return res

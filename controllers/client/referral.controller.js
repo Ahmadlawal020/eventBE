@@ -3,6 +3,8 @@ const {
   getReferralStats,
   applyReferralCode,
   requestReferralPayout,
+  setupReferralPayoutMethod,
+  removeReferralPayoutMethod,
   getUserReferralPayoutReceipt,
   flagReferralPayoutIssue,
 } = require("../../services/referral.service");
@@ -102,10 +104,50 @@ const flagUserReferralPayout = asyncHandler(async (req, res) => {
   }
 });
 
+// @desc    Connect a dedicated referral payout bank account (separate from organiser payout)
+// @route   POST /api/referrals/payout-method
+// @access  Private
+const setupUserReferralPayoutMethod = asyncHandler(async (req, res) => {
+  try {
+    const result = await setupReferralPayoutMethod(req.user.id, req.body || {});
+    return res.status(200).json({
+      success: true,
+      message: "Referral payout account connected successfully",
+      nameMatchesProfile: result.nameMatchesProfile,
+      data: result.data,
+    });
+  } catch (error) {
+    return res.status(error.statusCode || 400).json({
+      success: false,
+      message: error.message || "Failed to connect referral payout account",
+    });
+  }
+});
+
+// @desc    Remove the dedicated referral payout bank account (does not affect organiser payout)
+// @route   DELETE /api/referrals/payout-method
+// @access  Private
+const removeUserReferralPayoutMethod = asyncHandler(async (req, res) => {
+  try {
+    await removeReferralPayoutMethod(req.user.id, req.body || {});
+    return res.status(200).json({
+      success: true,
+      message: "Referral payout account removed successfully",
+    });
+  } catch (error) {
+    return res.status(error.statusCode || 400).json({
+      success: false,
+      message: error.message || "Failed to remove referral payout account",
+    });
+  }
+});
+
 module.exports = {
   getUserReferralStats,
   applyUserReferralCode,
   createUserReferralPayoutRequest,
+  setupUserReferralPayoutMethod,
+  removeUserReferralPayoutMethod,
   getReferralPayoutReceipt,
   flagUserReferralPayout,
 };

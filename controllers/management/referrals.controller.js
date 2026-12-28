@@ -11,6 +11,7 @@ const {
 } = require("../../services/management/settlementReceipt.service");
 const { dispatchNotification } = require("../../services/notification");
 const { NOTIFICATION_TYPES } = require("../../constants/notificationTypes");
+const paymentService = require("../../services/payment");
 
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const boundedInteger = (value, fallback, maximum) => {
@@ -22,11 +23,157 @@ const round2 = (n) => Math.round(Number(n || 0) * 100) / 100;
 function serializeReferralPayout(p) {
   return {
     ...p,
+    settlementMethod: p.settlementMethod || (p.receipt?.uploadedAt ? "MANUAL" : "PAYSTACK_TRANSFER"),
     hasReceipt: Boolean(p.receipt?.uploadedAt),
     receipt: p.receipt?.uploadedAt
       ? { format: p.receipt.format, uploadedAt: p.receipt.uploadedAt }
       : undefined,
   };
+}
+
+async function notifyReferralPayoutPaid(payout, refStr) {
+  dispatchNotification({
+    recipient: payout.referrer,
+    type: NOTIFICATION_TYPES.REFERRAL_REWARD,
+    title: "Referral payout sent",
+    message: `Munasaba transferred NGN ${Number(payout.amount || 0).toLocaleString()} to your referral bank account (Ref: ${refStr}).`,
+    referenceId: payout._id,
+    referenceType: "ReferralPayout",
+    data: {
+      screen: "Wallet",
+      mode: "user_referral",
+      payoutId: String(payout._id),
+    },
+  }).catch((err) => console.error("[REFERRAL PAYOUT NOTIFY]", err?.message || err));
+}
+
+async function executeReferralPaystackTransfer(
+  payout,
+  { referrer = null, staffActor = null, notes, gateway = paymentService.getPaymentGateway() } = {},
+) {
+  const bank =
+    payout.bankDetails?.accountNumber && payout.bankDetails?.bankCode
+      ? payout.bankDetails
+      : referrer?.referralBankDetails;
+
+  if (!bank?.accountNumber || !bank?.bankCode) {
+    throw Object.assign(
+      new Error("This referrer has not added a referral payout bank account yet."),
+      { statusCode: 409 },
+    );
+  }
+
+  payout.bankDetails = {
+    bankName: bank.bankName || "",
+    bankCode: bank.bankCode || "",
+    accountName: bank.accountName || "",
+    accountNumber: bank.accountNumber || "",
+  };
+  if (!payout.paystackTransfer) {
+    payout.paystackTransfer = {};
+  }
+
+  try {
+    const canReuseUserRecipient =
+      referrer?.referralRecipientCode &&
+      referrer?.referralBankDetails?.accountNumber === bank.accountNumber &&
+      referrer?.referralBankDetails?.bankCode === bank.bankCode;
+
+    let recipientCode =
+      payout.paystackTransfer.recipientCode ||
+      (canReuseUserRecipient ? referrer.referralRecipientCode : null);
+
+    if (!recipientCode) {
+      const fallbackName =
+        `${referrer?.firstName || ""} ${referrer?.surname || ""}`.trim() || "Munasaba Affiliate";
+      const recipient = await gateway.createTransferRecipient({
+        accountName: bank.accountName || fallbackName,
+        accountNumber: bank.accountNumber,
+        bankCode: bank.bankCode,
+        currency: "NGN",
+      });
+      recipientCode = recipient?.recipient_code;
+      if (!recipientCode) {
+        throw new Error("Paystack did not return a transfer recipient code.");
+      }
+      payout.paystackTransfer.recipientCode = recipientCode;
+      await User.findByIdAndUpdate(payout.referrer, {
+        $set: { referralRecipientCode: recipientCode },
+      });
+    }
+
+    const reference = `refpay_${String(payout._id).slice(-12).toLowerCase()}_${Date.now().toString(36)}`;
+    const amountMinor = Math.round(Number(payout.amount) * 100);
+    const transfer = await gateway.transferToOrganiser({
+      amount: amountMinor,
+      currency: "NGN",
+      recipient: recipientCode,
+      reference,
+      reason: "Munasaba referral commission payout",
+    });
+
+    const providerStatus = String(transfer?.status || "").toLowerCase();
+    payout.settlementMethod = "PAYSTACK_TRANSFER";
+    payout.paystackTransfer.transferCode =
+      transfer?.transfer_code || payout.paystackTransfer.transferCode || null;
+    payout.paystackTransfer.reference = reference;
+    payout.paystackTransfer.status = providerStatus || "pending";
+    payout.paystackTransfer.initiatedAt = new Date();
+    payout.paystackTransfer.initiatedBy = staffActor;
+    payout.paystackTransfer.attempts = Number(payout.paystackTransfer.attempts || 0) + 1;
+    payout.paystackTransfer.lastError = "";
+    if (typeof notes === "string" && notes.trim()) {
+      payout.notes = notes.trim().slice(0, 2000);
+    }
+
+    if (providerStatus === "success") {
+      payout.status = "PAID";
+      payout.paidAt = new Date();
+      payout.processedBy = staffActor;
+      payout.settlementReference = reference;
+      await payout.save();
+      await notifyReferralPayoutPaid(payout, reference);
+      return { payout, requiresOtp: false, transferCode: payout.paystackTransfer.transferCode, providerStatus };
+    }
+
+    if (providerStatus === "otp") {
+      payout.paystackTransfer.status = "otp";
+      await payout.save();
+      return {
+        payout,
+        requiresOtp: true,
+        transferCode: payout.paystackTransfer.transferCode,
+        providerStatus,
+      };
+    }
+
+    if (["failed", "reversed"].includes(providerStatus)) {
+      const failMsg = transfer?.reason || `Paystack returned status "${providerStatus}".`;
+      payout.paystackTransfer.lastError = failMsg;
+      await payout.save();
+      throw Object.assign(new Error(failMsg), { statusCode: 502 });
+    }
+
+    payout.paystackTransfer.status = "pending";
+    await payout.save();
+    return {
+      payout,
+      requiresOtp: false,
+      transferCode: payout.paystackTransfer.transferCode,
+      providerStatus: providerStatus || "pending",
+    };
+  } catch (error) {
+    const message = error.response?.data?.message || error.message || "Paystack transfer failed.";
+    if (!payout.paystackTransfer.lastError) {
+      payout.paystackTransfer.lastError = String(message).slice(0, 1000);
+      await payout.save().catch(() => {});
+    }
+    if (error.statusCode) throw error;
+    const providerStatus = error.response?.status;
+    throw Object.assign(new Error(message), {
+      statusCode: providerStatus && providerStatus >= 400 && providerStatus < 500 ? 400 : 502,
+    });
+  }
 }
 
 // @desc    Get overall admin referral statistics (including settled payouts & unpaid liability)
@@ -274,7 +421,7 @@ const getAdminReferrers = asyncHandler(async (req, res) => {
         isActive: "$user.isActive",
         roles: "$user.roles",
         hasBankAccount: {
-          $gt: [{ $strLenCP: { $ifNull: ["$user.bankDetails.accountNumber", ""] } }, 0],
+          $gt: [{ $strLenCP: { $ifNull: ["$user.referralBankDetails.accountNumber", ""] } }, 0],
         },
         referralCount: 1,
         organiserCount: 1,
@@ -330,7 +477,7 @@ const getAdminReferrerDetails = asyncHandler(async (req, res) => {
   const page = boundedInteger(req.query.page, 1, 100000);
   const limit = boundedInteger(req.query.limit, 20, 50);
   const referrer = await User.findById(referrerId)
-    .select("firstName surname email phoneNumber referralCode profilePicture roles isActive bankDetails createdAt referredAt referredBy")
+    .select("firstName surname email phoneNumber referralCode profilePicture roles isActive referralBankDetails createdAt referredAt referredBy")
     .populate("referredBy", "firstName surname email referralCode")
     .lean();
   if (!referrer) return res.status(404).json({ success: false, message: "Referrer not found" });
@@ -489,7 +636,7 @@ const getAdminReferralPayouts = asyncHandler(async (req, res) => {
   const [total, items] = await Promise.all([
     ReferralPayout.countDocuments(filter),
     ReferralPayout.find(filter)
-      .populate("referrer", "firstName surname email phoneNumber referralCode bankDetails")
+      .populate("referrer", "firstName surname email phoneNumber referralCode referralBankDetails")
       .populate("processedBy", "firstName surname email")
       .sort({ status: -1, createdAt: -1 })
       .skip(skip)
@@ -506,7 +653,7 @@ const getAdminReferralPayouts = asyncHandler(async (req, res) => {
   });
 });
 
-// @desc    Management initiates & settles a direct manual referral payout with receipt upload
+// @desc    Management initiates a direct referral payout (Paystack transfer by default, or manual receipt)
 // @route   POST /api/admin/referrals/referrers/:id/payouts
 // @access  Private (Finance / Admin)
 const createDirectReferralPayout = asyncHandler(async (req, res) => {
@@ -514,32 +661,35 @@ const createDirectReferralPayout = asyncHandler(async (req, res) => {
     return res.status(400).json({ success: false, message: "Invalid referrer ID" });
   }
   const referrerId = new mongoose.Types.ObjectId(req.params.id);
-  const { amount, settlementReference, notes, receiptBase64 } = req.body || {};
+  const { amount, settlementReference, notes, receiptBase64, method } = req.body || {};
+  const isManual = method === "MANUAL" || Boolean(receiptBase64);
 
-  const refStr = typeof settlementReference === "string" ? settlementReference.trim() : "";
-  if (refStr.length < 4 || refStr.length > 200) {
-    return res.status(400).json({
-      success: false,
-      message: "Enter a valid bank transfer reference (4 to 200 characters).",
-    });
-  }
-  if (!receiptBase64) {
-    return res.status(400).json({
-      success: false,
-      message: "Upload the bank transfer receipt image so the referrer has permanent proof of payment.",
-    });
+  if (isManual) {
+    const refStr = typeof settlementReference === "string" ? settlementReference.trim() : "";
+    if (refStr.length < 4 || refStr.length > 200) {
+      return res.status(400).json({
+        success: false,
+        message: "Enter a valid bank transfer reference (4 to 200 characters).",
+      });
+    }
+    if (!receiptBase64) {
+      return res.status(400).json({
+        success: false,
+        message: "Upload the bank transfer receipt image so the referrer has permanent proof of payment.",
+      });
+    }
   }
 
   const referrer = await User.findById(referrerId)
-    .select("firstName surname email bankDetails")
+    .select("firstName surname email referralBankDetails referralRecipientCode")
     .lean();
   if (!referrer) {
     return res.status(404).json({ success: false, message: "Referrer not found" });
   }
-  if (!referrer.bankDetails?.accountNumber) {
+  if (!referrer.referralBankDetails?.accountNumber || !referrer.referralBankDetails?.bankCode) {
     return res.status(409).json({
       success: false,
-      message: "This referrer has not added a payout bank account yet.",
+      message: "This referrer has not added a referral payout bank account yet.",
     });
   }
 
@@ -569,13 +719,100 @@ const createDirectReferralPayout = asyncHandler(async (req, res) => {
     });
   }
 
+  const staffActor = req.managementStaff?._id || req.user.id;
+
+  if (!isManual) {
+    const existingRequest = await ReferralPayout.exists({
+      referrer: referrerId,
+      status: "REQUESTED",
+    });
+    if (existingRequest) {
+      return res.status(409).json({
+        success: false,
+        message: "Settle or decline the affiliate's open payout request below first.",
+      });
+    }
+
+    let created = null;
+    try {
+      created = await ReferralPayout.create({
+        referrer: referrerId,
+        amount: payoutAmount,
+        currency: "NGN",
+        status: "REQUESTED",
+        requestedByRole: "ADMIN",
+        settlementMethod: "PAYSTACK_TRANSFER",
+        bankDetails: {
+          bankName: referrer.referralBankDetails.bankName || "",
+          bankCode: referrer.referralBankDetails.bankCode || "",
+          accountName: referrer.referralBankDetails.accountName || "",
+          accountNumber: referrer.referralBankDetails.accountNumber || "",
+        },
+        notes: typeof notes === "string" ? notes.trim().slice(0, 2000) : "",
+      });
+    } catch (err) {
+      if (err?.code === 11000) {
+        return res.status(409).json({
+          success: false,
+          message: "Settle or decline the affiliate's open payout request below first.",
+        });
+      }
+      throw err;
+    }
+
+    try {
+      const result = await executeReferralPaystackTransfer(created, {
+        referrer,
+        staffActor,
+        notes,
+      });
+
+      await recordAdminAction({
+        req,
+        action:
+          result.payout.status === "PAID"
+            ? "REFERRAL_PAYOUT_SETTLED_DIRECT"
+            : "REFERRAL_PAYOUT_PAYSTACK_TRANSFER_INITIATED",
+        targetType: "ReferralPayout",
+        targetId: result.payout._id,
+        newValue: {
+          referrer: referrerId,
+          amount: payoutAmount,
+          settlementMethod: "PAYSTACK_TRANSFER",
+          reference: result.payout.paystackTransfer?.reference,
+          providerStatus: result.providerStatus,
+        },
+      });
+
+      const plain = result.payout.toObject ? result.payout.toObject() : result.payout;
+      delete plain.receipt?.publicId;
+      return res.status(201).json({
+        success: true,
+        message: result.requiresOtp
+          ? "Paystack transfer initiated. Enter the OTP sent by Paystack to complete."
+          : result.payout.status === "PAID"
+            ? "Referral payout sent via Paystack transfer."
+            : "Paystack transfer initiated and pending confirmation.",
+        requiresOtp: result.requiresOtp,
+        transferCode: result.transferCode,
+        data: serializeReferralPayout(plain),
+      });
+    } catch (err) {
+      return res.status(err.statusCode || 502).json({
+        success: false,
+        message: err.message || "Could not initiate Paystack transfer.",
+        data: serializeReferralPayout(created.toObject ? created.toObject() : created),
+      });
+    }
+  }
+
+  const refStr = typeof settlementReference === "string" ? settlementReference.trim() : "";
   let uploadedReceipt = null;
   try {
     uploadedReceipt = await uploadManagementReceipt(
       receiptBase64,
       `management-receipts/referral-payouts/${referrerId}`,
     );
-    const staffActor = req.managementStaff?._id || req.user.id;
     const now = new Date();
     const created = await ReferralPayout.create({
       referrer: referrerId,
@@ -583,11 +820,12 @@ const createDirectReferralPayout = asyncHandler(async (req, res) => {
       currency: "NGN",
       status: "PAID",
       requestedByRole: "ADMIN",
+      settlementMethod: "MANUAL",
       bankDetails: {
-        bankName: referrer.bankDetails.bankName || "",
-        bankCode: referrer.bankDetails.bankCode || "",
-        accountName: referrer.bankDetails.accountName || "",
-        accountNumber: referrer.bankDetails.accountNumber || "",
+        bankName: referrer.referralBankDetails.bankName || "",
+        bankCode: referrer.referralBankDetails.bankCode || "",
+        accountName: referrer.referralBankDetails.accountName || "",
+        accountNumber: referrer.referralBankDetails.accountNumber || "",
       },
       settlementReference: refStr,
       notes: typeof notes === "string" ? notes.trim().slice(0, 2000) : "",
@@ -604,6 +842,7 @@ const createDirectReferralPayout = asyncHandler(async (req, res) => {
       newValue: {
         referrer: referrerId,
         amount: payoutAmount,
+        settlementMethod: "MANUAL",
         settlementReference: refStr,
         receiptUploadedAt: uploadedReceipt.uploadedAt,
       },
@@ -613,7 +852,7 @@ const createDirectReferralPayout = asyncHandler(async (req, res) => {
       recipient: referrerId,
       type: NOTIFICATION_TYPES.REFERRAL_REWARD,
       title: "Referral payout sent & receipt uploaded",
-      message: `Munasaba sent NGN ${payoutAmount.toLocaleString()} to your bank account (Ref: ${refStr}). Open your Referral Wallet to view your payment receipt.`,
+      message: `Munasaba sent NGN ${payoutAmount.toLocaleString()} to your referral bank account (Ref: ${refStr}). Open your Referral Wallet to view your payment receipt.`,
       referenceId: created._id,
       referenceType: "ReferralPayout",
       data: {
@@ -639,7 +878,7 @@ const createDirectReferralPayout = asyncHandler(async (req, res) => {
   }
 });
 
-// @desc    Management settles (with receipt), rejects, or resolves support flag on a ReferralPayout
+// @desc    Management settles (via Paystack transfer or manual receipt), rejects, or resolves support flag on a ReferralPayout
 // @route   POST /api/admin/referrals/payouts/:payoutId/settle
 // @access  Private (Finance / Admin)
 const settleOrRejectReferralPayout = asyncHandler(async (req, res) => {
@@ -647,8 +886,18 @@ const settleOrRejectReferralPayout = asyncHandler(async (req, res) => {
   if (!mongoose.isValidObjectId(payoutId)) {
     return res.status(400).json({ success: false, message: "Invalid payout ID" });
   }
-  const { action = "SETTLE", settlementReference, notes, receiptBase64, resolution } = req.body || {};
-  if (!["SETTLE", "REJECT", "RESOLVE_FLAG"].includes(action)) {
+  const { action = "SETTLE", settlementReference, notes, receiptBase64, resolution, otp } = req.body || {};
+  if (
+    ![
+      "INITIATE_TRANSFER",
+      "FINALIZE_TRANSFER",
+      "RESEND_OTP",
+      "SYNC_TRANSFER",
+      "SETTLE",
+      "REJECT",
+      "RESOLVE_FLAG",
+    ].includes(action)
+  ) {
     return res.status(400).json({ success: false, message: "Invalid payout action" });
   }
 
@@ -705,6 +954,12 @@ const settleOrRejectReferralPayout = asyncHandler(async (req, res) => {
   }
 
   if (action === "REJECT") {
+    if (payout.paystackTransfer?.status === "pending") {
+      return res.status(409).json({
+        success: false,
+        message: "Cannot decline a payout while a Paystack transfer is pending confirmation. Sync transfer status first.",
+      });
+    }
     const reasonText = typeof notes === "string" ? notes.trim() : "";
     if (reasonText.length < 5) {
       return res.status(400).json({ success: false, message: "Provide a rejection reason (at least 5 characters)." });
@@ -738,7 +993,250 @@ const settleOrRejectReferralPayout = asyncHandler(async (req, res) => {
     return res.json({ success: true, data: serializeReferralPayout(plain) });
   }
 
-  // action === "SETTLE"
+  if (action === "INITIATE_TRANSFER") {
+    if (payout.paystackTransfer?.status === "pending") {
+      return res.status(409).json({
+        success: false,
+        message: "A Paystack transfer is already pending confirmation. Sync transfer status first.",
+      });
+    }
+    if (payout.paystackTransfer?.status === "otp" && payout.paystackTransfer?.transferCode) {
+      const plain = payout.toObject ? payout.toObject() : payout;
+      delete plain.receipt?.publicId;
+      return res.json({
+        success: true,
+        message: "Paystack transfer is already waiting for OTP confirmation.",
+        requiresOtp: true,
+        transferCode: payout.paystackTransfer.transferCode,
+        data: serializeReferralPayout(plain),
+      });
+    }
+
+    const [earnAgg, paidAgg] = await Promise.all([
+      ReferralEarning.aggregate([
+        { $match: { referrer: payout.referrer, status: "COMPLETED" } },
+        { $group: { _id: null, total: { $sum: "$commissionAmount" } } },
+      ]),
+      ReferralPayout.aggregate([
+        { $match: { referrer: payout.referrer, status: "PAID" } },
+        { $group: { _id: null, total: { $sum: "$amount" } } },
+      ]),
+    ]);
+    const liveCompleted = round2(earnAgg[0]?.total || 0);
+    const livePaid = round2(paidAgg[0]?.total || 0);
+    const liveUnpaid = Math.max(0, round2(liveCompleted - livePaid));
+    if (round2(payout.amount) > liveUnpaid) {
+      return res.status(409).json({
+        success: false,
+        message: `Requested amount (NGN ${round2(payout.amount).toLocaleString()}) exceeds the affiliate's current unpaid balance (NGN ${liveUnpaid.toLocaleString()}), likely due to a recent refund. Decline this request so they can withdraw their updated balance.`,
+      });
+    }
+
+    const referrer = await User.findById(payout.referrer)
+      .select("firstName surname email referralBankDetails referralRecipientCode")
+      .lean();
+
+    try {
+      const result = await executeReferralPaystackTransfer(payout, {
+        referrer,
+        staffActor,
+        notes,
+      });
+
+      await recordAdminAction({
+        req,
+        action:
+          result.payout.status === "PAID"
+            ? "REFERRAL_PAYOUT_SETTLED"
+            : "REFERRAL_PAYOUT_PAYSTACK_TRANSFER_INITIATED",
+        targetType: "ReferralPayout",
+        targetId: payout._id,
+        newValue: {
+          status: result.payout.status,
+          amount: payout.amount,
+          settlementMethod: "PAYSTACK_TRANSFER",
+          reference: result.payout.paystackTransfer?.reference,
+          providerStatus: result.providerStatus,
+        },
+      });
+
+      const plain = result.payout.toObject ? result.payout.toObject() : result.payout;
+      delete plain.receipt?.publicId;
+      return res.json({
+        success: true,
+        message: result.requiresOtp
+          ? "Paystack transfer initiated. Enter the OTP sent by Paystack to complete."
+          : result.payout.status === "PAID"
+            ? "Referral payout sent via Paystack transfer."
+            : "Paystack transfer initiated and pending confirmation.",
+        requiresOtp: result.requiresOtp,
+        transferCode: result.transferCode,
+        data: serializeReferralPayout(plain),
+      });
+    } catch (err) {
+      return res.status(err.statusCode || 502).json({
+        success: false,
+        message: err.message || "Could not initiate Paystack transfer.",
+      });
+    }
+  }
+
+  if (action === "FINALIZE_TRANSFER") {
+    const cleanOtp = typeof otp === "string" ? otp.trim() : "";
+    if (!/^\S{4,10}$/.test(cleanOtp)) {
+      return res.status(400).json({
+        success: false,
+        message: "Enter the valid OTP code sent by Paystack.",
+      });
+    }
+    const transferCode = payout.paystackTransfer?.transferCode;
+    if (!transferCode || payout.paystackTransfer?.status !== "otp") {
+      return res.status(409).json({
+        success: false,
+        message: "This payout is not awaiting Paystack OTP confirmation.",
+      });
+    }
+
+    try {
+      const gateway = paymentService.getPaymentGateway();
+      const transfer = await gateway.finalizeTransfer({ transferCode, otp: cleanOtp });
+      const providerStatus = String(transfer?.status || "").toLowerCase();
+      payout.paystackTransfer.status = providerStatus || "pending";
+      payout.paystackTransfer.finalizedAt = new Date();
+      payout.paystackTransfer.lastError = "";
+
+      if (providerStatus === "success") {
+        const refStr = payout.paystackTransfer.reference || transfer?.reference || transferCode;
+        payout.status = "PAID";
+        payout.settlementMethod = "PAYSTACK_TRANSFER";
+        payout.settlementReference = refStr;
+        payout.paidAt = new Date();
+        payout.processedBy = staffActor;
+        await payout.save();
+        await notifyReferralPayoutPaid(payout, refStr);
+      } else if (["failed", "reversed"].includes(providerStatus)) {
+        const failMsg = transfer?.reason || `Paystack returned status "${providerStatus}".`;
+        payout.paystackTransfer.lastError = failMsg;
+        await payout.save();
+        return res.status(502).json({ success: false, message: failMsg });
+      } else {
+        await payout.save();
+      }
+
+      await recordAdminAction({
+        req,
+        action: "REFERRAL_PAYOUT_PAYSTACK_TRANSFER_FINALIZED",
+        targetType: "ReferralPayout",
+        targetId: payout._id,
+        newValue: {
+          status: payout.status,
+          reference: payout.paystackTransfer.reference,
+          providerStatus,
+        },
+      });
+
+      const plain = payout.toObject ? payout.toObject() : payout;
+      delete plain.receipt?.publicId;
+      return res.json({
+        success: true,
+        message:
+          payout.status === "PAID"
+            ? "OTP confirmed and referral payout transferred via Paystack."
+            : "OTP submitted. Paystack transfer is now pending confirmation.",
+        data: serializeReferralPayout(plain),
+      });
+    } catch (err) {
+      const message = err.response?.data?.message || err.message || "Could not finalize Paystack transfer.";
+      payout.paystackTransfer.lastError = String(message).slice(0, 1000);
+      await payout.save().catch(() => {});
+      const providerStatus = err.response?.status;
+      return res.status(providerStatus && providerStatus >= 400 && providerStatus < 500 ? 400 : 502).json({
+        success: false,
+        message,
+      });
+    }
+  }
+
+  if (action === "RESEND_OTP") {
+    const transferCode = payout.paystackTransfer?.transferCode;
+    if (!transferCode || payout.paystackTransfer?.status !== "otp") {
+      return res.status(409).json({
+        success: false,
+        message: "This payout is not awaiting a Paystack OTP.",
+      });
+    }
+    try {
+      const gateway = paymentService.getPaymentGateway();
+      await gateway.resendTransferOtp({ transferCode, reason: "transfer" });
+      return res.json({ success: true, message: "Paystack OTP resent." });
+    } catch (err) {
+      const message = err.response?.data?.message || err.message || "Could not resend OTP.";
+      const providerStatus = err.response?.status;
+      return res.status(providerStatus && providerStatus >= 400 && providerStatus < 500 ? 400 : 502).json({
+        success: false,
+        message,
+      });
+    }
+  }
+
+  if (action === "SYNC_TRANSFER") {
+    const reference = payout.paystackTransfer?.reference;
+    if (!reference) {
+      return res.status(409).json({
+        success: false,
+        message: "No Paystack transfer has been initiated for this payout yet.",
+      });
+    }
+    try {
+      const gateway = paymentService.getPaymentGateway();
+      const verified = await gateway.verifyTransfer(reference);
+      const providerStatus = String(verified?.status || "").toLowerCase();
+      payout.paystackTransfer.status = providerStatus || payout.paystackTransfer.status;
+      if (providerStatus === "success") {
+        payout.status = "PAID";
+        payout.settlementMethod = "PAYSTACK_TRANSFER";
+        payout.settlementReference = reference;
+        payout.paidAt = new Date();
+        payout.processedBy = staffActor;
+        payout.paystackTransfer.lastError = "";
+        await payout.save();
+        await notifyReferralPayoutPaid(payout, reference);
+        await recordAdminAction({
+          req,
+          action: "REFERRAL_PAYOUT_SETTLED",
+          targetType: "ReferralPayout",
+          targetId: payout._id,
+          newValue: { status: "PAID", reference, providerStatus, synced: true },
+        });
+      } else if (["failed", "reversed"].includes(providerStatus)) {
+        payout.paystackTransfer.lastError =
+          verified?.reason || `Paystack returned status "${providerStatus}".`;
+        await payout.save();
+      } else {
+        await payout.save();
+      }
+
+      const plain = payout.toObject ? payout.toObject() : payout;
+      delete plain.receipt?.publicId;
+      return res.json({
+        success: true,
+        message:
+          payout.status === "PAID"
+            ? "Paystack confirmed transfer success. Payout marked settled."
+            : `Paystack transfer status: ${providerStatus || "pending"}.`,
+        data: serializeReferralPayout(plain),
+      });
+    } catch (err) {
+      const message = err.response?.data?.message || err.message || "Could not verify Paystack transfer.";
+      const providerStatus = err.response?.status;
+      return res.status(providerStatus && providerStatus >= 400 && providerStatus < 500 ? 400 : 502).json({
+        success: false,
+        message,
+      });
+    }
+  }
+
+  // action === "SETTLE" (manual receipt fallback)
   const refStr = typeof settlementReference === "string" ? settlementReference.trim() : "";
   if (refStr.length < 4 || refStr.length > 200) {
     return res.status(400).json({
@@ -780,6 +1278,7 @@ const settleOrRejectReferralPayout = asyncHandler(async (req, res) => {
       `management-receipts/referral-payouts/${payout.referrer}`,
     );
     payout.status = "PAID";
+    payout.settlementMethod = "MANUAL";
     payout.settlementReference = refStr;
     if (typeof notes === "string" && notes.trim()) {
       payout.notes = notes.trim().slice(0, 2000);

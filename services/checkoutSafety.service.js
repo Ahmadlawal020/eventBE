@@ -168,6 +168,13 @@ function validatePayment(booking, transaction, kind, buyerId) {
 // Booking, inventory and generated tickets commit together. Concurrent webhook/client
 // retries are serialized by MongoDB's transaction conflict retry.
 async function completePayment(reference, transaction, {buyerId, kind} = {}) {
+  const rawGatewayFee = Number(transaction?.fees);
+  const gatewayFeeMinor =
+    Number.isFinite(rawGatewayFee) && rawGatewayFee >= 0 ? Math.round(rawGatewayFee) : null;
+  const paymentChannel =
+    typeof transaction?.channel === "string" && transaction.channel.trim()
+      ? transaction.channel.trim().toLowerCase()
+      : null;
   return mongoose.connection.transaction(async session => {
     let booking = kind !== "EVENT_CENTER" ? await EventBooking.findOne({paymentReference:reference}).session(session) : null;
     let type = booking ? "EVENT_TICKET" : "EVENT_CENTER";
@@ -182,12 +189,16 @@ async function completePayment(reference, transaction, {buyerId, kind} = {}) {
       if (event && (event.occurrence || 0) !== (booking.occurrence || 0)) {
         if (booking.paymentStatus !== "COMPLETED") {
           booking.paymentStatus = "COMPLETED"; booking.status = "CANCELLED"; booking.paymentResolutionRequired = true;
+          if (gatewayFeeMinor !== null) booking.gatewayFeeMinor = gatewayFeeMinor;
+          if (paymentChannel) booking.paymentChannel = paymentChannel;
           booking.reservationExpiresAt = undefined; await booking.save({ session });
         }
         return { booking, type, conflict: true, changed: false };
       }
       if (event && event.status !== "CANCELLED" && (event.status === "COMPLETED" || (end != null && end <= Date.now())) && booking.paymentStatus !== "COMPLETED") {
         booking.paymentStatus = "COMPLETED"; booking.status = "CANCELLED"; booking.paymentResolutionRequired = true;
+        if (gatewayFeeMinor !== null) booking.gatewayFeeMinor = gatewayFeeMinor;
+        if (paymentChannel) booking.paymentChannel = paymentChannel;
         booking.reservationExpiresAt = undefined; await booking.save({ session });
         return { booking, type, conflict: true, changed: true };
       }
@@ -199,6 +210,8 @@ async function completePayment(reference, transaction, {buyerId, kind} = {}) {
         booking.paymentStatus = "COMPLETED";
         booking.status = "CANCELLED";
         booking.paymentResolutionRequired = true;
+        if (gatewayFeeMinor !== null) booking.gatewayFeeMinor = gatewayFeeMinor;
+        if (paymentChannel) booking.paymentChannel = paymentChannel;
         booking.reservationExpiresAt = undefined;
         await booking.save({ session });
         if (event && booking.totalAmount > 0) {
@@ -230,6 +243,8 @@ async function completePayment(reference, transaction, {buyerId, kind} = {}) {
     if (type === "EVENT_CENTER" && booking.status === "CANCELLED" && !booking.refund?.state && booking.cancellation?.refundMode !== "DIRECT") {
       booking.paymentStatus = "COMPLETED";
       booking.paymentResolutionRequired = true;
+      if (gatewayFeeMinor !== null) booking.gatewayFeeMinor = gatewayFeeMinor;
+      if (paymentChannel) booking.paymentChannel = paymentChannel;
       if (!booking.checkoutSubaccount) {
         booking.refund = { state: "QUEUED", requestedAt: new Date(), amountMinor: Math.round(booking.totalPrice.amount * 100) };
       }
@@ -239,6 +254,8 @@ async function completePayment(reference, transaction, {buyerId, kind} = {}) {
       if (booking.paymentStatus !== "COMPLETED") {
         booking.paymentStatus = "COMPLETED";
         booking.paymentResolutionRequired = true;
+        if (gatewayFeeMinor !== null) booking.gatewayFeeMinor = gatewayFeeMinor;
+        if (paymentChannel) booking.paymentChannel = paymentChannel;
         await booking.save({session});
       }
       return {booking,type,conflict:true,changed:false};
@@ -272,6 +289,8 @@ async function completePayment(reference, transaction, {buyerId, kind} = {}) {
         booking.paymentStatus = "COMPLETED";
         booking.status = "CANCELLED";
         booking.paymentResolutionRequired = true;
+        if (gatewayFeeMinor !== null) booking.gatewayFeeMinor = gatewayFeeMinor;
+        if (paymentChannel) booking.paymentChannel = paymentChannel;
         if (isReviewEscrow) {
           booking.refund = { state: "QUEUED", requestedAt: new Date(), amountMinor: Math.round(booking.totalPrice.amount * 100) };
         }
@@ -298,6 +317,8 @@ async function completePayment(reference, transaction, {buyerId, kind} = {}) {
     }
     if (changed) {
       booking.paymentStatus="COMPLETED";booking.referralPaymentAt=transaction.paid_at || new Date();
+      if (gatewayFeeMinor !== null) booking.gatewayFeeMinor = gatewayFeeMinor;
+      if (paymentChannel) booking.paymentChannel = paymentChannel;
       booking.reservationExpiresAt=undefined;
       await booking.save({session});
     }

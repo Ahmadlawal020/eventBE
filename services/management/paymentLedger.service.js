@@ -3,6 +3,82 @@ const EventCenterBooking = require("../../models/client/eventCenterBooking.schem
 const VenueRescheduleCheckout = require("../../models/client/venueRescheduleCheckout.schema");
 const { formatCsvRow, formatDateForCsv } = require("../csvExport.service");
 
+const round2 = (value) => Math.round(Number(value || 0) * 100) / 100;
+
+const PAYSTACK_CHANNEL_LABELS = Object.freeze({
+  bank_transfer: "Bank Transfer (Paystack)",
+  dedicated_nuban: "Bank Transfer (Paystack)",
+  card: "Card (Paystack)",
+  bank: "Bank Account (Paystack)",
+  ussd: "USSD (Paystack)",
+  qr: "QR Code (Paystack)",
+  mobile_money: "Mobile Money (Paystack)",
+  apple_pay: "Apple Pay (Paystack)",
+  payattitude: "Payattitude (Paystack)",
+});
+
+function titleCaseChannel(raw) {
+  return String(raw || "")
+    .trim()
+    .toLowerCase()
+    .split(/[_\s-]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+}
+
+function resolvePaymentMethodDisplay(record = {}) {
+  const amount =
+    typeof record.ledgerAmount === "number"
+      ? record.ledgerAmount
+      : record.paymentType === "event"
+        ? Number(record.totalAmount || 0) / 100
+        : Number(record.totalPrice?.amount || 0);
+  if (
+    record.saleChannel === "COMP" ||
+    record.paymentMethod === "FREE" ||
+    amount === 0
+  ) {
+    return "Free / Comp";
+  }
+
+  if (["MANUAL", "MERCHANT"].includes(record.saleChannel)) {
+    const manual = String(
+      record.customerPaymentMethod || record.paymentMethod || "",
+    )
+      .trim()
+      .toUpperCase();
+    if (manual === "CASH") return "Cash (Manual)";
+    if (manual === "POS") return "POS (Manual)";
+    if (manual === "TRANSFER" || manual === "BANK_TRANSFER") {
+      return "Bank Transfer (Manual)";
+    }
+    if (manual === "OTHER") return "Other (Manual)";
+    return "Manual Sale";
+  }
+
+  const channel = String(record.paymentChannel || "").trim().toLowerCase();
+  if (channel) {
+    return PAYSTACK_CHANNEL_LABELS[channel] || `${titleCaseChannel(channel)} (Paystack)`;
+  }
+
+  return "Online Checkout (Paystack)";
+}
+
+function enrichPaymentRecord(record) {
+  const isEvent = record.paymentType === "event";
+  const gatewayFeeMajor = round2(Number(record.gatewayFeeMinor || 0) / 100);
+  const buyerGatewayFeeMajor = isEvent
+    ? round2(Number(record.buyerGatewayFeeAmount || 0) / 100)
+    : round2(Number(record.buyerGatewayFeeAmount || 0));
+  return {
+    ...record,
+    paymentMethodLabel: resolvePaymentMethodDisplay(record),
+    gatewayFeeMajor,
+    buyerGatewayFeeMajor,
+  };
+}
+
 const countStatus = (status) => ({
   $sum: { $cond: [{ $eq: ["$paymentStatus", status] }, 1, 0] },
 });
@@ -66,7 +142,12 @@ const paymentProjection = (type, isRescheduleCheckout = false) => {
               {
                 $subtract: [
                   { $ifNull: ["$totalPrice.amount", 0] },
-                  { $ifNull: ["$platformFeeAmount", 0] },
+                  {
+                    $add: [
+                      { $ifNull: ["$platformFeeAmount", 0] },
+                      { $ifNull: ["$buyerGatewayFeeAmount", 0] },
+                    ],
+                  },
                 ],
               },
             ],
@@ -127,6 +208,11 @@ const paymentProjection = (type, isRescheduleCheckout = false) => {
     refund: 1,
     paymentResolutionRequired: 1,
     paymentMethod: 1,
+    paymentChannel: 1,
+    customerPaymentMethod: 1,
+    settlementModel: 1,
+    gatewayFeeMinor: 1,
+    buyerGatewayFeeAmount: 1,
     paymentReference: 1,
     createdAt: 1,
     updatedAt: 1,
@@ -304,9 +390,10 @@ async function paymentLedger({ query, type, page, limit }) {
     }
   }
 
+  const payments = result.payments.map(enrichPaymentRecord);
   const metrics = summarizeMetrics(result.metrics);
   return {
-    payments: result.payments,
+    payments,
     metrics,
     pagination: {
       total: metrics.total,
@@ -325,10 +412,14 @@ function formatPaymentLedgerCsv(payments = []) {
     "Customer",
     "Customer Email",
     "Reference",
+    "Payment Method",
+    "Sale Channel",
+    "Settlement Model",
     "Payment Status",
     "Booking Status",
     "Gross Amount",
     "Platform Fee",
+    "Processing Fee",
     "Organiser Net Share",
     "Currency",
   ];
@@ -344,6 +435,12 @@ function formatPaymentLedgerCsv(payments = []) {
     const buyerName = p.buyer
       ? [p.buyer.firstName, p.buyer.surname].filter(Boolean).join(" ") || p.buyer.email || ""
       : "";
+    const processingFee =
+      typeof p.gatewayFeeMajor === "number" && p.gatewayFeeMajor > 0
+        ? p.gatewayFeeMajor
+        : typeof p.buyerGatewayFeeMajor === "number"
+          ? p.buyerGatewayFeeMajor
+          : Number(p.gatewayFeeMinor || 0) / 100;
     lines.push(
       formatCsvRow([
         formatDateForCsv(p.createdAt),
@@ -357,10 +454,14 @@ function formatPaymentLedgerCsv(payments = []) {
         buyerName,
         p.buyer?.email || "",
         p.paymentReference || String(p._id),
+        p.paymentMethodLabel || resolvePaymentMethodDisplay(p),
+        p.saleChannel || "ONLINE",
+        p.settlementModel || "",
         p.paymentStatus || "",
         p.paymentResolutionRequired ? "UNDER_REVIEW" : p.status || "",
         Number(p.ledgerAmount || 0).toFixed(2),
         Number(p.platformFeeMajor || 0).toFixed(2),
+        Number(processingFee || 0).toFixed(2),
         Number(p.organiserShareMajor || 0).toFixed(2),
         p.ledgerCurrency || p.currency || p.totalPrice?.currency || "NGN",
       ]),
@@ -369,4 +470,10 @@ function formatPaymentLedgerCsv(payments = []) {
   return lines.join("\r\n") + "\r\n";
 }
 
-module.exports = { paymentLedger, summarizeMetrics, formatPaymentLedgerCsv };
+module.exports = {
+  paymentLedger,
+  summarizeMetrics,
+  formatPaymentLedgerCsv,
+  resolvePaymentMethodDisplay,
+  enrichPaymentRecord,
+};

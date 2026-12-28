@@ -141,12 +141,16 @@ async function initialProfile(userId, pref, user, now) {
 }
 function parseContext(query, pref) {
   const context = { city: pref.city || "", countryCode: pref.countryCode || "" };
-  if (!context.city && query.nearbyCity !== undefined) {
-    if (typeof query.nearbyCity !== "string" || query.nearbyCity.length > 100) throw P.fail("Invalid city.");
-    context.city = query.nearbyCity.trim();
-    if (!context.countryCode && query.nearbyCountryCode !== undefined) {
-      if (typeof query.nearbyCountryCode !== "string" || !/^[A-Z]{2}$/.test(query.nearbyCountryCode)) throw P.fail("Invalid country.");
-      context.countryCode = query.nearbyCountryCode;
+  if (!context.city && typeof query.nearbyCity === "string") {
+    const trimmedCity = query.nearbyCity.trim();
+    if (trimmedCity && trimmedCity.length <= 100) {
+      context.city = trimmedCity;
+      if (!context.countryCode && typeof query.nearbyCountryCode === "string") {
+        const normalizedCode = query.nearbyCountryCode.trim().toUpperCase();
+        if (/^[A-Z]{2}$/.test(normalizedCode)) {
+          context.countryCode = normalizedCode;
+        }
+      }
     }
   }
   if (query.city !== undefined) {
@@ -237,14 +241,11 @@ async function home(userId, query = {}, options = {}) {
     candidates(Event, combine(BASE, verifiedFilter, activeEventSchedule(now)), EVENT_FIELDS, "eventType", eventInterests, context, { "schedule.from": 1, _id: 1 }, strictLocation, poolLimit, userId),
     candidates(Venue, { ...BASE, ...verifiedFilter, archivedAt: null }, VENUE_FIELDS, "venueType", venueInterests, context, { createdAt: -1, _id: -1 }, strictLocation, poolLimit, userId),
   ]);
-  const [tickets, counts, owned] = await Promise.all([
+  const [tickets, counts] = await Promise.all([
     TicketType.find({ eventId: { $in: events.map(e => e._id) }, salesStartAt: { $lte: now }, salesEndAt: { $gt: now } })
       .select("eventId ticketType price donationRange currency salesStartAt salesEndAt soldQuantity totalQuantity perTransactionLimit").lean(),
     capacityCounts(events),
-    userId ? UserTicket.find({ owner: userId, eventId: { $in: events.map(e => e._id) }, status: { $in: ["UNREDEEMED", "REDEEMED"] } })
-      .select("eventId occurrence").lean() : [],
   ]);
-  const ownedSet = new Set(owned.map(t => t.eventId+":"+(t.occurrence || 0)));
   const currencies = (process.env.PAYSTACK_SUPPORTED_CURRENCIES || "NGN").split(",").map(s => s.trim().toUpperCase());
   const eventCards = [];
   for (const event of events) {
@@ -252,7 +253,7 @@ async function home(userId, query = {}, options = {}) {
     const isManaged = P.managed(event, userId);
     const key = event._id+":"+(event.occurrence || 0);
     if (!P.eventEligible(event,now)) continue;
-    if (!isManaged && (!P.ageEligible(event,user?.dob,now) || ownedSet.has(key))) continue;
+    if (!isManaged && !P.ageEligible(event,user?.dob,now)) continue;
     const remaining = event.capacity == null ? Infinity : event.capacity - (counts.get(key) || 0);
     if (!isManaged && remaining < 1) continue;
     const options = tickets.filter(t => String(t.eventId) === String(event._id) && P.sellable(t,now,currencies) &&
@@ -310,6 +311,7 @@ async function home(userId, query = {}, options = {}) {
     location:{ city:item.location?.city, country:item.location?.country, addressString:item.location?.addressString },
     images:(item.images || []).slice(0,1).map(i => ({ url:i.url })), capacity:item.capacity?.max,
     price:item.price, admission:item.admission, reason:item.reason, createdAt:item.createdAt,
+    isMunasabaVerified:isListingMunasabaVerified(item, item.type === "event" ? "event" : "event-center"),
   });
   return { success:true, requestId, algorithmVersion:P.VERSION, trackingEnabled,
     preferenceRevision:pref.revision, locationLabel:[context.city,context.countryCode].filter(Boolean).join(", "),

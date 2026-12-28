@@ -43,6 +43,22 @@ const referralPayoutSchema = new mongoose.Schema(
       default: "",
       maxlength: 2000,
     },
+    settlementMethod: {
+      type: String,
+      enum: ["PAYSTACK_TRANSFER", "MANUAL"],
+      default: "PAYSTACK_TRANSFER",
+    },
+    paystackTransfer: {
+      recipientCode: { type: String, default: null },
+      transferCode: { type: String, default: null },
+      reference: { type: String, default: null },
+      status: { type: String, default: null },
+      initiatedAt: { type: Date, default: null },
+      initiatedBy: { type: mongoose.Schema.Types.ObjectId, ref: "Staff", default: null },
+      finalizedAt: { type: Date, default: null },
+      attempts: { type: Number, default: 0 },
+      lastError: { type: String, default: "" },
+    },
     receipt: {
       publicId: { type: String, select: false },
       format: { type: String },
@@ -74,6 +90,7 @@ const referralPayoutSchema = new mongoose.Schema(
 );
 
 referralPayoutSchema.index({ referrer: 1, status: 1, createdAt: -1 });
+referralPayoutSchema.index({ "paystackTransfer.reference": 1 }, { sparse: true });
 referralPayoutSchema.index(
   { referrer: 1 },
   { unique: true, partialFilterExpression: { status: "REQUESTED" } },

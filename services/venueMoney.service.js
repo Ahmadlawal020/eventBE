@@ -30,7 +30,7 @@ function venueMoney(bookings, refunds = [], manualBookings = []) {
     const r = row(b.totalPrice?.currency || "NGN");
     if (!["COMPLETED", "REFUNDED", "FAILED_REFUND"].includes(b.paymentStatus)) continue;
     if (b.paymentResolutionRequired === true || b.status === "PENDING_REVIEW") continue;
-    const gross = minor(b.totalPrice.amount);
+    const gross = Math.max(0, minor(b.totalPrice.amount) - minor(b.buyerGatewayFeeAmount));
     r.grossCollections += gross;
     if (b.rescheduleLedger) {
       const ledger = b.rescheduleLedger;
@@ -71,7 +71,7 @@ function venueMoney(bookings, refunds = [], manualBookings = []) {
 function organiserShareMinor(b) {
   if (Number.isFinite(b.organiserPayoutAmount)) return minor(b.organiserPayoutAmount);
   if (Number.isFinite(b.subtotalPrice?.amount)) return minor(b.subtotalPrice.amount);
-  return Math.max(0, minor(b.totalPrice?.amount) - minor(b.platformFeeAmount));
+  return Math.max(0, minor(b.totalPrice?.amount) - minor(b.platformFeeAmount) - minor(b.buyerGatewayFeeAmount));
 }
 
 function venueMoneyBreakdown(bookings = [], refunds = [], manualBookings = [], operations = []) {
@@ -157,7 +157,7 @@ function venueMoneyBreakdown(bookings = [], refunds = [], manualBookings = [], o
         .reduce((n, f) => n + (f.amountMinor || 0), 0);
 
       if (b.status !== "CANCELLED") {
-        const gross = minor(b.totalPrice?.amount);
+        const gross = Math.max(0, minor(b.totalPrice?.amount) - minor(b.buyerGatewayFeeAmount));
         const rawExtra = (ledger.payments || [])
           .filter((p) => p.kind === "PAYMENT")
           .reduce((n, p) => n + (p.amountMinor || 0), 0);
@@ -254,7 +254,7 @@ function venuePeriodMoney(bookings = [], refunds = [], manualBookings = [], oper
     const providerRefundPending = !providerRefunded && Boolean(b.refund?.state);
     if (providerRefunded || providerRefundPending) continue;
     const r = row(b.totalPrice?.currency || "NGN");
-    const gross = minor(b.totalPrice?.amount);
+    const gross = Math.max(0, minor(b.totalPrice?.amount) - minor(b.buyerGatewayFeeAmount));
     const collectedAt = b.referralPaymentAt || b.createdAt;
     if (inPeriod(collectedAt)) {
       r.grossCollections += gross;
@@ -325,7 +325,7 @@ async function loadVenueMoney(venueIds, manualBookings = []) {
   const ids = venueIds.map(String);
   const [bookings, refunds, allOperations] = await Promise.all([
     require("../models/client/eventCenterBooking.schema").find({ eventCenter: { $in: venueIds } })
-      .select("eventCenter bookingUnit bookingMode totalPrice subtotalPrice organiserPayoutAmount paymentStatus paymentResolutionRequired platformFeeAmount refund cancellation referralPaymentAt createdAt updatedAt status").lean(),
+      .select("eventCenter bookingUnit bookingMode totalPrice subtotalPrice organiserPayoutAmount paymentStatus paymentResolutionRequired platformFeeAmount buyerGatewayFeeAmount paymentChannel refund cancellation referralPaymentAt createdAt updatedAt status").lean(),
     require("../models/client/eventCenterRefund.schema").find({ eventCenterId: { $in: venueIds } })
       .select("eventCenterId bookingId amountMinor currency markedPaidAt confirmedAt status sentMinor confirmedMinor installments").lean(),
     require("../models/client/bookingOperations.schema").find({ eventCenter: { $in: venueIds } }).lean(),

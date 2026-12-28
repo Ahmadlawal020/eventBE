@@ -146,12 +146,12 @@ const validateEventPayload = (
   if (shouldValidate("ageRestriction")) {
     const { minAge, maxAge } = payload.ageRestriction || {};
     for (const age of [minAge, maxAge]) {
-      if (age !== undefined && (!Number.isInteger(age) || age < 0)) {
+      if (age != null && (!Number.isInteger(age) || age < 0)) {
         errors.push("Ages must be non-negative whole numbers");
         break;
       }
     }
-    if (minAge !== undefined && maxAge !== undefined && maxAge < minAge) {
+    if (minAge != null && maxAge != null && maxAge < minAge) {
       errors.push("Maximum age cannot be below minimum age");
     }
   }

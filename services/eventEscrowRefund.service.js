@@ -3,7 +3,82 @@ const mongoose = require("mongoose");
 const EventBooking = require("../models/client/eventBooking.schema");
 const EventPayout = require("../models/client/eventPayout.schema");
 const EventRefundBatch = require("../models/client/eventRefundBatch.schema");
+const UserEventTicket = require("../models/client/userEventTicket.schema");
+const User = require("../models/client/user.schema");
 const { getPaymentGateway } = require("./payment");
+
+const CANCELLED_EVENT_FREEZE_REASON =
+  "Event cancelled after ticket check-in; management review required before releasing retained escrow.";
+
+function isTransferredEventTicket(ticket, booking) {
+  if (Array.isArray(ticket?.transferHistory) && ticket.transferHistory.length > 0) {
+    return true;
+  }
+  if (
+    ticket?.owner &&
+    booking?.buyer &&
+    String(ticket.owner) !== String(booking.buyer)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function allocateBookingTicketNetShares(booking, bookingTickets = []) {
+  const shares = new Map();
+  if (!Array.isArray(bookingTickets) || !bookingTickets.length) return shares;
+
+  const sorted = [...bookingTickets].sort((a, b) =>
+    String(a._id).localeCompare(String(b._id)),
+  );
+  const bookingNetMinor = computeEscrowBookingRefundMinor(booking);
+  if (bookingNetMinor <= 0) {
+    for (const t of sorted) shares.set(String(t._id), 0);
+    return shares;
+  }
+
+  const itemUnitByType = new Map();
+  for (const item of booking?.items || []) {
+    const typeKey = String(item.ticketId);
+    const qty = Math.max(1, Number(item.quantity || 1));
+    const lineGross =
+      item.subtotalAmount ??
+      item.totalPrice ??
+      Number(item.pricePerUnit || 0) * qty;
+    const unitGross = Math.round(Number(lineGross || 0) / qty);
+    if (Number.isFinite(unitGross) && unitGross > 0) {
+      itemUnitByType.set(typeKey, unitGross);
+    }
+  }
+
+  const weights = sorted.map((t) => {
+    const fromItem = itemUnitByType.get(String(t.ticketTypeId));
+    if (fromItem && fromItem > 0) return fromItem;
+    const fromSnap = Math.round(Number(t.ticketSnapshot?.price?.amount || 0) * 100);
+    if (Number.isFinite(fromSnap) && fromSnap > 0) return fromSnap;
+    return 1;
+  });
+
+  const totalWeight = weights.reduce((sum, w) => sum + w, 0);
+  if (totalWeight <= 0) {
+    for (const t of sorted) shares.set(String(t._id), 0);
+    return shares;
+  }
+
+  let runningWeight = 0;
+  let previousAllocated = 0;
+  for (let i = 0; i < sorted.length; i += 1) {
+    runningWeight += weights[i];
+    const cumulativeAllocated =
+      i === sorted.length - 1
+        ? bookingNetMinor
+        : Math.round((bookingNetMinor * runningWeight) / totalWeight);
+    const share = Math.max(0, cumulativeAllocated - previousAllocated);
+    previousAllocated = cumulativeAllocated;
+    shares.set(String(sorted[i]._id), share);
+  }
+  return shares;
+}
 
 const fail = (message, statusCode = 400) =>
   Object.assign(new Error(message), { statusCode });
@@ -18,12 +93,16 @@ function computeEscrowBookingRefundMinor(
     0,
     Math.round(Number(booking.platformFeeAmount || 0)),
   );
-  // Confirmed rule: refund ticket price minus platform fee.
+  const buyerGatewayFee = Math.max(
+    0,
+    Math.round(Number(booking.buyerGatewayFeeAmount || 0)),
+  );
+  // Confirmed rule: refund ticket price minus platform fee (and excluding non-refundable Paystack processing fee).
   // organiserPayoutAmount already equals ticket price minus platform fee when present;
-  // otherwise derive totalAmount - platformFeeAmount (clamped to [0, totalAmount]).
+  // otherwise derive totalAmount - platformFeeAmount - buyerGatewayFeeAmount (clamped to [0, totalAmount]).
   const baseNet = Number.isFinite(booking.organiserPayoutAmount)
     ? Math.max(0, Math.round(booking.organiserPayoutAmount))
-    : Math.max(0, totalAmount - platformFee);
+    : Math.max(0, totalAmount - platformFee - buyerGatewayFee);
   const capped = Math.min(baseNet, totalAmount);
 
   if (
@@ -50,12 +129,12 @@ async function stageEscrowEventRefunds({ event, bookings, tickets = [], session 
     : await payoutQuery;
 
   const alreadyDisbursedCurrencies = new Set();
+  const existingPayoutByCurrency = new Map();
   for (const p of existingPayouts || []) {
-    if (["HOLDING", "READY", "FROZEN"].includes(p.status)) {
-      p.status = "CANCELLED";
-      await p.save(session ? { session } : {});
-    } else if (["SUBMITTING", "PENDING", "SUCCESS"].includes(p.status)) {
-      alreadyDisbursedCurrencies.add(String(p.currency || "NGN").toUpperCase());
+    const curr = String(p.currency || "NGN").toUpperCase();
+    existingPayoutByCurrency.set(curr, p);
+    if (["SUBMITTING", "PENDING", "SUCCESS"].includes(p.status)) {
+      alreadyDisbursedCurrencies.add(curr);
     }
   }
 
@@ -63,13 +142,21 @@ async function stageEscrowEventRefunds({ event, bookings, tickets = [], session 
   const stagedBookings = [];
   const fallbackManualBookings = [];
   const batchGroups = new Map();
+  const retainedGroups = new Map();
 
   for (const booking of bookings) {
+    if ((booking.occurrence || 0) !== occurrence) continue;
     const currency = String(booking.currency || "NGN").toUpperCase();
     if (alreadyDisbursedCurrencies.has(currency)) {
       fallbackManualBookings.push(booking);
       continue;
     }
+
+    const bookingFeeMinor = Math.max(
+      0,
+      Math.round(Number(booking.platformFeeAmount || 0)),
+    );
+    const bookingNetMinor = computeEscrowBookingRefundMinor(booking);
 
     const bookingTickets = tickets.filter(
       (t) =>
@@ -81,30 +168,199 @@ async function stageEscrowEventRefunds({ event, bookings, tickets = [], session 
     );
 
     const hasTicketRecords = bookingTickets.length > 0;
-    if (hasTicketRecords && eligibleTickets.length === 0) continue;
+    let originalChannelTickets = [];
+    let transferredEntries = [];
+    let originalChannelRefundMinor = 0;
+    let transferredRefundMinor = 0;
 
-    const refundMinor = computeEscrowBookingRefundMinor(
-      booking,
-      hasTicketRecords ? eligibleTickets.length : null,
-      hasTicketRecords ? bookingTickets.length : null,
-    );
-    if (refundMinor <= 0) continue;
+    if (hasTicketRecords) {
+      const shareByTicketId = allocateBookingTicketNetShares(
+        booking,
+        bookingTickets,
+      );
+      originalChannelTickets = eligibleTickets.filter(
+        (t) => !isTransferredEventTicket(t, booking),
+      );
+      const transferredTickets = eligibleTickets.filter((t) =>
+        isTransferredEventTicket(t, booking),
+      );
+      originalChannelRefundMinor = originalChannelTickets.reduce(
+        (sum, t) => sum + (shareByTicketId.get(String(t._id)) || 0),
+        0,
+      );
+      transferredEntries = transferredTickets
+        .map((t) => ({
+          ticket: t,
+          originalBuyer: booking.buyer,
+          amountMinor: shareByTicketId.get(String(t._id)) || 0,
+        }))
+        .filter((e) => e.amountMinor > 0);
+      transferredRefundMinor = transferredEntries.reduce(
+        (sum, e) => sum + e.amountMinor,
+        0,
+      );
+    } else {
+      originalChannelRefundMinor = computeEscrowBookingRefundMinor(booking);
+    }
+
+    const totalRefundForBooking =
+      originalChannelRefundMinor + transferredRefundMinor;
+    const retainedNetMinor = Math.max(0, bookingNetMinor - totalRefundForBooking);
+    if (retainedNetMinor > 0) {
+      const retainedFeeMinor =
+        retainedNetMinor === bookingNetMinor
+          ? bookingFeeMinor
+          : bookingNetMinor > 0
+            ? Math.round((bookingFeeMinor * retainedNetMinor) / bookingNetMinor)
+            : 0;
+      const retainedGrossMinor = retainedNetMinor + retainedFeeMinor;
+      let retainedGroup = retainedGroups.get(currency);
+      if (!retainedGroup) {
+        retainedGroup = {
+          netMinor: 0,
+          grossMinor: 0,
+          feeMinor: 0,
+          bookingIds: [],
+          sampleDestination: null,
+        };
+        retainedGroups.set(currency, retainedGroup);
+      }
+      retainedGroup.netMinor += retainedNetMinor;
+      retainedGroup.grossMinor += retainedGrossMinor;
+      retainedGroup.feeMinor += retainedFeeMinor;
+      retainedGroup.bookingIds.push(booking._id);
+      if (
+        !retainedGroup.sampleDestination &&
+        booking.payoutDestination?.accountNumber &&
+        booking.payoutDestination?.bankCode
+      ) {
+        retainedGroup.sampleDestination = booking.payoutDestination;
+      }
+    }
+
+    if (originalChannelRefundMinor <= 0 && transferredEntries.length === 0) {
+      continue;
+    }
 
     let group = batchGroups.get(currency);
     if (!group) {
       group = {
         currency,
         bookings: [],
+        transferredOnlyBookings: [],
         totalTickets: 0,
         totalRefundMinor: 0,
+        transferredTickets: [],
+        transferredTicketsCount: 0,
+        transferredRefundMinor: 0,
       };
       batchGroups.set(currency, group);
     }
-    group.bookings.push({ booking, refundMinor });
-    group.totalTickets += hasTicketRecords
-      ? eligibleTickets.length
-      : (booking.items || []).reduce((sum, i) => sum + Number(i.quantity || 0), 0);
-    group.totalRefundMinor += refundMinor;
+
+    if (originalChannelRefundMinor > 0) {
+      group.bookings.push({ booking, refundMinor: originalChannelRefundMinor });
+      group.totalTickets += hasTicketRecords
+        ? originalChannelTickets.length
+        : (booking.items || []).reduce(
+            (sum, i) => sum + Number(i.quantity || 0),
+            0,
+          );
+      group.totalRefundMinor += originalChannelRefundMinor;
+    } else if (transferredEntries.length > 0 && retainedNetMinor <= 0) {
+      group.transferredOnlyBookings.push(booking);
+    }
+
+    if (transferredEntries.length > 0) {
+      group.transferredTickets.push(...transferredEntries);
+      group.transferredTicketsCount += transferredEntries.length;
+      group.transferredRefundMinor += transferredRefundMinor;
+    }
+  }
+
+  for (const p of existingPayouts || []) {
+    if (!["HOLDING", "READY", "FROZEN"].includes(p.status)) continue;
+    const curr = String(p.currency || "NGN").toUpperCase();
+    const retained = retainedGroups.get(curr);
+    if (!retained || retained.netMinor <= 0) {
+      p.status = "CANCELLED";
+      await p.save(session ? { session } : {});
+    } else {
+      p.amountMinor = retained.netMinor;
+      p.grossMinor = retained.grossMinor;
+      p.platformFeeMinor = retained.feeMinor;
+      p.bookingCount = retained.bookingIds.length;
+      p.bookingIds = retained.bookingIds;
+      if (p.status !== "FROZEN") {
+        p.status = "FROZEN";
+        p.frozenAt = now;
+        p.freezeReason = CANCELLED_EVENT_FREEZE_REASON;
+      } else if (!p.freezeReason) {
+        p.freezeReason = CANCELLED_EVENT_FREEZE_REASON;
+      }
+      await p.save(session ? { session } : {});
+    }
+  }
+
+  for (const [curr, retained] of retainedGroups.entries()) {
+    if (
+      retained.netMinor <= 0 ||
+      existingPayoutByCurrency.has(curr) ||
+      alreadyDisbursedCurrencies.has(curr)
+    ) {
+      continue;
+    }
+
+    let destination = retained.sampleDestination;
+    if (!destination?.accountNumber || !destination?.bankCode) {
+      const bookingQuery = EventBooking.findOne({
+        _id: { $in: retained.bookingIds },
+      }).select("+payoutDestination");
+      const bookingWithDest =
+        session && bookingQuery?.session
+          ? await bookingQuery.session(session)
+          : await bookingQuery;
+      destination = bookingWithDest?.payoutDestination || null;
+    }
+    if (!destination?.accountNumber || !destination?.bankCode) {
+      const ownerQuery = User.findById(event.createdBy).select("bankDetails");
+      const owner =
+        session && ownerQuery?.session
+          ? await ownerQuery.session(session)
+          : await ownerQuery;
+      destination = owner?.bankDetails || null;
+    }
+    if (destination?.accountNumber && destination?.bankCode) {
+      const {
+        computeEventReleaseEligibleAt,
+        buildEventPayoutReference,
+        readEventReleaseDelayHours,
+      } = require("./eventPayout.service");
+      const delayHours = await readEventReleaseDelayHours();
+      const releaseEligibleAt = computeEventReleaseEligibleAt(event, delayHours);
+      const reference = buildEventPayoutReference(event._id, occurrence, curr);
+      await EventPayout.create(
+        [
+          {
+            event: event._id,
+            occurrence,
+            organiser: event.createdBy,
+            reference,
+            amountMinor: retained.netMinor,
+            grossMinor: retained.grossMinor,
+            platformFeeMinor: retained.feeMinor,
+            bookingCount: retained.bookingIds.length,
+            bookingIds: retained.bookingIds,
+            currency: curr,
+            destination,
+            status: "FROZEN",
+            frozenAt: now,
+            freezeReason: CANCELLED_EVENT_FREEZE_REASON,
+            releaseEligibleAt,
+          },
+        ],
+        session ? { session } : {},
+      );
+    }
   }
 
   const batches = [];
@@ -125,11 +381,13 @@ async function stageEscrowEventRefunds({ event, bookings, tickets = [], session 
             eventId: event._id,
             occurrence,
             organiser: event.createdBy,
-            status: "PENDING_APPROVAL",
+            status: group.bookings.length > 0 ? "PENDING_APPROVAL" : "PROCESSING",
             currency: group.currency,
             totalBookings: group.bookings.length,
             totalTickets: group.totalTickets,
             totalRefundMinor: group.totalRefundMinor,
+            transferredTicketsCount: group.transferredTicketsCount,
+            transferredRefundMinor: group.transferredRefundMinor,
           },
         ],
         session ? { session } : {},
@@ -140,9 +398,52 @@ async function stageEscrowEventRefunds({ event, bookings, tickets = [], session 
       batch.totalTickets = (batch.totalTickets || 0) + group.totalTickets;
       batch.totalRefundMinor =
         (batch.totalRefundMinor || 0) + group.totalRefundMinor;
+      batch.transferredTicketsCount =
+        (batch.transferredTicketsCount || 0) + group.transferredTicketsCount;
+      batch.transferredRefundMinor =
+        (batch.transferredRefundMinor || 0) + group.transferredRefundMinor;
       await batch.save(session ? { session } : {});
     }
     batches.push(batch);
+
+    for (const entry of group.transferredTickets) {
+      await UserEventTicket.updateOne(
+        { _id: entry.ticket._id },
+        {
+          $set: {
+            escrowRefund: {
+              required: true,
+              batchId: batch._id,
+              originalBuyer: entry.originalBuyer,
+              amountMinor: entry.amountMinor,
+              currency: group.currency,
+              status: "AWAITING_HOLDER_BANK_DETAILS",
+            },
+          },
+        },
+        session ? { session } : {},
+      );
+    }
+
+    for (const b of group.transferredOnlyBookings) {
+      b.status = "CANCELLED";
+      b.paymentResolutionRequired = false;
+      if (typeof b.save === "function") {
+        await b.save(session ? { session } : {});
+      } else {
+        await EventBooking.updateOne(
+          { _id: b._id },
+          {
+            $set: {
+              status: "CANCELLED",
+              paymentResolutionRequired: false,
+            },
+          },
+          session ? { session } : {},
+        );
+      }
+      stagedBookings.push(b);
+    }
 
     for (const { booking, refundMinor } of group.bookings) {
       booking.status = "CANCELLED";
@@ -224,10 +525,15 @@ function refundOutcome(refund, booking) {
 
 async function refreshBatchCounters(batchId) {
   if (!batchId) return;
-  const rows = await EventBooking.find({ "refund.batchId": batchId })
-    .select("refund.state")
-    .lean();
-  if (!rows.length) return;
+  const [rows, ticketRows] = await Promise.all([
+    EventBooking.find({ "refund.batchId": batchId })
+      .select("refund.state")
+      .lean(),
+    UserEventTicket.find({ "escrowRefund.batchId": batchId })
+      .select("escrowRefund.status")
+      .lean(),
+  ]);
+  if (!rows.length && !ticketRows.length) return;
   const processedCount = rows.filter((r) => r.refund?.state === "PROCESSED").length;
   const needsAttentionCount = rows.filter(
     (r) => r.refund?.state === "NEEDS_ATTENTION",
@@ -235,9 +541,13 @@ async function refreshBatchCounters(batchId) {
   const inFlightCount = rows.filter((r) =>
     ["PENDING_APPROVAL", "QUEUED", "SUBMITTING", "PENDING"].includes(r.refund?.state),
   ).length;
+  const transferredSettledCount = ticketRows.filter(
+    (t) => t.escrowRefund?.status === "SETTLED",
+  ).length;
+  const transferredPendingCount = ticketRows.length - transferredSettledCount;
 
-  const update = { processedCount, needsAttentionCount };
-  if (inFlightCount === 0) {
+  const update = { processedCount, needsAttentionCount, transferredSettledCount };
+  if (inFlightCount === 0 && transferredPendingCount === 0) {
     update.status =
       needsAttentionCount > 0 ? "COMPLETED_WITH_ISSUES" : "COMPLETED";
     update.completedAt = new Date();
@@ -403,6 +713,8 @@ async function processEventEscrowRefunds() {
 
 module.exports = {
   computeEscrowBookingRefundMinor,
+  isTransferredEventTicket,
+  allocateBookingTicketNetShares,
   stageEscrowEventRefunds,
   triggerEventRefundBatch,
   refreshBatchCounters,

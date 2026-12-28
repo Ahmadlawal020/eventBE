@@ -96,6 +96,44 @@ class PaystackAdapter extends PaymentGateway {
     return response.data.data;
   }
 
+  async finalizeTransfer({ transferCode, otp }) {
+    this._ensureKey();
+    const code = typeof transferCode === "string" ? transferCode.trim() : "";
+    const token = typeof otp === "string" ? otp.trim() : "";
+    if (!code) {
+      throw Object.assign(new Error("transferCode is required."), { statusCode: 400 });
+    }
+    if (!token) {
+      throw Object.assign(new Error("OTP is required to finalize the transfer."), { statusCode: 400 });
+    }
+    const response = await axios.post(
+      `${this.baseUrl}/transfer/finalize_transfer`,
+      { transfer_code: code, otp: token },
+      { headers: this._headers(), timeout: 30000 },
+    );
+    if (!response.data.status) {
+      throw new Error(response.data.message || "Could not finalize transfer with OTP.");
+    }
+    return response.data.data;
+  }
+
+  async resendTransferOtp({ transferCode, reason = "transfer" }) {
+    this._ensureKey();
+    const code = typeof transferCode === "string" ? transferCode.trim() : "";
+    if (!code) {
+      throw Object.assign(new Error("transferCode is required."), { statusCode: 400 });
+    }
+    const response = await axios.post(
+      `${this.baseUrl}/transfer/resend_otp`,
+      { transfer_code: code, reason },
+      { headers: this._headers(), timeout: 30000 },
+    );
+    if (!response.data.status) {
+      throw new Error(response.data.message || "Could not resend transfer OTP.");
+    }
+    return response.data;
+  }
+
   async verifyPayment(reference) {
     this._ensureKey();
 
@@ -185,6 +223,67 @@ class PaystackAdapter extends PaymentGateway {
       throw new Error(response.data.message || "Could not fetch Paystack balance.");
     }
 
+    return response.data.data;
+  }
+
+  async listSettlements({ perPage = 10, page = 1 } = {}) {
+    this._ensureKey();
+    const response = await axios.get(`${this.baseUrl}/settlement`, {
+      params: { perPage, page },
+      headers: this._headers(),
+      timeout: 30000,
+    });
+    if (!response.data.status || !Array.isArray(response.data.data)) {
+      throw new Error(response.data.message || "Could not fetch Paystack settlements.");
+    }
+    return response.data.data;
+  }
+
+  async listSettlementTransactions(settlementId, { perPage = 100, page = 1 } = {}) {
+    this._ensureKey();
+    const response = await axios.get(
+      `${this.baseUrl}/settlement/${encodeURIComponent(settlementId)}/transactions`,
+      {
+        params: { perPage, page },
+        headers: this._headers(),
+        timeout: 30000,
+      },
+    );
+    if (!response.data.status || !Array.isArray(response.data.data)) {
+      throw new Error(response.data.message || "Could not fetch Paystack settlement transactions.");
+    }
+    return response.data.data;
+  }
+
+  async listTransactions({ perPage = 100, page = 1, from, to } = {}) {
+    this._ensureKey();
+    const params = { perPage, page };
+    if (from) params.from = from;
+    if (to) params.to = to;
+    const response = await axios.get(`${this.baseUrl}/transaction`, {
+      params,
+      headers: this._headers(),
+      timeout: 30000,
+    });
+    if (!response.data.status || !Array.isArray(response.data.data)) {
+      throw new Error(response.data.message || "Could not fetch Paystack transactions.");
+    }
+    return response.data.data;
+  }
+
+  async listAllRefunds({ perPage = 100, page = 1, from, to } = {}) {
+    this._ensureKey();
+    const params = { perPage, page };
+    if (from) params.from = from;
+    if (to) params.to = to;
+    const response = await axios.get(`${this.baseUrl}/refund`, {
+      params,
+      headers: this._headers(),
+      timeout: 30000,
+    });
+    if (!response.data.status || !Array.isArray(response.data.data)) {
+      throw new Error(response.data.message || "Could not fetch Paystack refunds.");
+    }
     return response.data.data;
   }
 

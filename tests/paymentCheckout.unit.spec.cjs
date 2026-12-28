@@ -18,7 +18,7 @@ const Fees=require("../models/management/platformFees.schema");
 const Adapter=require("../services/payment/adapters/paystack.adapter");
 const safety=require("../services/checkoutSafety.service");
 const {confirmReviewBooking,processVenuePayout}=require("../services/venuePayout.service");
-const {calculateEventCenterPricing}=require("../services/ticketFees.service");
+const {calculateEventCenterPricing,calculateTicketPricing,calculateBuyerGatewayFeeMinor,paystackNgnFeeMinor}=require("../services/ticketFees.service");
 const id="507f1f77bcf86cd799439011";
 const future=new Date(Date.now()+86400000*2).toISOString().slice(0,10);
 const query=value=>({select(){return this},sort(){return this},lean:async()=>value,session:async()=>value,then(resolve,reject){return Promise.resolve(value).then(resolve,reject)}});
@@ -86,11 +86,84 @@ test("transfer rejection requires attention instead of repeated submission",asyn
  const saved={status:"READY",recipientCode:"RCP_test",save:async()=>{}};mock.method(Payout,"findOneAndUpdate",()=>query(saved));mock.method(Payout,"updateOne",async(_filter,update)=>{Object.assign(saved,update.$set);return {matchedCount:1,modifiedCount:1}});mock.method(Booking,"findById",()=>query({status:"CONFIRMED",paymentStatus:"COMPLETED"}));mock.method(Adapter.prototype,"transferToOrganiser",async()=>{throw Object.assign(Error("rejected"),{response:{status:400,data:{message:"Insufficient balance"}}})});await processVenuePayout(id);assert.equal(saved.status,"NEEDS_ATTENTION");assert.equal(saved.lastError,"Insufficient balance");
 });
 for(const mode of ["ORGANISER_CHOICE","PASS_TO_BUYER","ABSORB_BY_ORGANISER"])for(const preference of ["addon","deduct"])test(mode+" respects fee collection policy with "+preference,()=>{
- const result=calculateEventCenterPricing({subtotalAmount:10000,fees:{eventCenterCommission:15},feeMode:preference,feeCollectionMode:mode});const guestPays=mode==="PASS_TO_BUYER"||(mode==="ORGANISER_CHOICE"&&preference==="addon");assert.equal(result.totalAmount,guestPays?11500:10000);assert.equal(result.organiserPayoutAmount,guestPays?10000:8500);assert.equal(result.platformFeeAmount,1500);
+ const result=calculateEventCenterPricing({subtotalAmount:10000,fees:{eventCenterCommission:15},feeMode:preference,feeCollectionMode:mode});const guestPays=mode==="PASS_TO_BUYER"||(mode==="ORGANISER_CHOICE"&&preference==="addon");const expectedBase=guestPays?11500:10000;const expectedGateway=Math.round(calculateBuyerGatewayFeeMinor(expectedBase*100,"NGN"))/100;assert.equal(result.baseTotalAmount,expectedBase);assert.equal(result.gatewayFeeAmount,expectedGateway);assert.equal(result.totalAmount,expectedBase+expectedGateway);assert.equal(result.organiserPayoutAmount,guestPays?10000:8500);assert.equal(result.platformFeeAmount,1500);
 });
 for(const mode of ["PASS_TO_BUYER","ABSORB_BY_ORGANISER"])test("venue checkout persists "+mode+" before contacting provider",async()=>{
- const {createTicket}=require("../controllers/client/eventCenterTicket.controller");mock.method(Settings,"getSingleton",async()=>new Settings({pricing:{feeCollectionMode:mode}}));mock.method(Fees,"findOneAndUpdate",async()=>({eventCenterCommission:15}));mock.method(User,"findById",who=>query(who==="buyer"?{firstName:"Guest",surname:"Test",email:"guest@example.com"}:{vendorAccountCode:"SUB_TEST",bankDetails:{accountName:"Host",accountNumber:"0123456789",bankCode:"057"}}));mock.method(Venue,"findById",()=>query({_id:id,createdBy:"owner",status:"LISTED",bookingSettings:"INSTANT",basePrice:{unit:"day",amount:10000,currency:"NGN",feeMode:mode==="PASS_TO_BUYER"?"deduct":"addon"},availability:{}}));mock.method(Booking,"findOne",()=>query(null));let saved;mock.method(require("../services/venueCheckout.service"),"reserveVenueCheckout",async(_venue,_version,data)=>{saved={...data,_id:id};return saved});mock.method(require("../services/venueCheckoutAttempt.service"),"resumeVenueCheckout",async(_id,gateway)=>{const payment=await gateway.initializePayment({amount:saved.totalPrice.amount,currency:saved.totalPrice.currency,reference:saved.paymentReference});return {success:true,data:payment}});mock.method(Adapter.prototype,"initializePayment",async args=>{assert.ok(saved);assert.equal(saved.settlementModel,"ESCROW");assert.equal(saved.checkoutSubaccount,undefined);assert.equal(args.amount,mode==="PASS_TO_BUYER"?11500:10000);assert.equal(args.currency,"NGN");assert.equal(args.reference,saved.paymentReference);return {access_code:"secure-code",authorization_url:"https://checkout.paystack.com/test"}});const res=response();await createTicket({user:{id:"buyer"},body:{eventCenterId:id,bookingUnit:"day",selectedDates:[{date:future}],totalPrice:{amount:1,currency:"NGN"}}},res);assert.equal(res.code,201);assert.equal(res.body.data.access_code,"secure-code");
+ const {createTicket}=require("../controllers/client/eventCenterTicket.controller");mock.method(Settings,"getSingleton",async()=>new Settings({pricing:{feeCollectionMode:mode}}));mock.method(Fees,"findOneAndUpdate",async()=>({eventCenterCommission:15}));mock.method(User,"findById",who=>query(who==="buyer"?{firstName:"Guest",surname:"Test",email:"guest@example.com"}:{vendorAccountCode:"SUB_TEST",bankDetails:{accountName:"Host",accountNumber:"0123456789",bankCode:"057"}}));mock.method(Venue,"findById",()=>query({_id:id,createdBy:"owner",status:"LISTED",bookingSettings:"INSTANT",basePrice:{unit:"day",amount:10000,currency:"NGN",feeMode:mode==="PASS_TO_BUYER"?"deduct":"addon"},availability:{}}));mock.method(Booking,"findOne",()=>query(null));let saved;mock.method(require("../services/venueCheckout.service"),"reserveVenueCheckout",async(_venue,_version,data)=>{saved={...data,_id:id};return saved});mock.method(require("../services/venueCheckoutAttempt.service"),"resumeVenueCheckout",async(_id,gateway)=>{const payment=await gateway.initializePayment({amount:saved.totalPrice.amount,currency:saved.totalPrice.currency,reference:saved.paymentReference});return {success:true,data:payment}});mock.method(Adapter.prototype,"initializePayment",async args=>{assert.ok(saved);assert.equal(saved.settlementModel,"ESCROW");assert.equal(saved.checkoutSubaccount,undefined);const expectedBase=mode==="PASS_TO_BUYER"?11500:10000;const expectedGateway=calculateBuyerGatewayFeeMinor(expectedBase*100,"NGN")/100;assert.equal(saved.buyerGatewayFeeAmount,expectedGateway);assert.equal(args.amount,expectedBase+expectedGateway);assert.equal(args.currency,"NGN");assert.equal(args.reference,saved.paymentReference);return {access_code:"secure-code",authorization_url:"https://checkout.paystack.com/test"}});const res=response();await createTicket({user:{id:"buyer"},body:{eventCenterId:id,bookingUnit:"day",selectedDates:[{date:future}],totalPrice:{amount:1,currency:"NGN"}}},res);assert.equal(res.code,201);assert.equal(res.body.data.access_code,"secure-code");
+});
+test("calculateBuyerGatewayFeeMinor covers all Paystack NGN regimes, free orders, and non-NGN",()=>{
+ assert.equal(calculateBuyerGatewayFeeMinor(0,"NGN"),0);
+ assert.equal(calculateBuyerGatewayFeeMinor(115000,"USD"),0);
+ for(const net of [11500,115000,248000,1150000,23000000]){
+  const fee=calculateBuyerGatewayFeeMinor(net,"NGN");
+  const gross=net+fee;
+  assert.ok(gross-paystackNgnFeeMinor(gross)>=net,`gross-fee must cover net=${net}`);
+  assert.ok((gross-1)-paystackNgnFeeMinor(gross-1)<net,`fee must be minimal for net=${net}`);
+ }
+ assert.equal(calculateBuyerGatewayFeeMinor(23000000,"NGN"),200000);
+ assert.equal(paystackNgnFeeMinor(11675),176);
+ assert.equal(calculateBuyerGatewayFeeMinor(11500,"NGN"),176);
+});
+test("completePayment persists Paystack channel onto booking.paymentChannel",async()=>{
+ transaction();
+ const saved=booking({eventId:id,paymentStatus:"PENDING",status:"ACTIVE",paymentChannel:null});
+ mock.method(EventBooking,"findOne",()=>query(saved));
+ mock.method(UserTicket,"find",()=>query([{_id:"existing"}]));
+ mock.method(require("../services/eventPurchaseNotices.service"),"queueEventPurchase",async()=>{});
+ await safety.completePayment("saved-ref",{...payment,channel:"bank_transfer",fees:176},{buyerId:"buyer",kind:"EVENT_TICKET"});
+ assert.equal(saved.paymentChannel,"bank_transfer");
+ assert.equal(saved.gatewayFeeMinor,176);
+});
+test("resolvePaymentMethodDisplay accurately labels Paystack channels, manual sales, free, and legacy online orders",()=>{
+ const {resolvePaymentMethodDisplay}=require("../services/management/paymentLedger.service");
+ assert.equal(resolvePaymentMethodDisplay({paymentType:"event",saleChannel:"ONLINE",paymentMethod:"CARD",paymentChannel:"bank_transfer",ledgerAmount:116.75}),"Bank Transfer (Paystack)");
+ assert.equal(resolvePaymentMethodDisplay({paymentType:"event",saleChannel:"ONLINE",paymentMethod:"CARD",paymentChannel:null,ledgerAmount:115}),"Online Checkout (Paystack)");
+ assert.equal(resolvePaymentMethodDisplay({paymentType:"event",saleChannel:"MANUAL",customerPaymentMethod:"CASH",ledgerAmount:100}),"Cash (Manual)");
+ assert.equal(resolvePaymentMethodDisplay({paymentType:"event",saleChannel:"COMP",paymentMethod:"FREE",ledgerAmount:0}),"Free / Comp");
+});
+test("calculateTicketPricing keeps platform fee and organiser payout unchanged while adding gateway fee to buyer total",()=>{
+ const priced=calculateTicketPricing({
+  items:[{ticketId:"t1",name:"Early Bird",quantity:1,pricePerUnit:10000,subtotalAmount:10000,commissionType:"ADD_ON"}],
+  fees:{eventCommission:15,ticketFeesEnabled:true,ticketFeeMode:"ORGANISER_CHOICE",ticketFixedFeeCents:0,ticketFeeCapCents:null},
+  currency:{code:"NGN",symbol:"₦"},
+ });
+ assert.equal(priced.subtotalAmount,10000);
+ assert.equal(priced.platformFeeAmount,1500);
+ assert.equal(priced.buyerFeeAmount,1500);
+ assert.equal(priced.organiserFeeAmount,0);
+ assert.equal(priced.organiserPayoutAmount,10000);
+ assert.equal(priced.baseTotalAmount,11500);
+ assert.equal(priced.gatewayFeeAmount,calculateBuyerGatewayFeeMinor(11500,"NGN"));
+ assert.equal(priced.totalAmount,11500+priced.gatewayFeeAmount);
 });
 test("adapter sends exact currency and minor-unit amount with saved split fee",async()=>{
  const adapter=new Adapter();adapter.secretKey="isolated-test-key";mock.method(axios,"post",async(url,data)=>{assert.equal(data.currency,"GHS");assert.equal(data.amount,12345);assert.equal(data.subaccount,"SUB_TEST");assert.equal(data.transaction_charge,1000);assert.equal(data.bearer,"subaccount");return {data:{status:true,data:{access_code:"test"}}}});await adapter.initializePayment({email:"test@example.com",amount:123.45,currency:"GHS",reference:"saved",subaccount:"SUB_TEST",transactionCharge:1000});
+});
+test("eventCheckoutAttempt surfaces Paystack 4xx validation message inside 502 error",async()=>{
+ const attempt=require("../services/eventCheckoutAttempt.service");
+ const saved={_id:id,eventId:id,buyer:"buyer",status:"ACTIVE",paymentStatus:"PENDING",paymentResolutionRequired:false,settlementModel:"ESCROW",paymentReference:"MNB_ORD_TEST_400",totalAmount:11500,currency:"NGN",payerEmail:"buyer@example.test",reservationExpiresAt:new Date(Date.now()+600000)};
+ mock.method(EventBooking,"findById",()=>query(saved));
+ mock.method(EventBooking,"findOneAndUpdate",()=>query(saved));
+ mock.method(EventBooking,"updateOne",async()=>({modifiedCount:1}));
+ mock.method(require("../services/payment"),"getPaymentGateway",()=>({
+  initializePayment:async()=>{throw Object.assign(new Error("Request failed with status code 400"),{response:{status:400,data:{message:"No active channel to process transaction. Please contact merchant"}}})},
+  verifyPayment:async()=>{throw Object.assign(new Error("Not found"),{response:{status:400,data:{code:"transaction_not_found",message:"Transaction reference not found."}}})},
+ }));
+ await assert.rejects(
+  attempt.respond(id,response()),
+  err=>err.statusCode===502
+   && err.paymentReference==="MNB_ORD_TEST_400"
+   && /Payment setup could not be confirmed: No active channel to process transaction\. Please contact merchant/.test(err.message)
+ );
+});
+test("verifyBooking returns 404 instead of 502 when Paystack reports transaction_not_found",async()=>{
+ const {verifyBooking}=require("../controllers/client/eventBooking.controller");
+ const saved=booking({eventId:id,paymentMethod:"CARD",paymentStatus:"PENDING",status:"ACTIVE",paymentReference:"MNB_ORD_MISSING"});
+ mock.method(EventBooking,"findOne",()=>query(saved));
+ mock.method(Adapter.prototype,"verifyPayment",async()=>{throw Object.assign(new Error("Request failed with status code 400"),{response:{status:400,data:{code:"transaction_not_found",message:"Transaction reference not found."}}})});
+ const res=response();
+ await verifyBooking({params:{reference:"MNB_ORD_MISSING"},user:{id:"buyer"}},res);
+ assert.equal(res.code,404);
+ assert.equal(res.body.success,false);
+ assert.match(res.body.message,/No payment has been started/i);
 });

@@ -167,6 +167,53 @@ const userEventTicketSchema = new Schema(
       },
     ],
 
+    // TRANSFERRED ESCROW CANCELLATION REFUND (only for transferred tickets on unverified ESCROW events)
+    escrowRefund: {
+      required: { type: Boolean, default: false },
+      batchId: { type: Schema.Types.ObjectId, ref: "EventRefundBatch" },
+      originalBuyer: { type: Schema.Types.ObjectId, ref: "User" },
+      amountMinor: { type: Number, min: 0 },
+      currency: { type: String, default: "NGN" },
+      status: {
+        type: String,
+        enum: [
+          "AWAITING_HOLDER_BANK_DETAILS",
+          "PENDING_MANAGEMENT_TRANSFER",
+          "TRANSFER_OTP_REQUIRED",
+          "TRANSFER_PENDING",
+          "TRANSFER_FAILED",
+          "SETTLED",
+        ],
+      },
+      paystackTransfer: {
+        recipientCode: { type: String, trim: true },
+        transferCode: { type: String, trim: true },
+        reference: { type: String, trim: true },
+        status: { type: String, trim: true },
+        initiatedAt: Date,
+        initiatedBy: { type: Schema.Types.ObjectId, ref: "Staff" },
+        finalizedAt: Date,
+        lastError: { type: String, trim: true, maxlength: 1000 },
+        attempts: { type: Number, default: 0 },
+      },
+      bankDetails: {
+        bankName: { type: String, trim: true },
+        bankCode: { type: String, trim: true },
+        accountName: { type: String, trim: true },
+        accountNumber: { type: String, trim: true },
+        submittedAt: Date,
+      },
+      settledAt: Date,
+      settledBy: { type: Schema.Types.ObjectId, ref: "Staff" },
+      settlementReference: { type: String, trim: true },
+      notes: { type: String, trim: true, maxlength: 2000 },
+      receipt: {
+        publicId: { type: String, select: false },
+        format: String,
+        uploadedAt: Date,
+      },
+    },
+
   },
 
   { timestamps: true }
@@ -189,5 +236,7 @@ userEventTicketSchema.index({ owner: 1, eventId: 1 });
 userEventTicketSchema.index({ bookingId: 1 });
 userEventTicketSchema.index({ eventId: 1, ticketTypeId: 1, owner: 1, _id: 1 });
 userEventTicketSchema.index({ "transferHistory.previousTicketNumber": 1 }, { sparse: true });
+userEventTicketSchema.index({ "escrowRefund.batchId": 1 }, { sparse: true });
+userEventTicketSchema.index({ "escrowRefund.paystackTransfer.reference": 1 }, { sparse: true });
 
 module.exports = model("UserEventTicket", userEventTicketSchema);

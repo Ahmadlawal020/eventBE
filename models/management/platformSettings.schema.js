@@ -128,9 +128,9 @@ const platformSettingsSchema = new Schema(
     },
     sessionTimeoutMinutes: {
       type: Number,
-      default: 15,
+      default: 120,
       min: 5,
-      max: 120,
+      max: 480,
     },
     requireEmailVerification: {
       type: Boolean,

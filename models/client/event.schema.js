@@ -190,7 +190,7 @@ const eventSchema = new mongoose.Schema(
         type: Number,
         min: 0,
         validate: {
-          validator: (value) => value === undefined || Number.isInteger(value),
+          validator: (value) => value == null || Number.isInteger(value),
           message: "Minimum age must be a non-negative whole number",
         },
       },
@@ -205,7 +205,7 @@ const eventSchema = new mongoose.Schema(
                   this.get("ageRestriction.minAge"))
                 : this.ageRestriction?.minAge;
             return (
-              value === undefined ||
+              value == null ||
               (Number.isInteger(value) && (min == null || value >= min))
             );
           },

@@ -6,22 +6,40 @@ const Staff = require("../../models/management/staff.schema");
 const { ADMIN_ROLES } = require("../../middleware/management/verifyAdmin");
 const { recordAdminAction } = require("../../services/management/adminAudit.service");
 const OTPService = require("../../services/otp.service");
-const { getPlatformSettings } = require("../../services/platformSettings.service");
+const platformSettingsService = require("../../services/platformSettings.service");
 const { activeStaff } = require("../../services/management/geographicPolicy");
 
 const REFRESH_COOKIE_NAME = "munasaba_admin_refresh";
-const REFRESH_GRACE_WINDOW_MS = 30 * 1000;
+const REFRESH_GRACE_WINDOW_MS = 60 * 1000;
+const ACCESS_TOKEN_TTL_MINUTES = 15;
+const DEFAULT_SESSION_TIMEOUT_MINUTES = 120;
+const MIN_SESSION_TIMEOUT_MINUTES = 5;
+const MAX_SESSION_TIMEOUT_MINUTES = 480;
+const ABSOLUTE_SESSION_MAX_SECONDS = 24 * 60 * 60;
+
+const clampSessionTimeoutMinutes = (value) =>
+  Math.min(
+    MAX_SESSION_TIMEOUT_MINUTES,
+    Math.max(
+      MIN_SESSION_TIMEOUT_MINUTES,
+      Number(value) || DEFAULT_SESSION_TIMEOUT_MINUTES,
+    ),
+  );
+
 const hashInviteToken = (token) => crypto.createHash("sha256").update(token).digest("hex");
 const refreshCookieOptions = {
   httpOnly: true,
   secure: process.env.NODE_ENV === "production",
   sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
-  maxAge: 7 * 24 * 60 * 60 * 1000,
+  maxAge: ABSOLUTE_SESSION_MAX_SECONDS * 1000,
   path: "/api/admin/auth",
 };
 
-const setRefreshCookie = (res, refreshToken) => {
-  res.cookie(REFRESH_COOKIE_NAME, refreshToken, refreshCookieOptions);
+const setRefreshCookie = (res, refreshToken, maxAgeMs = ABSOLUTE_SESSION_MAX_SECONDS * 1000) => {
+  res.cookie(REFRESH_COOKIE_NAME, refreshToken, {
+    ...refreshCookieOptions,
+    maxAge: maxAgeMs,
+  });
 };
 
 const clearRefreshCookie = (res) => {
@@ -33,15 +51,30 @@ const clearRefreshCookie = (res) => {
   });
 };
 
-const generateTokens = (user, sessionTimeoutMinutes = 15) => {
+const generateTokens = (
+  user,
+  sessionTimeoutMinutes = DEFAULT_SESSION_TIMEOUT_MINUTES,
+  options = {},
+) => {
   const { _id: id, email, roles } = user;
-  const clampedMinutes = Math.min(120, Math.max(5, Number(sessionTimeoutMinutes) || 15));
+  const clampedMinutes = clampSessionTimeoutMinutes(sessionTimeoutMinutes);
+  const accessTtlMinutes = Math.min(ACCESS_TOKEN_TTL_MINUTES, clampedMinutes);
 
   const accessToken = jwt.sign(
     { accountType: "management", UserInfo: { id, email, roles, sessionVersion: user.sessionVersion || 0 } },
     process.env.ACCESS_TOKEN_SECRET,
-    { expiresIn: `${clampedMinutes}m` },
+    { expiresIn: `${accessTtlMinutes}m` },
   );
+
+  const refreshTtlSeconds = Number.isFinite(options.refreshExpiresAtSeconds)
+    ? Math.max(
+        1,
+        Math.min(
+          ABSOLUTE_SESSION_MAX_SECONDS,
+          Math.floor(options.refreshExpiresAtSeconds - Date.now() / 1000),
+        ),
+      )
+    : ABSOLUTE_SESSION_MAX_SECONDS;
 
   const refreshToken = jwt.sign(
     {
@@ -52,13 +85,13 @@ const generateTokens = (user, sessionTimeoutMinutes = 15) => {
       jti: crypto.randomUUID(),
     },
     process.env.REFRESH_TOKEN_SECRET,
-    { expiresIn: "7d" },
+    { expiresIn: refreshTtlSeconds },
   );
 
-  return { accessToken, refreshToken };
+  return { accessToken, refreshToken, refreshMaxAgeMs: refreshTtlSeconds * 1000 };
 };
 
-const getAdminUserPayload = (user, sessionTimeoutMinutes = 15) => ({
+const getAdminUserPayload = (user, sessionTimeoutMinutes = DEFAULT_SESSION_TIMEOUT_MINUTES) => ({
   id: user._id,
   email: user.email,
   firstName: user.firstName,
@@ -68,7 +101,7 @@ const getAdminUserPayload = (user, sessionTimeoutMinutes = 15) => ({
   profilePicture: user.profilePicture,
   geographicAccess: require("../../services/management/geographicPolicy").accessFor(user),
   dataRestrictions: user.dataRestrictions,
-  sessionTimeoutMinutes: Math.min(120, Math.max(5, Number(sessionTimeoutMinutes) || 15)),
+  sessionTimeoutMinutes: clampSessionTimeoutMinutes(sessionTimeoutMinutes),
 });
 
 const handleAdminLogin = asyncHandler(async (req, res) => {
@@ -134,7 +167,7 @@ const handleAdminLogin = asyncHandler(async (req, res) => {
     return res.status(401).json({ success: false, message: "Invalid admin credentials" });
   }
 
-  const platformSettings = await getPlatformSettings();
+  const platformSettings = await platformSettingsService.getPlatformSettings();
   const { accessToken, refreshToken } = generateTokens(
     foundAdmin,
     platformSettings.sessionTimeoutMinutes,
@@ -170,12 +203,13 @@ const handleAdminRefreshToken = asyncHandler(async (req, res) => {
   const refreshToken = req.cookies?.[REFRESH_COOKIE_NAME] ?? req.body?.refreshToken;
   if (!refreshToken) {
     if (req.body?.restore === true) return res.status(200).json({ success: true, message: "No active session" });
-    return res.status(400).json({ success: false, message: "Refresh token required" });
+    return res.status(401).json({ success: false, message: "Refresh token required" });
   }
   const forbidden = () => {
     clearRefreshCookie(res);
     return res.status(403).json({ success: false, message: "Forbidden" });
   };
+  const isClientDisconnected = () => Boolean(req.aborted || res.writableEnded || res.destroyed);
   if (typeof refreshToken !== "string" || refreshToken.length > 8192) return forbidden();
 
   const now = new Date();
@@ -209,11 +243,22 @@ const handleAdminRefreshToken = asyncHandler(async (req, res) => {
   if (decoded.accountType !== "management" || foundAdmin.email !== decoded.email || (decoded.sessionVersion || 0) !== (foundAdmin.sessionVersion || 0)) {
     return forbidden();
   }
+  if (typeof decoded.exp === "number" && decoded.exp * 1000 <= Date.now()) {
+    return forbidden();
+  }
 
-  const platformSettings = await getPlatformSettings();
-  const clampedTimeoutMinutes = Math.min(
-    120,
-    Math.max(5, Number(platformSettings.sessionTimeoutMinutes) || 15),
+  const remainingRefreshMaxAgeMs =
+    typeof decoded.exp === "number"
+      ? Math.max(
+          1000,
+          Math.min(ABSOLUTE_SESSION_MAX_SECONDS * 1000, decoded.exp * 1000 - Date.now()),
+        )
+      : ABSOLUTE_SESSION_MAX_SECONDS * 1000;
+  const shouldTouchActivity = req.body?.active !== false;
+
+  const platformSettings = await platformSettingsService.getPlatformSettings();
+  const clampedTimeoutMinutes = clampSessionTimeoutMinutes(
+    platformSettings.sessionTimeoutMinutes,
   );
   // Enforce true idle session timeout when lastActiveAt exceeds configured window.
   if (
@@ -240,6 +285,8 @@ const handleAdminRefreshToken = asyncHandler(async (req, res) => {
       .json({ success: false, code: "IDLE_TIMEOUT", message: "Session expired due to inactivity" });
   }
 
+  if (isClientDisconnected()) return;
+
   const isGraceWindowMatch =
     foundAdmin.refreshToken !== refreshToken &&
     foundAdmin.previousRefreshToken === refreshToken &&
@@ -247,12 +294,16 @@ const handleAdminRefreshToken = asyncHandler(async (req, res) => {
     new Date(foundAdmin.previousRefreshTokenExpiresAt) > now;
 
   if (isGraceWindowMatch) {
-    const { accessToken } = generateTokens(foundAdmin, clampedTimeoutMinutes);
-    await Staff.updateOne(
-      { _id: foundAdmin._id, refreshToken: { $eq: foundAdmin.refreshToken } },
-      { $set: { lastActiveAt: new Date() } },
-    );
-    setRefreshCookie(res, foundAdmin.refreshToken);
+    const { accessToken } = generateTokens(foundAdmin, clampedTimeoutMinutes, {
+      refreshExpiresAtSeconds: decoded.exp,
+    });
+    if (shouldTouchActivity) {
+      await Staff.updateOne(
+        { _id: foundAdmin._id, refreshToken: { $eq: foundAdmin.refreshToken } },
+        { $set: { lastActiveAt: new Date() } },
+      );
+    }
+    setRefreshCookie(res, foundAdmin.refreshToken, remainingRefreshMaxAgeMs);
 
     return res.json({
       success: true,
@@ -264,21 +315,23 @@ const handleAdminRefreshToken = asyncHandler(async (req, res) => {
     });
   }
 
-  const { accessToken, refreshToken: newRefresh } = generateTokens(
+  const { accessToken, refreshToken: newRefresh, refreshMaxAgeMs } = generateTokens(
     foundAdmin,
     clampedTimeoutMinutes,
+    { refreshExpiresAtSeconds: decoded.exp },
   );
+  if (isClientDisconnected()) return;
+
+  const rotationSet = {
+    refreshToken: newRefresh,
+    previousRefreshToken: refreshToken,
+    previousRefreshTokenExpiresAt: new Date(Date.now() + REFRESH_GRACE_WINDOW_MS),
+    ...(shouldTouchActivity ? { lastActiveAt: new Date() } : {}),
+  };
   // Rotate atomically so two concurrent refreshes cannot both succeed.
   const rotated = await Staff.updateOne(
     { _id: foundAdmin._id, refreshToken: { $eq: refreshToken } },
-    {
-      $set: {
-        refreshToken: newRefresh,
-        previousRefreshToken: refreshToken,
-        previousRefreshTokenExpiresAt: new Date(Date.now() + REFRESH_GRACE_WINDOW_MS),
-        lastActiveAt: new Date(),
-      },
-    },
+    { $set: rotationSet },
   );
   if (!rotated.modifiedCount) {
     const latest = await Staff.findById(foundAdmin._id)
@@ -294,8 +347,10 @@ const handleAdminRefreshToken = asyncHandler(async (req, res) => {
       (decoded.sessionVersion || 0) === (latest.sessionVersion || 0);
     if (!latestGraceValid) return forbidden();
 
-    const { accessToken: recoveredAccessToken } = generateTokens(latest, clampedTimeoutMinutes);
-    setRefreshCookie(res, latest.refreshToken);
+    const { accessToken: recoveredAccessToken } = generateTokens(latest, clampedTimeoutMinutes, {
+      refreshExpiresAtSeconds: decoded.exp,
+    });
+    setRefreshCookie(res, latest.refreshToken, remainingRefreshMaxAgeMs);
     return res.json({
       success: true,
       message: "Token refreshed",
@@ -305,7 +360,7 @@ const handleAdminRefreshToken = asyncHandler(async (req, res) => {
       },
     });
   }
-  setRefreshCookie(res, newRefresh);
+  setRefreshCookie(res, newRefresh, refreshMaxAgeMs);
 
   // The refresh token lives only in the HttpOnly cookie, never in script-readable JSON.
   res.json({
@@ -451,7 +506,7 @@ const acceptInvite = asyncHandler(async (req, res) => {
   await staff.save();
 
   // Generate tokens so they are logged in immediately
-  const platformSettings = await getPlatformSettings();
+  const platformSettings = await platformSettingsService.getPlatformSettings();
   const { accessToken, refreshToken } = generateTokens(
     staff,
     platformSettings.sessionTimeoutMinutes,

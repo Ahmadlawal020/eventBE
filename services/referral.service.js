@@ -1,4 +1,5 @@
 const mongoose = require("mongoose");
+const bcrypt = require("bcrypt");
 const User = require("../models/client/user.schema");
 const ReferralEarning = require("../models/client/referralEarning.schema");
 const ReferralPayout = require("../models/client/referralPayout.schema");
@@ -306,7 +307,7 @@ const getReferralStats = async (userId) => {
     };
   });
 
-  const payoutMethod = user.bankDetails?.accountNumber ? user.bankDetails : null;
+  const payoutMethod = user.referralBankDetails?.accountNumber ? user.referralBankDetails : null;
 
   const payouts = payoutDocs.map((p) => ({
     id: String(p._id),
@@ -315,8 +316,11 @@ const getReferralStats = async (userId) => {
         ? "Referral Commission Payout"
         : p.status === "REJECTED"
           ? "Declined Payout Request"
-          : "Referral Payout Request",
+          : p.status === "REQUESTED" && ["otp", "pending"].includes(p.paystackTransfer?.status)
+            ? "Referral Payout Processing"
+            : "Referral Payout Request",
     category: "REFERRAL_PAYOUT",
+    settlementMethod: p.settlementMethod || (p.receipt?.uploadedAt ? "MANUAL" : "PAYSTACK_TRANSFER"),
     date: p.paidAt || p.createdAt,
     createdAt: p.createdAt,
     paidAt: p.paidAt,
@@ -456,13 +460,13 @@ const applyReferralCode = async (userId, rawCode) => {
 };
 
 const requestReferralPayout = async (userId, { amount, notes } = {}) => {
-  const user = await User.findById(userId).select("firstName surname email bankDetails isActive").lean();
+  const user = await User.findById(userId).select("firstName surname email referralBankDetails isActive").lean();
   if (!user || user.isActive === false) {
     throw Object.assign(new Error("Account is not eligible for payout requests."), { statusCode: 403 });
   }
-  if (!user.bankDetails?.accountNumber || !user.bankDetails?.bankCode) {
+  if (!user.referralBankDetails?.accountNumber || !user.referralBankDetails?.bankCode) {
     throw Object.assign(
-      new Error("Please connect your payout bank account first before requesting a referral payout."),
+      new Error("Please connect your referral payout bank account first before requesting a referral payout."),
       { statusCode: 400 },
     );
   }
@@ -522,11 +526,12 @@ const requestReferralPayout = async (userId, { amount, notes } = {}) => {
       currency: "NGN",
       status: "REQUESTED",
       requestedByRole: "USER",
+      settlementMethod: "PAYSTACK_TRANSFER",
       bankDetails: {
-        bankName: user.bankDetails.bankName || "",
-        bankCode: user.bankDetails.bankCode || "",
-        accountName: user.bankDetails.accountName || "",
-        accountNumber: user.bankDetails.accountNumber || "",
+        bankName: user.referralBankDetails.bankName || "",
+        bankCode: user.referralBankDetails.bankCode || "",
+        accountName: user.referralBankDetails.accountName || "",
+        accountNumber: user.referralBankDetails.accountNumber || "",
       },
       notes: typeof notes === "string" ? notes.trim().slice(0, 500) : "",
     });
@@ -594,6 +599,137 @@ const flagReferralPayoutIssue = async (userId, payoutId, message) => {
   return payout;
 };
 
+const setupReferralPayoutMethod = async (userId, { bankCode, accountNumber, bankName } = {}) => {
+  const cleanBankCode = String(bankCode || "").trim();
+  const cleanAccountNumber = String(accountNumber || "").trim();
+  const cleanBankName = String(bankName || "").trim();
+  if (!cleanBankCode || !cleanAccountNumber) {
+    throw Object.assign(new Error("Bank code and account number are required."), { statusCode: 400 });
+  }
+
+  const user = await User.findById(userId)
+    .select("firstName surname referralBankDetails")
+    .lean();
+  if (!user) {
+    throw Object.assign(new Error("User not found"), { statusCode: 404 });
+  }
+  if (user.referralBankDetails?.accountNumber) {
+    throw Object.assign(
+      new Error("An existing referral payout account must be removed before adding a new one."),
+      { statusCode: 400 },
+    );
+  }
+
+  const {
+    getCachedResolvedBankAccount,
+    deleteCachedResolvedBankAccount,
+  } = require("../controllers/client/financeDashboard.controller");
+  const { getPaymentGateway } = require("./payment");
+  const { evaluateBankAccountNameMatch } = require("../utils/bankAccountNameMatch");
+
+  let resolvedAccount = getCachedResolvedBankAccount(userId, cleanBankCode, cleanAccountNumber);
+  if (!resolvedAccount) {
+    try {
+      resolvedAccount = await getPaymentGateway().resolveBankAccount(
+        cleanAccountNumber,
+        cleanBankCode,
+      );
+    } catch (resolveErr) {
+      const isRateLimited = resolveErr?.response?.status === 429;
+      if (isRateLimited) {
+        throw Object.assign(
+          new Error(
+            resolveErr?.response?.data?.message ||
+              "Bank account verification limit reached temporarily. Please try again later.",
+          ),
+          { statusCode: 429 },
+        );
+      }
+      throw Object.assign(
+        new Error(
+          resolveErr?.response?.data?.message ||
+            "Could not verify bank account details. Please check the account number and bank.",
+        ),
+        { statusCode: 400 },
+      );
+    }
+  }
+
+  const resolvedAccountName = String(resolvedAccount?.account_name || "").trim();
+  if (!resolvedAccountName) {
+    throw Object.assign(new Error("Could not resolve bank account holder name."), {
+      statusCode: 400,
+    });
+  }
+
+  const match = evaluateBankAccountNameMatch({
+    accountName: resolvedAccountName,
+    firstName: user.firstName,
+    surname: user.surname,
+  });
+
+  const referralBankDetails = {
+    accountName: resolvedAccountName,
+    accountNumber: String(resolvedAccount?.account_number || cleanAccountNumber).trim(),
+    bankName: cleanBankName,
+    bankCode: cleanBankCode,
+  };
+
+  await User.findByIdAndUpdate(userId, {
+    $set: { referralBankDetails, referralRecipientCode: null },
+  });
+  deleteCachedResolvedBankAccount(userId, cleanBankCode, cleanAccountNumber);
+
+  return { data: referralBankDetails, nameMatchesProfile: match.matches };
+};
+
+const removeReferralPayoutMethod = async (userId, { password } = {}) => {
+  const user = await User.findById(userId)
+    .select("+password authProvider referralBankDetails")
+    .lean();
+  if (!user) {
+    throw Object.assign(new Error("User not found"), { statusCode: 404 });
+  }
+
+  if (!(["google", "apple"].includes(user.authProvider) && !user.password)) {
+    if (!password || typeof password !== "string") {
+      throw Object.assign(
+        new Error("Password is required to remove your referral payout account"),
+        { statusCode: 400 },
+      );
+    }
+    const isMatch = await bcrypt.compare(password, user.password);
+    if (!isMatch) {
+      throw Object.assign(new Error("Incorrect password"), { statusCode: 401 });
+    }
+  }
+
+  if (!user.referralBankDetails?.accountNumber) {
+    throw Object.assign(new Error("No referral payout account linked to remove"), {
+      statusCode: 400,
+    });
+  }
+
+  const openReferralPayout = await ReferralPayout.exists({
+    referrer: userId,
+    status: "REQUESTED",
+  });
+  if (openReferralPayout) {
+    throw Object.assign(
+      new Error(
+        "You have a pending referral payout request. Wait for management to process it before removing or changing your referral bank account.",
+      ),
+      { statusCode: 409 },
+    );
+  }
+
+  await User.findByIdAndUpdate(userId, {
+    $unset: { referralBankDetails: 1, referralRecipientCode: 1 },
+  });
+
+  return { removed: true };
+};
+
 module.exports = {
   ensureUserReferralCode,
   calculateAffiliateReward,
@@ -602,6 +738,8 @@ module.exports = {
   getReferralStats,
   applyReferralCode,
   requestReferralPayout,
+  setupReferralPayoutMethod,
+  removeReferralPayoutMethod,
   getUserReferralPayoutReceipt,
   flagReferralPayoutIssue,
 };

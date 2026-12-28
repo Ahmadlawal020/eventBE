@@ -156,6 +156,7 @@ const createTicket = async (req, res) => {
         currency: quote.currency,
       },
       platformFeeAmount: pricing.platformFeeAmount,
+      buyerGatewayFeeAmount: pricing.gatewayFeeAmount || 0,
       buyerFeeAmount: pricing.buyerFeeAmount,
       organiserFeeAmount: pricing.organiserFeeAmount,
       organiserPayoutAmount: pricing.organiserPayoutAmount,

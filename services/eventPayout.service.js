@@ -5,6 +5,7 @@ const Event = require("../models/client/event.schema");
 const User = require("../models/client/user.schema");
 const EventSettings = require("../models/management/eventSettings.schema");
 const { getPaymentGateway } = require("./payment");
+const { bookingNetMinor } = require("./eventMoney.service");
 
 const fail = (message, statusCode = 400) =>
   Object.assign(new Error(message), { statusCode });
@@ -24,6 +25,9 @@ function buildEventPayoutReference(eventId, occurrence = 0, currency = "NGN") {
   return curr === "ngn" ? base : `${base}-${curr}`;
 }
 
+const CANCELLED_EVENT_FREEZE_REASON =
+  "Event cancelled after ticket check-in; management review required before releasing retained escrow.";
+
 async function readEventReleaseDelayHours() {
   try {
     const settings = await EventSettings.getSingleton();
@@ -32,6 +36,61 @@ async function readEventReleaseDelayHours() {
   } catch {
     return 24;
   }
+}
+
+async function computeRetainedCancelledEventEscrow(
+  eventId,
+  occurrence = 0,
+  currency = "NGN",
+) {
+  const targetOccurrence = occurrence || 0;
+  const targetCurrency = String(currency || "NGN").toUpperCase();
+  const rows = await EventBooking.find({
+    eventId,
+    settlementModel: "ESCROW",
+    paymentStatus: { $in: ["COMPLETED", "REFUNDED", "FAILED_REFUND"] },
+  })
+    .select(
+      "occurrence currency totalAmount subtotalAmount platformFeeAmount organiserFeeAmount buyerGatewayFeeAmount organiserPayoutAmount status paymentStatus refund",
+    )
+    .lean();
+
+  let netMinor = 0;
+  let grossMinor = 0;
+  let platformFeeMinor = 0;
+  const bookingIds = [];
+
+  for (const b of rows || []) {
+    if ((b.occurrence || 0) !== targetOccurrence) continue;
+    if (String(b.currency || "NGN").toUpperCase() !== targetCurrency) continue;
+
+    const gross = Math.max(0, Math.round(Number(b.totalAmount || 0)));
+    const fee = Math.max(0, Math.round(Number(b.platformFeeAmount || 0)));
+    const net = bookingNetMinor(b);
+    const cappedNet = Math.min(net, gross);
+    const refundedMinor = b.refund?.state
+      ? Math.max(0, Math.round(Number(b.refund.amountMinor || 0)))
+      : b.paymentStatus === "REFUNDED"
+        ? cappedNet
+        : 0;
+    const retainedBookingNet = Math.max(0, cappedNet - refundedMinor);
+    if (retainedBookingNet <= 0) continue;
+
+    const retainedBookingFee =
+      retainedBookingNet === cappedNet
+        ? fee
+        : cappedNet > 0
+          ? Math.round((fee * retainedBookingNet) / cappedNet)
+          : 0;
+    const retainedBookingGross = retainedBookingNet + retainedBookingFee;
+
+    netMinor += retainedBookingNet;
+    grossMinor += retainedBookingGross;
+    platformFeeMinor += retainedBookingFee;
+    bookingIds.push(b._id);
+  }
+
+  return { netMinor, grossMinor, platformFeeMinor, bookingIds };
 }
 
 async function syncHoldingEventPayouts() {
@@ -46,7 +105,7 @@ async function syncHoldingEventPayouts() {
     "refund.state": { $exists: false },
   })
     .select(
-      "_id eventId occurrence currency totalAmount platformFeeAmount organiserPayoutAmount payoutDestination",
+      "_id eventId occurrence currency totalAmount subtotalAmount platformFeeAmount organiserFeeAmount buyerGatewayFeeAmount organiserPayoutAmount payoutDestination",
     )
     .select("+payoutDestination")
     .lean();
@@ -72,9 +131,7 @@ async function syncHoldingEventPayouts() {
     }
     const gross = Math.max(0, Math.round(Number(b.totalAmount || 0)));
     const fee = Math.max(0, Math.round(Number(b.platformFeeAmount || 0)));
-    const net = Number.isFinite(b.organiserPayoutAmount)
-      ? Math.max(0, Math.round(b.organiserPayoutAmount))
-      : Math.max(0, gross - fee);
+    const net = bookingNetMinor(b);
     group.bookingIds.push(b._id);
     group.grossMinor += gross;
     group.platformFeeMinor += fee;
@@ -89,7 +146,8 @@ async function syncHoldingEventPayouts() {
     const event = await Event.findById(group.eventId)
       .select("_id createdBy status occurrence schedule")
       .lean();
-    if (!event || event.status === "CANCELLED") continue;
+    if (!event) continue;
+    const isCancelled = event.status === "CANCELLED";
 
     let destination = group.destination;
     if (!destination?.accountNumber || !destination?.bankCode) {
@@ -112,6 +170,64 @@ async function syncHoldingEventPayouts() {
       occurrence: group.occurrence,
       currency: group.currency,
     }).lean();
+
+    if (isCancelled) {
+      if (!existing && group.amountMinor > 0) {
+        await EventPayout.create({
+          event: event._id,
+          occurrence: group.occurrence,
+          organiser: event.createdBy,
+          reference,
+          amountMinor: group.amountMinor,
+          grossMinor: group.grossMinor,
+          platformFeeMinor: group.platformFeeMinor,
+          bookingCount: group.bookingIds.length,
+          bookingIds: group.bookingIds,
+          currency: group.currency,
+          destination,
+          status: "FROZEN",
+          frozenAt: now,
+          freezeReason: CANCELLED_EVENT_FREEZE_REASON,
+          releaseEligibleAt,
+        });
+        synced += 1;
+      } else if (
+        existing &&
+        existing.status === "CANCELLED" &&
+        group.amountMinor > 0 &&
+        !String(existing.lastError || "").startsWith("Cancelled by management:")
+      ) {
+        await EventPayout.updateOne(
+          { _id: existing._id, status: "CANCELLED" },
+          {
+            $set: {
+              amountMinor: group.amountMinor,
+              grossMinor: group.grossMinor,
+              platformFeeMinor: group.platformFeeMinor,
+              bookingCount: group.bookingIds.length,
+              bookingIds: group.bookingIds,
+              destination,
+              status: "FROZEN",
+              frozenAt: now,
+              freezeReason: CANCELLED_EVENT_FREEZE_REASON,
+              lastError: "",
+              releaseEligibleAt,
+            },
+            $push: {
+              attemptHistory: {
+                reference: existing.reference,
+                status: "CANCELLED",
+                providerStatus: existing.providerStatus,
+                lastError: existing.lastError,
+                recordedAt: now,
+              },
+            },
+          },
+        );
+        synced += 1;
+      }
+      continue;
+    }
 
     if (!existing) {
       await EventPayout.create({
@@ -154,12 +270,45 @@ async function syncHoldingEventPayouts() {
     status: "HOLDING",
     releaseEligibleAt: { $ne: null, $lte: now },
   })
-    .select("_id event")
+    .select("_id event occurrence currency amountMinor")
     .lean();
 
   for (const row of due) {
     const event = await Event.findById(row.event).select("status").lean();
-    if (!event || event.status === "CANCELLED") continue;
+    if (!event) continue;
+    if (event.status === "CANCELLED") {
+      const retained = await computeRetainedCancelledEventEscrow(
+        row.event,
+        row.occurrence || 0,
+        row.currency || "NGN",
+      );
+      if (retained.netMinor <= 0) {
+        await EventPayout.updateOne(
+          { _id: row._id, status: "HOLDING" },
+          {
+            $set: {
+              status: "CANCELLED",
+              lastError: "Event is cancelled with no retained escrow",
+            },
+          },
+        );
+        continue;
+      }
+      const updateFields = { status: "READY" };
+      if (row.amountMinor > retained.netMinor) {
+        updateFields.amountMinor = retained.netMinor;
+        updateFields.grossMinor = retained.grossMinor;
+        updateFields.platformFeeMinor = retained.platformFeeMinor;
+        updateFields.bookingCount = retained.bookingIds.length;
+        updateFields.bookingIds = retained.bookingIds;
+      }
+      const res = await EventPayout.updateOne(
+        { _id: row._id, status: "HOLDING" },
+        { $set: updateFields },
+      );
+      if (res?.modifiedCount) promoted += 1;
+      continue;
+    }
     const res = await EventPayout.updateOne(
       { _id: row._id, status: "HOLDING" },
       { $set: { status: "READY" } },
@@ -201,12 +350,36 @@ async function processEventPayout(id) {
       if (!claimed.matchedCount) return;
 
       const event = await Event.findById(payout.event).select("status").lean();
-      if (!event || event.status === "CANCELLED") {
+      if (!event) {
         await write({
           status: "CANCELLED",
           lastError: "Event is cancelled; payout aborted",
         });
         return;
+      }
+      if (event.status === "CANCELLED") {
+        const retained = await computeRetainedCancelledEventEscrow(
+          payout.event,
+          payout.occurrence,
+          payout.currency,
+        );
+        if (retained.netMinor <= 0) {
+          await write({
+            status: "CANCELLED",
+            lastError: "Event is cancelled; payout aborted",
+          });
+          return;
+        }
+        if (payout.amountMinor > retained.netMinor) {
+          payout.amountMinor = retained.netMinor;
+          await write({
+            amountMinor: retained.netMinor,
+            grossMinor: retained.grossMinor,
+            platformFeeMinor: retained.platformFeeMinor,
+            bookingCount: retained.bookingIds.length,
+            bookingIds: retained.bookingIds,
+          });
+        }
       }
 
       let recipientCode = payout.recipientCode;
@@ -325,11 +498,208 @@ async function unfreezeEventPayout(id, { actorId = null, reason } = {}) {
   return payout;
 }
 
+async function initiateEventPayoutTransfer(
+  id,
+  { actorId = null, notes, gateway = getPaymentGateway() } = {},
+) {
+  const payout = await EventPayout.findById(id).select("+destination");
+  if (!payout) throw fail("Event payout not found.", 404);
+  if (!["READY", "FAILED", "NEEDS_ATTENTION"].includes(payout.status)) {
+    throw fail(
+      `Cannot initiate Paystack transfer from ${payout.status} status. Unfreeze or wait until READY first.`,
+      409,
+    );
+  }
+
+  const event = await Event.findById(payout.event).select("status").lean();
+  if (!event) throw fail("Event not found; payout cannot be transferred.", 409);
+
+  if (event.status === "CANCELLED") {
+    const retained = await computeRetainedCancelledEventEscrow(
+      payout.event,
+      payout.occurrence,
+      payout.currency,
+    );
+    if (retained.netMinor <= 0) {
+      throw fail("Event is cancelled with no retained escrow to transfer.", 409);
+    }
+    if (payout.amountMinor > retained.netMinor) {
+      payout.amountMinor = retained.netMinor;
+      payout.grossMinor = retained.grossMinor;
+      payout.platformFeeMinor = retained.platformFeeMinor;
+      payout.bookingCount = retained.bookingIds.length;
+      payout.bookingIds = retained.bookingIds;
+    }
+  }
+
+  let destination = payout.destination;
+  if (!destination?.accountNumber || !destination?.bankCode) {
+    const owner = await User.findById(payout.organiser).select("bankDetails").lean();
+    destination = owner?.bankDetails || null;
+  }
+  if (!destination?.accountNumber || !destination?.bankCode) {
+    throw fail("Organiser has no valid bank account connected for transfer.", 400);
+  }
+
+  try {
+    let recipientCode = payout.recipientCode;
+    if (!recipientCode) {
+      const recipient = await gateway.createTransferRecipient({
+        accountName: destination.accountName || "Organiser",
+        accountNumber: destination.accountNumber,
+        bankCode: destination.bankCode,
+        currency: payout.currency,
+      });
+      recipientCode = recipient.recipient_code;
+      payout.recipientCode = recipientCode;
+    }
+
+    const previousStatus = payout.status;
+    const previousReference = payout.reference;
+    const transferRef = `evpay_${String(payout._id).slice(-12).toLowerCase()}_${Date.now().toString(36)}`;
+
+    if (["FAILED", "NEEDS_ATTENTION"].includes(previousStatus)) {
+      payout.attemptHistory = payout.attemptHistory || [];
+      payout.attemptHistory.push({
+        reference: previousReference,
+        status: previousStatus,
+        providerStatus: payout.providerStatus,
+        lastError: payout.lastError,
+        recordedAt: new Date(),
+        actor: actorId,
+      });
+    }
+
+    const transfer = await gateway.transferToOrganiser({
+      amount: payout.amountMinor,
+      currency: payout.currency,
+      recipient: recipientCode,
+      reference: transferRef,
+      reason: "Munasaba event escrow payout",
+    });
+
+    const transferStatus = String(transfer?.status || "").toLowerCase();
+    payout.reference = transferRef;
+    payout.providerTransferCode = transfer?.transfer_code || payout.providerTransferCode;
+    payout.providerStatus = transferStatus || "pending";
+    payout.lastError = "";
+    if (typeof notes === "string" && notes.trim()) {
+      payout.notes = notes.trim().slice(0, 2000);
+    }
+
+    if (transferStatus === "success") {
+      payout.status = "SUCCESS";
+      payout.settledAt = new Date();
+      payout.settledBy = actorId;
+      payout.settlementReference = transferRef;
+    } else if (transferStatus === "otp") {
+      payout.status = "PENDING";
+      payout.providerStatus = "otp";
+    } else if (["failed", "reversed"].includes(transferStatus)) {
+      payout.status = "FAILED";
+    } else {
+      payout.status = "PENDING";
+    }
+
+    await payout.save();
+    return {
+      payout,
+      requiresOtp: transferStatus === "otp",
+      transferCode: transfer?.transfer_code || null,
+    };
+  } catch (error) {
+    const message = error.response?.data?.message || error.message || "Paystack transfer failed.";
+    payout.lastError = message;
+    await payout.save();
+    const status = error.response?.status;
+    throw Object.assign(new Error(message), {
+      statusCode: status && status >= 400 && status < 500 ? 400 : 502,
+    });
+  }
+}
+
+async function finalizeEventPayoutTransfer(
+  id,
+  { otp, actorId = null, gateway = getPaymentGateway() } = {},
+) {
+  const cleanOtp = typeof otp === "string" ? otp.trim() : "";
+  if (!/^\S{4,10}$/.test(cleanOtp)) {
+    throw fail("Enter the valid OTP code sent by Paystack.", 400);
+  }
+  const payout = await EventPayout.findById(id).select("+destination");
+  if (!payout) throw fail("Event payout not found.", 404);
+  if (!payout.providerTransferCode) {
+    throw fail("No Paystack transfer code is awaiting OTP for this payout.", 409);
+  }
+  if (payout.status !== "PENDING" && payout.providerStatus !== "otp") {
+    throw fail("This payout is not awaiting OTP confirmation.", 409);
+  }
+
+  try {
+    const transfer = await gateway.finalizeTransfer({
+      transferCode: payout.providerTransferCode,
+      otp: cleanOtp,
+    });
+    const transferStatus = String(transfer?.status || "").toLowerCase();
+    payout.providerStatus = transferStatus || "pending";
+    payout.lastError = "";
+    if (transferStatus === "success") {
+      payout.status = "SUCCESS";
+      payout.settledAt = new Date();
+      payout.settledBy = actorId;
+      payout.settlementReference = payout.reference;
+    } else if (["failed", "reversed"].includes(transferStatus)) {
+      payout.status = "FAILED";
+    } else {
+      payout.status = "PENDING";
+    }
+    await payout.save();
+    return { payout };
+  } catch (error) {
+    const message = error.response?.data?.message || error.message || "Could not finalize transfer.";
+    payout.lastError = message;
+    await payout.save();
+    const status = error.response?.status;
+    throw Object.assign(new Error(message), {
+      statusCode: status && status >= 400 && status < 500 ? 400 : 502,
+    });
+  }
+}
+
+async function resendEventPayoutTransferOtp(
+  id,
+  { gateway = getPaymentGateway() } = {},
+) {
+  const payout = await EventPayout.findById(id);
+  if (!payout) throw fail("Event payout not found.", 404);
+  if (!payout.providerTransferCode || payout.providerStatus !== "otp") {
+    throw fail("This payout is not awaiting a Paystack OTP.", 409);
+  }
+  try {
+    await gateway.resendTransferOtp({
+      transferCode: payout.providerTransferCode,
+      reason: "transfer",
+    });
+    return { resent: true };
+  } catch (error) {
+    const message = error.response?.data?.message || error.message || "Could not resend OTP.";
+    const status = error.response?.status;
+    throw Object.assign(new Error(message), {
+      statusCode: status && status >= 400 && status < 500 ? 400 : 502,
+    });
+  }
+}
+
 module.exports = {
   computeEventReleaseEligibleAt,
   buildEventPayoutReference,
+  readEventReleaseDelayHours,
+  computeRetainedCancelledEventEscrow,
   syncHoldingEventPayouts,
   processEventPayout,
+  initiateEventPayoutTransfer,
+  finalizeEventPayoutTransfer,
+  resendEventPayoutTransferOtp,
   freezeEventPayout,
   unfreezeEventPayout,
 };

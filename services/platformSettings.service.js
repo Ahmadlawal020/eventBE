@@ -25,7 +25,7 @@ const DEFAULT_PLATFORM_SETTINGS = Object.freeze({
   registrationEnabled: true,
   defaultCurrency: "USD",
   maxUploadSizeMB: 10,
-  sessionTimeoutMinutes: 15,
+  sessionTimeoutMinutes: 120,
   requireEmailVerification: true,
   allowGoogleAuth: true,
   allowAppleAuth: true,

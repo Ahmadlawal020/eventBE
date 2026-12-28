@@ -215,9 +215,196 @@ async function processVenuePayout(id) {
    await write({lastError:error.response?.data?.message || error.message,...(error.response?.status>=400 && error.response.status<500?{status:"NEEDS_ATTENTION"}:{})});
  } finally { await write({leaseUntil:new Date(Date.now()+60000)}); }
 }
+async function initiateVenuePayoutTransfer(
+  id,
+  { actorId = null, notes, gateway = getPaymentGateway() } = {},
+) {
+  const payout = await Payout.findById(id).select("+destination");
+  if (!payout) throw fail("Venue payout not found.", 404);
+  if (!["READY", "FAILED", "NEEDS_ATTENTION"].includes(payout.status)) {
+    throw fail(
+      `Cannot initiate Paystack transfer from ${payout.status} status. Unfreeze or wait until READY first.`,
+      409,
+    );
+  }
+
+  const booking = await Booking.findById(payout.booking)
+    .select("status paymentStatus paymentResolutionRequired refund.state")
+    .lean();
+  if (
+    !booking ||
+    !["ACTIVE", "CONFIRMED", "COMPLETED"].includes(booking.status) ||
+    booking.paymentStatus !== "COMPLETED" ||
+    booking.paymentResolutionRequired ||
+    booking.refund?.state
+  ) {
+    throw fail("Associated booking is not eligible for payout transfer.", 409);
+  }
+
+  let destination = payout.destination;
+  if (!destination?.accountNumber || !destination?.bankCode) {
+    const owner = await User.findById(payout.organiser).select("bankDetails").lean();
+    destination = owner?.bankDetails || null;
+  }
+  if (!destination?.accountNumber || !destination?.bankCode) {
+    throw fail("Organiser has no valid bank account connected for transfer.", 400);
+  }
+
+  try {
+    let recipientCode = payout.recipientCode;
+    if (!recipientCode) {
+      const recipient = await gateway.createTransferRecipient({
+        accountName: destination.accountName || "Organiser",
+        accountNumber: destination.accountNumber,
+        bankCode: destination.bankCode,
+        currency: payout.currency,
+      });
+      recipientCode = recipient.recipient_code;
+      payout.recipientCode = recipientCode;
+    }
+
+    const previousStatus = payout.status;
+    const previousReference = payout.reference;
+    const transferRef = `vnpay_${String(payout._id).slice(-12).toLowerCase()}_${Date.now().toString(36)}`;
+
+    if (["FAILED", "NEEDS_ATTENTION"].includes(previousStatus)) {
+      payout.attemptHistory = payout.attemptHistory || [];
+      payout.attemptHistory.push({
+        reference: previousReference,
+        status: previousStatus,
+        providerStatus: payout.providerStatus,
+        lastError: payout.lastError,
+        recordedAt: new Date(),
+        actor: actorId,
+      });
+    }
+
+    const transfer = await gateway.transferToOrganiser({
+      amount: payout.amountMinor,
+      currency: payout.currency,
+      recipient: recipientCode,
+      reference: transferRef,
+      reason: "Munasaba venue escrow payout",
+    });
+
+    const transferStatus = String(transfer?.status || "").toLowerCase();
+    payout.reference = transferRef;
+    payout.providerTransferCode = transfer?.transfer_code || payout.providerTransferCode;
+    payout.providerStatus = transferStatus || "pending";
+    payout.lastError = "";
+    if (typeof notes === "string" && notes.trim()) {
+      payout.notes = notes.trim().slice(0, 2000);
+    }
+
+    if (transferStatus === "success") {
+      payout.status = "SUCCESS";
+      payout.settledAt = new Date();
+      payout.settledBy = actorId;
+      payout.settlementReference = transferRef;
+    } else if (transferStatus === "otp") {
+      payout.status = "PENDING";
+      payout.providerStatus = "otp";
+    } else if (["failed", "reversed"].includes(transferStatus)) {
+      payout.status = "FAILED";
+    } else {
+      payout.status = "PENDING";
+    }
+
+    await payout.save();
+    return {
+      payout,
+      requiresOtp: transferStatus === "otp",
+      transferCode: transfer?.transfer_code || null,
+    };
+  } catch (error) {
+    const message = error.response?.data?.message || error.message || "Paystack transfer failed.";
+    payout.lastError = message;
+    await payout.save();
+    const status = error.response?.status;
+    throw Object.assign(new Error(message), {
+      statusCode: status && status >= 400 && status < 500 ? 400 : 502,
+    });
+  }
+}
+
+async function finalizeVenuePayoutTransfer(
+  id,
+  { otp, actorId = null, gateway = getPaymentGateway() } = {},
+) {
+  const cleanOtp = typeof otp === "string" ? otp.trim() : "";
+  if (!/^\S{4,10}$/.test(cleanOtp)) {
+    throw fail("Enter the valid OTP code sent by Paystack.", 400);
+  }
+  const payout = await Payout.findById(id).select("+destination");
+  if (!payout) throw fail("Venue payout not found.", 404);
+  if (!payout.providerTransferCode) {
+    throw fail("No Paystack transfer code is awaiting OTP for this payout.", 409);
+  }
+  if (payout.status !== "PENDING" && payout.providerStatus !== "otp") {
+    throw fail("This payout is not awaiting OTP confirmation.", 409);
+  }
+
+  try {
+    const transfer = await gateway.finalizeTransfer({
+      transferCode: payout.providerTransferCode,
+      otp: cleanOtp,
+    });
+    const transferStatus = String(transfer?.status || "").toLowerCase();
+    payout.providerStatus = transferStatus || "pending";
+    payout.lastError = "";
+    if (transferStatus === "success") {
+      payout.status = "SUCCESS";
+      payout.settledAt = new Date();
+      payout.settledBy = actorId;
+      payout.settlementReference = payout.reference;
+    } else if (["failed", "reversed"].includes(transferStatus)) {
+      payout.status = "FAILED";
+    } else {
+      payout.status = "PENDING";
+    }
+    await payout.save();
+    return { payout };
+  } catch (error) {
+    const message = error.response?.data?.message || error.message || "Could not finalize transfer.";
+    payout.lastError = message;
+    await payout.save();
+    const status = error.response?.status;
+    throw Object.assign(new Error(message), {
+      statusCode: status && status >= 400 && status < 500 ? 400 : 502,
+    });
+  }
+}
+
+async function resendVenuePayoutTransferOtp(
+  id,
+  { gateway = getPaymentGateway() } = {},
+) {
+  const payout = await Payout.findById(id);
+  if (!payout) throw fail("Venue payout not found.", 404);
+  if (!payout.providerTransferCode || payout.providerStatus !== "otp") {
+    throw fail("This payout is not awaiting a Paystack OTP.", 409);
+  }
+  try {
+    await gateway.resendTransferOtp({
+      transferCode: payout.providerTransferCode,
+      reason: "transfer",
+    });
+    return { resent: true };
+  } catch (error) {
+    const message = error.response?.data?.message || error.message || "Could not resend OTP.";
+    const status = error.response?.status;
+    throw Object.assign(new Error(message), {
+      statusCode: status && status >= 400 && status < 500 ? 400 : 502,
+    });
+  }
+}
+
 module.exports={
   confirmReviewBooking,
   processVenuePayout,
+  initiateVenuePayoutTransfer,
+  finalizeVenuePayoutTransfer,
+  resendVenuePayoutTransferOtp,
   ensureInstantEscrowVenuePayout,
   markVenuePayoutCheckedIn,
   promoteEligibleHoldingVenuePayouts,

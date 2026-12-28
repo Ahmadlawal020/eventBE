@@ -8,7 +8,6 @@ const EventBooking = require("../models/client/eventBooking.schema");
 const EventRefund = require("../models/client/eventRefund.schema");
 const VenuePayout = require("../models/client/venuePayout.schema");
 const EventPayout = require("../models/client/eventPayout.schema");
-const OrganiserExpense = require("../models/client/organiserExpense.schema");
 const { loadEventMoney } = require("./eventMoney.service");
 const { loadVenueMoney } = require("./venueMoney.service");
 const { getManualBookings } = require("./manualBookingRead.service");
@@ -61,20 +60,14 @@ async function loadOrganiserFinanceContext(
       ? { $or: [{ organiser: userObjectId }, { eventCenter: { $in: financeVenueIds } }] }
       : { organiser: userObjectId };
 
-  const expenseOr = [{ organiser: userObjectId }];
-  if (eventIds.length > 0) expenseOr.push({ listingType: "Event", listingId: { $in: eventIds } });
-  if (financeVenueIds.length > 0) expenseOr.push({ listingType: "EventCenter", listingId: { $in: financeVenueIds } });
-
-  const [directBookings, eventMoneyData, venueBookingsForPayout, expenses] = await Promise.all([
+  const [directBookings, eventMoneyData, venueBookingsForPayout] = await Promise.all([
     includeManualBookings ? getManualBookings(ownedVenues) : Promise.resolve([]),
     loadEventMoney(eventIds),
     financeVenueIds.length > 0
       ? EventCenterBooking.find(venueMatch).select("_id").lean()
       : [],
-    OrganiserExpense.find({ isDeleted: false, $or: expenseOr })
-      .sort({ incurredAt: -1 })
-      .lean(),
   ]);
+  const expenses = [];
 
   const venueBookingIds = venueBookingsForPayout.map((b) => b._id);
   const payoutQuery =

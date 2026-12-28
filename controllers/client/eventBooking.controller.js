@@ -283,6 +283,7 @@ const createBooking = async (req, res) => {
     const bookingPricing = {
       subtotalAmount: pricing.subtotalAmount,
       platformFeeAmount: pricing.platformFeeAmount,
+      buyerGatewayFeeAmount: pricing.gatewayFeeAmount || 0,
       buyerFeeAmount: pricing.buyerFeeAmount,
       organiserFeeAmount: pricing.organiserFeeAmount,
       organiserPayoutAmount: pricing.organiserPayoutAmount,
@@ -374,6 +375,26 @@ const verifyBooking = async (req, res) => {
     const tickets = await UserEventTicket.find({bookingId:result.booking._id, owner: req.user.id}).lean();
     return res.json({success:true,message:"Payment verified and tickets generated",data:{booking:result.booking,tickets}});
   } catch(error) {
+    const providerStatus = error.response?.status;
+    const providerCode = String(error.response?.data?.code || "").toLowerCase();
+    const providerMessage = String(error.response?.data?.message || "");
+    const isMissingTransaction =
+      [400, 404].includes(providerStatus) &&
+      (providerCode === "transaction_not_found" ||
+        /^transaction (?:not found|reference not found)[.!]?$/i.test(providerMessage));
+    if (isMissingTransaction) {
+      return res.status(404).json({
+        success: false,
+        message: "No payment has been started for this order yet.",
+      });
+    }
+    console.error("[VERIFY BOOKING ERROR]", {
+      reference: req.params.reference,
+      status: providerStatus,
+      code: error.code,
+      data: error.response?.data,
+      message: error.message,
+    });
     return res.status(error.statusCode || 502).json({success:false,message:error.statusCode ? error.message : "Could not verify payment. Please try again."});
   }
 };
@@ -383,11 +404,33 @@ const getMyBookings = async (req, res) => {
     const page = Math.max(1, parseInt(req.query.page) || 1);
     const limit = Math.min(50, Math.max(1, parseInt(req.query.limit) || 20));
     const skip = (page - 1) * limit;
-    const filter = { buyer: req.user.id, ...(req.query.needsAttention === "true" ? { paymentResolutionRequired: true } : {}) };
+    const filter = {
+      buyer: req.user.id,
+      ...(req.query.needsAttention === "true"
+        ? {
+            paymentResolutionRequired: true,
+            $nor: [
+              {
+                settlementModel: "ESCROW",
+                "refund.state": {
+                  $in: [
+                    "PENDING_APPROVAL",
+                    "QUEUED",
+                    "SUBMITTING",
+                    "PENDING",
+                    "NEEDS_ATTENTION",
+                    "PROCESSED",
+                  ],
+                },
+              },
+            ],
+          }
+        : {}),
+    };
 
     const [bookings, total] = await Promise.all([
       EventBooking.find(filter)
-        .select("eventId items totalAmount currency paymentMethod paymentStatus paymentReference status paymentResolutionRequired paymentResolution.resolvedAt paymentResolution.settlementReference paymentResolution.refundBankDetails paymentResolution.receipt.uploadedAt createdAt")
+        .select("eventId items totalAmount currency paymentMethod paymentStatus paymentReference status settlementModel refund paymentResolutionRequired paymentResolution.resolvedAt paymentResolution.settlementReference paymentResolution.refundBankDetails paymentResolution.receipt.uploadedAt createdAt")
         .populate("eventId", "title status images location schedule")
         .sort({ createdAt: -1 })
         .skip(skip)

@@ -31,6 +31,7 @@ module.exports = model(
       leaseToken: String,
       leaseUntil: Date,
       providerStatus: String,
+      providerTransferCode: String,
       lastError: String,
       settlementReference: String,
       notes: String,

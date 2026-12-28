@@ -21,7 +21,7 @@ const BOOKING_STATUSES = {
 };
 
 const PAYMENT_STATUSES = {
-  event: ["PENDING", "COMPLETED", "FAILED", "REFUNDED"],
+  event: ["PENDING", "COMPLETED", "FAILED", "REFUNDED", "FAILED_REFUND"],
   "event-center": [
     "PENDING",
     "COMPLETED",

@@ -37,6 +37,12 @@ router.post("/operations/failed-notices/:noticeId/retry", verifyAdmin, requireRe
 router.get("/event-batches", verifyAdmin, requireRefundRead, escrowBatches.listEventRefundBatches);
 router.get("/event-batches/:id", verifyAdmin, requireRefundRead, escrowBatches.getEventRefundBatchDetail);
 router.post("/event-batches/:id/trigger", verifyAdmin, requireEscrowBatchTrigger, escrowBatches.triggerBatch);
+router.post("/escrow-transferred-tickets/:ticketId/settle", verifyAdmin, requireEscrowBatchTrigger, escrowBatches.settleTransferredEscrowTicketRefund);
+router.post("/escrow-transferred-tickets/:ticketId/paystack-transfer", verifyAdmin, requireEscrowBatchTrigger, escrowBatches.initiateTransferredEscrowPaystackTransfer);
+router.post("/escrow-transferred-tickets/:ticketId/paystack-transfer/finalize-otp", verifyAdmin, requireEscrowBatchTrigger, escrowBatches.finalizeTransferredEscrowPaystackTransferOtp);
+router.post("/escrow-transferred-tickets/:ticketId/paystack-transfer/resend-otp", verifyAdmin, requireEscrowBatchTrigger, escrowBatches.resendTransferredEscrowPaystackTransferOtp);
+router.post("/escrow-transferred-tickets/:ticketId/paystack-transfer/sync", verifyAdmin, requireEscrowBatchTrigger, escrowBatches.syncTransferredEscrowPaystackTransfer);
+router.get("/escrow-transferred-tickets/:ticketId/receipt", verifyAdmin, requireRefundRead, escrowBatches.getTransferredEscrowTicketReceiptAdmin);
 router.post("/escrow/:type/:bookingId/retry-customer-details", verifyAdmin, requireRefundResolution, escrowBatches.retryEscrowRefundWithCustomerDetails);
 router.get("/", verifyAdmin, requireRefundRead, getRefunds);
 router.patch("/:id/direct-case/recover", verifyAdmin, requireRefundResolution, recoverDirectRefundCase);

@@ -1,15 +1,27 @@
 const mongoose = require("mongoose");
 const EventPayout = require("../../models/client/eventPayout.schema");
 const Event = require("../../models/client/event.schema");
+const EventBooking = require("../../models/client/eventBooking.schema");
+const UserEventTicket = require("../../models/client/userEventTicket.schema");
+const EventRefundBatch = require("../../models/client/eventRefundBatch.schema");
+const User = require("../../models/client/user.schema");
 const EventRefund = require("../../models/client/eventRefund.schema");
 const EventCenterRefund = require("../../models/client/eventCenterRefund.schema");
 const { getPaymentGateway } = require("../../services/payment");
 const {
+  computeRetainedCancelledEventEscrow,
+  syncHoldingEventPayouts,
   freezeEventPayout,
   unfreezeEventPayout,
   processEventPayout,
+  initiateEventPayoutTransfer,
+  finalizeEventPayoutTransfer,
+  resendEventPayoutTransferOtp,
 } = require("../../services/eventPayout.service");
 const { recordAdminAction } = require("../../services/management/adminAudit.service");
+const {
+  computePaystackSettlementSummary,
+} = require("../../services/management/paystackSettlementSummary.service");
 const {
   uploadManagementReceipt,
   getSignedReceiptUrl,
@@ -63,6 +75,7 @@ function serializeEventPayout(p, includeFullAccount = false) {
   }
   return {
     ...copy,
+    providerTransferCode: p.providerTransferCode || null,
     hasReceipt,
     destination: p.destination
       ? {
@@ -89,6 +102,32 @@ async function getPaystackBalance(_req, res) {
   }
 }
 
+async function getPaystackSettlementSummary(_req, res) {
+  try {
+    const summary = await computePaystackSettlementSummary();
+    return res.json({ success: true, data: summary });
+  } catch (error) {
+    console.error("[ADMIN GET PAYSTACK SETTLEMENT SUMMARY]", error.message);
+    return res.status(502).json({
+      success: false,
+      message: "Could not fetch Paystack settlement summary.",
+    });
+  }
+}
+
+async function syncEventPayoutsAdmin(_req, res) {
+  try {
+    const result = await syncHoldingEventPayouts();
+    return res.json({ success: true, data: result });
+  } catch (error) {
+    console.error("[ADMIN SYNC EVENT PAYOUTS]", error);
+    return res.status(500).json({
+      success: false,
+      message: "Could not sync event escrow payouts.",
+    });
+  }
+}
+
 async function listEventPayouts(req, res) {
   try {
     const includeFull = paymentExceptions.allowed(req);
@@ -102,7 +141,28 @@ async function listEventPayouts(req, res) {
     }
     if (search && typeof search === "string" && search.trim()) {
       const escaped = search.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      filter.reference = new RegExp(escaped, "i");
+      const regex = new RegExp(escaped, "i");
+      const [matchingEvents, matchingUsers] = await Promise.all([
+        Event.find({ title: regex }).select("_id").limit(200).lean(),
+        User.find({
+          $or: [{ firstName: regex }, { surname: regex }, { email: regex }],
+        })
+          .select("_id")
+          .limit(200)
+          .lean(),
+      ]);
+      const orClause = [
+        { reference: regex },
+        ...(matchingEvents.length ? [{ event: { $in: matchingEvents.map((e) => e._id) } }] : []),
+        ...(matchingUsers.length ? [{ organiser: { $in: matchingUsers.map((u) => u._id) } }] : []),
+      ];
+      if (filter.event) {
+        const eventFilter = { event: filter.event };
+        delete filter.event;
+        filter.$and = [eventFilter, { $or: orClause }];
+      } else {
+        filter.$or = orClause;
+      }
     }
 
     const pageNumber = Math.max(1, Number.parseInt(page, 10) || 1);
@@ -112,7 +172,7 @@ async function listEventPayouts(req, res) {
     const [payouts, total, grouped] = await Promise.all([
       EventPayout.find(filter)
         .select("+destination")
-        .populate("event", "title status schedule occurrence")
+        .populate("event", "title status schedule occurrence lifecycle")
         .populate("organiser", "firstName surname email phoneNumber")
         .populate("settledBy", "firstName surname email")
         .sort({ releaseEligibleAt: 1, updatedAt: -1 })
@@ -135,6 +195,7 @@ async function listEventPayouts(req, res) {
           ready: counts.READY || 0,
           frozen: counts.FROZEN || 0,
           settled: counts.SUCCESS || 0,
+          cancelled: counts.CANCELLED || 0,
           needsAttention: (counts.NEEDS_ATTENTION || 0) + (counts.FAILED || 0),
         },
         pagination: {
@@ -162,21 +223,78 @@ async function getEventPayoutDetail(req, res) {
     }
     const payout = await EventPayout.findById(id)
       .select("+destination")
-      .populate("event", "title status schedule occurrence")
+      .populate("event", "title status schedule occurrence lifecycle")
       .populate("organiser", "firstName surname email phoneNumber")
       .populate("settledBy", "firstName surname email")
       .lean();
     if (!payout) {
       return res.status(404).json({ success: false, message: "Event payout not found." });
     }
-    const organiserRefundDebt = await loadOrganiserOpenRefundDebt(
-      payout.organiser?._id || payout.organiser,
-    );
+    const bookingIds = Array.isArray(payout.bookingIds) ? payout.bookingIds : [];
+    const [organiserRefundDebt, rawBookings, bookingTickets, relatedRefundBatch] =
+      await Promise.all([
+        loadOrganiserOpenRefundDebt(payout.organiser?._id || payout.organiser),
+        bookingIds.length
+          ? EventBooking.find({ _id: { $in: bookingIds } })
+              .select(
+                "paymentReference buyer guestDetails totalAmount platformFeeAmount organiserPayoutAmount currency status paymentStatus refund items createdAt",
+              )
+              .populate("buyer", "firstName surname email")
+              .sort({ createdAt: 1 })
+              .lean()
+          : [],
+        bookingIds.length
+          ? UserEventTicket.find({
+              bookingId: { $in: bookingIds },
+              occurrence: payout.occurrence || 0,
+            })
+              .select("bookingId status refundHold ticketName ticketNumber")
+              .lean()
+          : [],
+        EventRefundBatch.findOne({
+          eventId: payout.event?._id || payout.event,
+          occurrence: payout.occurrence || 0,
+          currency: payout.currency || "NGN",
+        })
+          .select(
+            "_id status currency totalBookings totalTickets totalRefundMinor processedCount needsAttentionCount createdAt triggeredAt completedAt",
+          )
+          .lean(),
+      ]);
+
+    const countsByBooking = new Map();
+    for (const t of bookingTickets || []) {
+      const key = String(t.bookingId);
+      const entry = countsByBooking.get(key) || {
+        total: 0,
+        redeemed: 0,
+        unredeemed: 0,
+        cancelled: 0,
+      };
+      entry.total += 1;
+      if (t.status === "REDEEMED") entry.redeemed += 1;
+      else if (t.status === "UNREDEEMED") entry.unredeemed += 1;
+      else if (t.status === "CANCELLED") entry.cancelled += 1;
+      countsByBooking.set(key, entry);
+    }
+
+    const includedBookings = (rawBookings || []).map((b) => ({
+      ...b,
+      ticketCounts: countsByBooking.get(String(b._id)) || {
+        total: 0,
+        redeemed: 0,
+        unredeemed: 0,
+        cancelled: 0,
+      },
+    }));
+
     return res.json({
       success: true,
       data: {
         ...serializeEventPayout(payout, paymentExceptions.allowed(req)),
         organiserRefundDebt,
+        includedBookings,
+        relatedRefundBatch: relatedRefundBatch || null,
       },
     });
   } catch (error) {
@@ -216,15 +334,34 @@ async function updateEventPayout(req, res) {
       return res.status(403).json({ success: false, message: "Finance access required." });
     }
     const { id } = req.params;
-    const { action, settlementReference, notes, reason, receiptBase64 } = req.body || {};
+    const { action, settlementReference, notes, reason, receiptBase64, otp } = req.body || {};
     if (!mongoose.isValidObjectId(id)) {
       return res.status(400).json({ success: false, message: "Invalid event payout ID." });
     }
-    if (!["RETRY", "MARK_SETTLED", "FREEZE", "UNFREEZE", "CANCEL"].includes(action)) {
+    if (
+      ![
+        "RETRY",
+        "MARK_SETTLED",
+        "FREEZE",
+        "UNFREEZE",
+        "CANCEL",
+        "INITIATE_TRANSFER",
+        "FINALIZE_TRANSFER",
+        "RESEND_OTP",
+      ].includes(action)
+    ) {
       return res.status(400).json({ success: false, message: "Invalid event payout action." });
     }
     if (
-      (["MARK_SETTLED", "RETRY", "CANCEL"].includes(action) || req.body?.acknowledgeRefundDebt === true) &&
+      ([
+        "MARK_SETTLED",
+        "RETRY",
+        "CANCEL",
+        "INITIATE_TRANSFER",
+        "FINALIZE_TRANSFER",
+        "RESEND_OTP",
+      ].includes(action) ||
+        req.body?.acknowledgeRefundDebt === true) &&
       !paymentExceptions.allowedTreasury(req)
     ) {
       return res.status(403).json({
@@ -244,10 +381,71 @@ async function updateEventPayout(req, res) {
       providerStatus: payout.providerStatus,
     };
 
+    let extraResponse = {};
     if (action === "FREEZE") {
       await freezeEventPayout(id, { actorId: staffActor, reason: reason || notes });
     } else if (action === "UNFREEZE") {
       await unfreezeEventPayout(id, { actorId: staffActor, reason: reason || notes });
+    } else if (action === "INITIATE_TRANSFER") {
+      const refundDebt = await loadOrganiserOpenRefundDebt(payout.organiser);
+      if (
+        (refundDebt.totalOwedMajor > 0 || refundDebt.overdueOrDisputedCount > 0) &&
+        req.body?.acknowledgeRefundDebt !== true
+      ) {
+        return res.status(409).json({
+          success: false,
+          code: "ORGANISER_HAS_UNPAID_REFUNDS",
+          message:
+            "This organiser currently owes unpaid or disputed cancellation refunds to customers. Confirm override before transferring.",
+          data: { organiserRefundDebt: refundDebt },
+        });
+      }
+      const transferResult = await initiateEventPayoutTransfer(id, {
+        actorId: staffActor,
+        notes,
+      });
+      extraResponse = {
+        requiresOtp: transferResult.requiresOtp,
+        transferCode: transferResult.transferCode,
+      };
+      if (transferResult.payout?.status === "SUCCESS") {
+        dispatchNotification({
+          recipient: payout.organiser,
+          type: NOTIFICATION_TYPES.SYSTEM,
+          title: "Event payout transferred",
+          message: `Munasaba transferred ${payout.currency} ${(transferResult.payout.amountMinor / 100).toLocaleString()} to your bank account via Paystack (Ref: ${transferResult.payout.settlementReference}).`,
+          referenceId: payout._id,
+          referenceType: "EventPayout",
+          data: {
+            screen: "Wallet",
+            mode: "organiser_revenue",
+            payoutId: String(payout._id),
+          },
+        }).catch((err) => console.error("[EVENT PAYOUT NOTIFY]", err?.message || err));
+      }
+    } else if (action === "FINALIZE_TRANSFER") {
+      const finalizeResult = await finalizeEventPayoutTransfer(id, {
+        otp,
+        actorId: staffActor,
+      });
+      if (finalizeResult.payout?.status === "SUCCESS") {
+        dispatchNotification({
+          recipient: payout.organiser,
+          type: NOTIFICATION_TYPES.SYSTEM,
+          title: "Event payout transferred",
+          message: `Munasaba transferred ${payout.currency} ${(finalizeResult.payout.amountMinor / 100).toLocaleString()} to your bank account via Paystack (Ref: ${finalizeResult.payout.settlementReference}).`,
+          referenceId: payout._id,
+          referenceType: "EventPayout",
+          data: {
+            screen: "Wallet",
+            mode: "organiser_revenue",
+            payoutId: String(payout._id),
+          },
+        }).catch((err) => console.error("[EVENT PAYOUT NOTIFY]", err?.message || err));
+      }
+    } else if (action === "RESEND_OTP") {
+      const resendResult = await resendEventPayoutTransferOtp(id);
+      return res.json({ success: true, data: resendResult });
     } else if (action === "RETRY") {
       if (process.env.ENABLE_AUTO_PROVIDER_SETTLEMENTS !== "true") {
         return res.status(409).json({
@@ -262,11 +460,31 @@ async function updateEventPayout(req, res) {
         });
       }
       const event = await Event.findById(payout.event).select("status").lean();
-      if (!event || event.status === "CANCELLED") {
+      if (!event) {
         return res.status(409).json({
           success: false,
-          message: "Event is cancelled; payout cannot be retried.",
+          message: "Event not found; payout cannot be retried.",
         });
+      }
+      if (event.status === "CANCELLED") {
+        const retained = await computeRetainedCancelledEventEscrow(
+          payout.event,
+          payout.occurrence,
+          payout.currency,
+        );
+        if (retained.netMinor <= 0) {
+          return res.status(409).json({
+            success: false,
+            message: "Event is cancelled; payout cannot be retried.",
+          });
+        }
+        if (payout.amountMinor > retained.netMinor) {
+          payout.amountMinor = retained.netMinor;
+          payout.grossMinor = retained.grossMinor;
+          payout.platformFeeMinor = retained.platformFeeMinor;
+          payout.bookingCount = retained.bookingIds.length;
+          payout.bookingIds = retained.bookingIds;
+        }
       }
       payout.status = "READY";
       payout.lastError = "";
@@ -360,10 +578,13 @@ async function updateEventPayout(req, res) {
         });
       }
       payout.status = "CANCELLED";
-      payout.lastError =
+      const cancelReason =
         typeof (reason || notes) === "string" && (reason || notes).trim()
           ? (reason || notes).trim()
           : "Cancelled by finance administrator";
+      payout.lastError = cancelReason.startsWith("Cancelled by management:")
+        ? cancelReason
+        : `Cancelled by management: ${cancelReason}`;
       await payout.save();
     }
 
@@ -395,7 +616,7 @@ async function updateEventPayout(req, res) {
 
     return res.json({
       success: true,
-      data: updated ? serializeEventPayout(updated, true) : null,
+      data: updated ? { ...serializeEventPayout(updated, true), ...extraResponse } : null,
     });
   } catch (error) {
     if (uploadedReceipt?.publicId) {
@@ -411,6 +632,8 @@ async function updateEventPayout(req, res) {
 
 module.exports = {
   getPaystackBalance,
+  getPaystackSettlementSummary,
+  syncEventPayoutsAdmin,
   listEventPayouts,
   getEventPayoutDetail,
   getEventPayoutReceiptAdmin,

@@ -26,8 +26,9 @@ function paymentSummary(booking, record = {}) {
         ? Math.max(0, minor(booking.totalPrice.amount) - minor(booking.subtotalPrice.amount))
         : 0;
   const platformFeeMinor = basePlatformFeeMinor + (isManual ? 0 : Number(record.rescheduleBuyerFeesMinor || 0));
-  const organiserTotalMinor = Math.max(0, totalMinor - platformFeeMinor);
-  const organiserPaidMinor = Math.max(0, paidMinor - (booking.paymentStatus === "COMPLETED" || record.openingPaidMinor != null ? platformFeeMinor : 0));
+  const buyerGatewayFeeMinor = isManual ? 0 : minor(booking.buyerGatewayFeeAmount);
+  const organiserTotalMinor = Math.max(0, totalMinor - platformFeeMinor - buyerGatewayFeeMinor);
+  const organiserPaidMinor = Math.max(0, paidMinor - (booking.paymentStatus === "COMPLETED" || record.openingPaidMinor != null ? platformFeeMinor + buyerGatewayFeeMinor : 0));
   const tz = resolveVenueTimeZone(booking);
   const retainedFeeMinor =
     booking.status === "CANCELLED"
