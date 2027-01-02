@@ -523,7 +523,13 @@ const validateTicketStaff = async (req, res) => {
     }
   } catch (error) {
     console.error("[STAFF VALIDATE TICKET ERROR]", error);
-    res.status(error.status || 500).json({ success: false, message: error.status ? error.message : "Server error during ticket validation." });
+    const status = error.statusCode || error.status || 500;
+    res.status(status).json({
+      success: false,
+      ...(error.code ? { code: error.code } : {}),
+      ...(error.startsAt ? { startsAt: error.startsAt } : {}),
+      message: status < 500 ? error.message : "Server error during ticket validation.",
+    });
   }
 };
 

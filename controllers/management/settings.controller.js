@@ -1,5 +1,5 @@
 const PlatformSettings = require("../../models/management/platformSettings.schema");
-const { getPlatformEmailDefaults, isValidEmailAddress } = require("../../config/platformEmails");
+const { getPlatformEmailDefaults, isValidEmailAddress, pickEmail } = require("../../config/platformEmails");
 const { validateMapSettings, publicMapConfig } = require("../../services/mapSettings.service");
 const { recordAdminAction } = require("../../services/management/adminAudit.service");
 const { invalidatePlatformSettingsCache } = require("../../services/platformSettings.service");
@@ -14,12 +14,14 @@ const {
 
 const serializeSettings = (settings) => {
   const emailDefaults = getPlatformEmailDefaults();
+  const supportEmail = settings.supportEmail || emailDefaults.supportEmail;
   return {
     ...publicMapConfig(settings),
     googleMapsApiKey: settings.googleMapsApiKey || "",
     googleMapsMapId: settings.googleMapsMapId || "",
     platformName: settings.platformName,
-    supportEmail: settings.supportEmail || emailDefaults.supportEmail,
+    supportEmail,
+    replyToEmail: settings.replyToEmail || pickEmail(process.env.EMAIL_REPLY_TO, supportEmail),
     safetyEmail: settings.safetyEmail || emailDefaults.safetyEmail,
     feedbackEmail: settings.feedbackEmail || emailDefaults.feedbackEmail,
     legalEmail: settings.legalEmail || emailDefaults.legalEmail,
@@ -73,6 +75,7 @@ const updateSettings = async (req, res) => {
       "googleMapsMapId",
       "platformName",
       "supportEmail",
+      "replyToEmail",
       "safetyEmail",
       "feedbackEmail",
       "legalEmail",
@@ -109,6 +112,7 @@ const updateSettings = async (req, res) => {
 
     const emailFieldLabels = {
       supportEmail: "Support email",
+      replyToEmail: "Reply-To email",
       safetyEmail: "Trust & Safety email",
       feedbackEmail: "Product feedback email",
       legalEmail: "Legal email",

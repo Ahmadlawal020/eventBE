@@ -607,7 +607,6 @@ const getPendingTransfers = async (req, res) => {
           isEventTicketExpired(ticket) ||
           ticket.eventId?.status === "CANCELLED"
         ) {
-          expiredIds.push(request._id);
           continue;
         }
         if (
@@ -621,7 +620,6 @@ const getPendingTransfers = async (req, res) => {
           require("../../services/eventEntry.service").assertEntryOpen(ticket.eventId);
           require("../../services/eventOccurrence.service").assertTicketOccurrence(ticket, ticket.eventId);
         } catch {
-          expiredIds.push(request._id);
           continue;
         }
         schedule = {
@@ -653,7 +651,7 @@ const getPendingTransfers = async (req, res) => {
 
       // Check if ticket still valid
       if (!ticket || ticket.status === "REDEEMED" || ticket.status === "CANCELLED") {
-        expiredIds.push(request._id);
+        if (request.ticketCategory !== "USER_EVENT") expiredIds.push(request._id);
         continue;
       }
 

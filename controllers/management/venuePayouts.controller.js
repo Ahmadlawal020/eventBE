@@ -14,9 +14,14 @@ const { dispatchNotification } = require("../../services/notification");
 const { NOTIFICATION_TYPES } = require("../../constants/notificationTypes");
 const paymentExceptions = require("./paymentExceptions.controller");
 const {
+  readFinanceSettings,
+  isAutoProviderSettlementEnabled,
+} = require("../../services/financeSettings.service");
+const {
   initiateVenuePayoutTransfer,
   finalizeVenuePayoutTransfer,
   resendVenuePayoutTransferOtp,
+  isVenueBookingEligibleForPayout,
 } = require("../../services/venuePayout.service");
 
 async function loadOrganiserOpenRefundDebt(organiserId) {
@@ -165,12 +170,23 @@ async function getVenuePayoutDetail(req, res) {
       return res.status(404).json({ success: false, message: "Payout not found" });
     }
     const organiserId = payout.organiser?._id || payout.organiser;
-    const organiserRefundDebt = await loadOrganiserOpenRefundDebt(organiserId);
+    const [organiserRefundDebt, financeSettings] = await Promise.all([
+      loadOrganiserOpenRefundDebt(organiserId),
+      readFinanceSettings(),
+    ]);
     return res.json({
       success: true,
       data: {
         ...serializeVenuePayout(payout, includeFull),
         organiserRefundDebt,
+        treasuryPolicy: {
+          refundDebtPolicy:
+            financeSettings?.eventCenterPayouts?.refundDebtPolicy ||
+            "REQUIRE_OVERRIDE",
+          requireManualSettlementReceipt:
+            financeSettings?.eventCenterPayouts
+              ?.requireManualSettlementReceipt !== false,
+        },
       },
     });
   } catch {
@@ -231,20 +247,38 @@ async function updateVenuePayout(req, res) {
       providerStatus: payout.providerStatus,
     };
 
+    const financeSettings = await readFinanceSettings();
+    const refundDebtPolicy =
+      financeSettings?.eventCenterPayouts?.refundDebtPolicy ||
+      "REQUIRE_OVERRIDE";
+    const requireReceipt =
+      financeSettings?.eventCenterPayouts?.requireManualSettlementReceipt !==
+      false;
+
     let extraResponse = {};
     if (action === "INITIATE_TRANSFER") {
-      const refundDebt = await loadOrganiserOpenRefundDebt(payout.organiser);
-      if (
-        (refundDebt.totalOwedMajor > 0 || refundDebt.overdueOrDisputedCount > 0) &&
-        req.body?.acknowledgeRefundDebt !== true
-      ) {
-        return res.status(409).json({
-          success: false,
-          code: "ORGANISER_HAS_UNPAID_REFUNDS",
-          message:
-            "This organiser currently owes unpaid or disputed cancellation refunds to customers. Confirm override before transferring.",
-          data: { organiserRefundDebt: refundDebt },
-        });
+      if (refundDebtPolicy !== "ALLOW") {
+        const refundDebt = await loadOrganiserOpenRefundDebt(payout.organiser);
+        const hasOpenDebt =
+          refundDebt.totalOwedMajor > 0 || refundDebt.overdueOrDisputedCount > 0;
+        if (hasOpenDebt && refundDebtPolicy === "BLOCK") {
+          return res.status(409).json({
+            success: false,
+            code: "ORGANISER_HAS_UNPAID_REFUNDS",
+            message:
+              "Treasury policy blocks payout settlement while unpaid or disputed customer refunds remain open for this organiser.",
+            data: { organiserRefundDebt: refundDebt, blockedByPolicy: true },
+          });
+        }
+        if (hasOpenDebt && req.body?.acknowledgeRefundDebt !== true) {
+          return res.status(409).json({
+            success: false,
+            code: "ORGANISER_HAS_UNPAID_REFUNDS",
+            message:
+              "This organiser currently owes unpaid or disputed cancellation refunds to customers. Confirm override before transferring.",
+            data: { organiserRefundDebt: refundDebt },
+          });
+        }
       }
       const transferResult = await initiateVenuePayoutTransfer(id, {
         actorId: staffActor,
@@ -293,7 +327,7 @@ async function updateVenuePayout(req, res) {
       const resendResult = await resendVenuePayoutTransferOtp(id);
       return res.json({ success: true, data: resendResult });
     } else if (action === "RETRY") {
-      if (process.env.ENABLE_AUTO_PROVIDER_SETTLEMENTS !== "true") {
+      if (!isAutoProviderSettlementEnabled(financeSettings, "eventCenter")) {
         return res.status(409).json({
           success: false,
           message: "Automatic provider transfers are disabled. Settle this payout manually and upload the transfer receipt.",
@@ -305,12 +339,7 @@ async function updateVenuePayout(req, res) {
           .json({ success: false, message: `Cannot retry a payout in ${payout.status} status` });
       }
       const booking = await Booking.findById(payout.booking).lean();
-      if (
-        !booking ||
-        !["CONFIRMED", "COMPLETED"].includes(booking.status) ||
-        booking.paymentStatus !== "COMPLETED" ||
-        booking.refund?.state
-      ) {
+      if (!isVenueBookingEligibleForPayout(booking, payout)) {
         return res
           .status(409)
           .json({ success: false, message: "Associated booking is not eligible for payout" });
@@ -344,29 +373,39 @@ async function updateVenuePayout(req, res) {
           .status(400)
           .json({ success: false, message: "Provide a valid external settlement reference" });
       }
-      if (payout.status === "CANCELLED") {
+      if (["CANCELLED", "FROZEN"].includes(payout.status)) {
         return res
           .status(409)
-          .json({ success: false, message: "Cancelled payouts cannot be marked settled" });
+          .json({ success: false, message: `${payout.status} payouts cannot be marked settled` });
       }
-      if (!receiptBase64 && !payout.receipt?.publicId) {
+      if (requireReceipt && !receiptBase64 && !payout.receipt?.publicId) {
         return res.status(400).json({
           success: false,
           message: "Upload the bank transfer receipt image so the organiser has proof of settlement.",
         });
       }
-      const refundDebt = await loadOrganiserOpenRefundDebt(payout.organiser);
-      if (
-        (refundDebt.totalOwedMajor > 0 || refundDebt.overdueOrDisputedCount > 0) &&
-        req.body?.acknowledgeRefundDebt !== true
-      ) {
-        return res.status(409).json({
-          success: false,
-          code: "ORGANISER_HAS_UNPAID_REFUNDS",
-          message:
-            "This organiser currently owes unpaid or disputed cancellation refunds to customers. Review their open refund obligations or confirm override before settling this payout.",
-          data: { organiserRefundDebt: refundDebt },
-        });
+      if (refundDebtPolicy !== "ALLOW") {
+        const refundDebt = await loadOrganiserOpenRefundDebt(payout.organiser);
+        const hasOpenDebt =
+          refundDebt.totalOwedMajor > 0 || refundDebt.overdueOrDisputedCount > 0;
+        if (hasOpenDebt && refundDebtPolicy === "BLOCK") {
+          return res.status(409).json({
+            success: false,
+            code: "ORGANISER_HAS_UNPAID_REFUNDS",
+            message:
+              "Treasury policy blocks payout settlement while unpaid or disputed customer refunds remain open for this organiser.",
+            data: { organiserRefundDebt: refundDebt, blockedByPolicy: true },
+          });
+        }
+        if (hasOpenDebt && req.body?.acknowledgeRefundDebt !== true) {
+          return res.status(409).json({
+            success: false,
+            code: "ORGANISER_HAS_UNPAID_REFUNDS",
+            message:
+              "This organiser currently owes unpaid or disputed cancellation refunds to customers. Review their open refund obligations or confirm override before settling this payout.",
+            data: { organiserRefundDebt: refundDebt },
+          });
+        }
       }
       if (receiptBase64) {
         uploadedReceipt = await uploadManagementReceipt(
@@ -384,6 +423,9 @@ async function updateVenuePayout(req, res) {
       payout.providerStatus = `manual:${settlementReference.trim()}`;
       payout.lastError = "";
       await payout.save();
+      await require("../../services/management/financialLedger.service")
+        .recordOrganiserPayoutLedger({ payout, kind: "venue", settlementMethod: "MANUAL", actorId: staffActor })
+        .catch((err) => console.warn("[LEDGER VENUE MANUAL PAYOUT]", err?.message || err));
 
       dispatchNotification({
         recipient: payout.organiser,

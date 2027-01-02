@@ -21,12 +21,22 @@ test("venue payment history scopes list and count to buyer and includes failed r
   let body;
   const response = { json: value => { body = value; }, status: () => response };
   await handler({ user: { id: "buyer-1" }, query: { needsAttention: "true", page: "2", limit: "10" } }, response);
-  assert.deepEqual(JSON.parse(JSON.stringify(calls.find)), {
-    buyer: "buyer-1",
+  const ownerClause = {
     $or: [
-      { paymentResolutionRequired: true },
-      { paymentStatus: "FAILED_REFUND" },
-      { "refund.state": { $in: ["QUEUED", "PENDING", "NEEDS_ATTENTION"] } },
+      { buyer: "buyer-1", saleChannel: { $ne: "MERCHANT" } },
+      { recipientUser: "buyer-1" },
+    ],
+  };
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.find)), {
+    $and: [
+      ownerClause,
+      {
+        $or: [
+          { paymentResolutionRequired: true },
+          { paymentStatus: "FAILED_REFUND" },
+          { "refund.state": { $in: ["PENDING_APPROVAL", "QUEUED", "PENDING", "NEEDS_ATTENTION"] } },
+        ],
+      },
     ],
   });
   assert.equal(calls.find, calls.count);
@@ -35,5 +45,10 @@ test("venue payment history scopes list and count to buyer and includes failed r
   assert.equal(calls.skip, 10);
   assert.equal(body.pagination.total, 1);
   await handler({ user: { id: "buyer-2" }, query: {} }, response);
-  assert.deepEqual(JSON.parse(JSON.stringify(calls.find)), { buyer: "buyer-2" });
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.find)), {
+    $or: [
+      { buyer: "buyer-2", saleChannel: { $ne: "MERCHANT" } },
+      { recipientUser: "buyer-2" },
+    ],
+  });
 });

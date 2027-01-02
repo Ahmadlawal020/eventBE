@@ -65,7 +65,28 @@ async function cancelVenueBooking(id, { actor = null, mode = "cancel", reason, e
     require("./venueReschedulePolicy.service").closeCancelledBookingRequest(booking, userActor);
     booking.reviewedAt = new Date();
     if (refundMinor) booking.paymentResolutionRequired = true;
-    if (canAutoRefundEscrow) booking.refund = { state: "QUEUED", requestedAt: new Date(), amountMinor: refundMinor };
+    if (canAutoRefundEscrow) {
+      let autoApproveVenueRefund = false;
+      try {
+        const {
+          readFinanceSettings,
+          shouldAutoApproveEscrowRefund,
+        } = require("./financeSettings.service");
+        const financeSettings = await readFinanceSettings();
+        autoApproveVenueRefund = shouldAutoApproveEscrowRefund(
+          financeSettings,
+          "eventCenter",
+          refundMinor,
+        );
+      } catch {
+        autoApproveVenueRefund = false;
+      }
+      booking.refund = {
+        state: autoApproveVenueRefund ? "QUEUED" : "PENDING_APPROVAL",
+        requestedAt: new Date(),
+        amountMinor: refundMinor,
+      };
+    }
     await booking.save({ session });
     await Venue.updateOne({ _id: booking.eventCenter }, { $pull: {
       "availability.unavailableDates": { bookingId: String(id) },
@@ -84,10 +105,10 @@ async function cancelVenueBooking(id, { actor = null, mode = "cancel", reason, e
       message: refundMinor
         ? canAutoRefundEscrow
           ? mode === "decline"
-            ? "Your booking request was declined. Your refund has been queued with Paystack; completion will be confirmed separately."
+            ? "Your booking request was declined. Your refund is pending management review before Paystack initiation."
             : mode === "expire"
-              ? "Your booking request expired before approval. Your refund has been queued with Paystack; completion will be confirmed separately."
-              : "Your booking was cancelled. Your refund has been queued; completion will be confirmed separately."
+              ? "Your booking request expired before approval. Your refund is pending management review before Paystack initiation."
+              : "Your booking was cancelled. Your refund is pending management review before Paystack initiation."
           : "Your booking was cancelled. Submit your bank details in Payment History for manual refund processing."
         : "Your booking was cancelled.",
       data: { screen: "TicketDetails", ticketId: String(id), bookingId: String(id) },
@@ -186,6 +207,13 @@ async function rescheduleVenueBooking(id, dates, actor, requestId, options = {})
     venue.availability[field].push(...quote.selectedDates.map(d => ({ ...d, type: "BOOKED", bookingId: String(id), clientName: booking.guestDetails?.fullName, clientPhone: booking.guestDetails?.phoneNumber, clientEmail: booking.guestDetails?.email })));
     await venue.save({ session });
     await booking.save({ session });
+    if (booking.settlementModel === "ESCROW") {
+      await require("./venuePayout.service").applyEscrowRescheduleTopUp({
+        booking,
+        attempt: null,
+        session,
+      });
+    }
     await require("./venueBookingEvents.service").recordVenueEvent(booking, "RESCHEDULED", actor, session, { previousDates, ...(priceReview ? { scheduleWarnings: priceReview.warnings, previousPrice: { amount: priceReview.previousPriceMinor / 100, currency: priceReview.currency }, totalPrice: booking.rescheduledPrice, priceDifferenceMinor: priceReview.priceDifferenceMinor, balanceMinor: priceReview.balanceMinor, refundMinor: priceReview.refundMinor, reason: options.reason || (requestId ? booking.rescheduleRequest?.reason : null) || "Organiser approved rescheduling with direct settlement" } : { previousPrice: booking.totalPrice }) });
     if (booking.buyer) {
       const venueLabel = venue.venueName || "Venue";
@@ -263,7 +291,7 @@ async function getVenueRemovalEligibility(id, actor, { session = null } = {}) {
         { status: "ACTIVE" },
         { paymentStatus: "FAILED_REFUND" },
         { paymentResolutionRequired: true },
-        { "refund.state": { $in: ["QUEUED", "SUBMITTING", "PENDING", "NEEDS_ATTENTION"] } },
+        { "refund.state": { $in: ["PENDING_APPROVAL", "QUEUED", "SUBMITTING", "PENDING", "NEEDS_ATTENTION"] } },
       ],
     }).session(session),
     Booking.countDocuments({
@@ -271,7 +299,7 @@ async function getVenueRemovalEligibility(id, actor, { session = null } = {}) {
       $or: [
         { paymentStatus: "FAILED_REFUND" },
         { paymentResolutionRequired: true },
-        { "refund.state": { $in: ["QUEUED", "SUBMITTING", "PENDING", "NEEDS_ATTENTION"] } },
+        { "refund.state": { $in: ["PENDING_APPROVAL", "QUEUED", "SUBMITTING", "PENDING", "NEEDS_ATTENTION"] } },
       ],
     }).session(session),
     EventCenterRefund.countDocuments({
@@ -407,7 +435,7 @@ async function getVenueRemovalEligibility(id, actor, { session = null } = {}) {
     const [outstandingPayoutsCount, pendingTransfersCount] = await Promise.all([
       Payout.countDocuments({
         booking: { $in: bookingIds },
-        status: { $in: ["READY", "PREPARING", "SUBMITTING", "PENDING", "NEEDS_ATTENTION"] },
+        status: { $in: ["HOLDING", "FROZEN", "READY", "PREPARING", "SUBMITTING", "PENDING", "FAILED", "NEEDS_ATTENTION"] },
       }).session(session),
       TicketTransferRequest.countDocuments({
         ticketCategory: "EVENT_CENTER",

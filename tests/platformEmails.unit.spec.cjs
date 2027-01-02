@@ -11,6 +11,8 @@ const {
   getPlatformEmailDefaults,
 } = require("../config/platformEmails");
 const { checkReleaseConfiguration } = require("../services/releaseConfiguration.service");
+const mongoose = require("mongoose");
+const emailService = require("../services/email.service");
 const platformSettingsService = require("../services/platformSettings.service");
 const PlatformSettings = require("../models/management/platformSettings.schema");
 const settingsController = require("../controllers/management/settings.controller");
@@ -84,6 +86,7 @@ test("GET /api/platform-config returns legalEmail and privacyEmail from settings
     const res = await request(app).get("/api/platform-config");
     assert.equal(res.status, 200);
     assert.equal(res.body.data.supportEmail, "help@rebrand.io");
+    assert.equal(res.body.data.replyToEmail, "help@rebrand.io");
     assert.equal(res.body.data.safetyEmail, "safety@rebrand.io");
     assert.equal(res.body.data.feedbackEmail, "ideas@rebrand.io");
     assert.equal(res.body.data.legalEmail, "legal@rebrand.io");
@@ -95,6 +98,168 @@ test("GET /api/platform-config returns legalEmail and privacyEmail from settings
     else process.env.LEGAL_EMAIL = prevLegal;
     if (prevPrivacy === undefined) delete process.env.PRIVACY_EMAIL;
     else process.env.PRIVACY_EMAIL = prevPrivacy;
+  }
+});
+
+test("GET /api/platform-config returns explicit replyToEmail from settings", async () => {
+  mock.method(platformSettingsService, "getPlatformSettings", async () => ({
+    platformName: "Munasaba",
+    supportEmail: "help@munasabahub.com",
+    replyToEmail: "replies@munasabahub.com",
+    safetyEmail: "safety@munasabahub.com",
+    feedbackEmail: "feedback@munasabahub.com",
+    legalEmail: "legal@munasabahub.com",
+    privacyEmail: "privacy@munasabahub.com",
+    supportPhone: "",
+    supportWhatsappNumber: "",
+    supportWhatsappEnabled: false,
+    registrationEnabled: true,
+    requireEmailVerification: true,
+    allowGoogleAuth: true,
+    allowAppleAuth: true,
+  }));
+
+  const app = express();
+  app.use("/api/platform-config", require("../routes/client/platformConfig.route"));
+
+  const res = await request(app).get("/api/platform-config");
+  assert.equal(res.status, 200);
+  assert.equal(res.body.data.replyToEmail, "replies@munasabahub.com");
+});
+
+test("GET /api/admin/settings returns replyToEmail with fallback to supportEmail", async () => {
+  const prevReplyTo = process.env.EMAIL_REPLY_TO;
+  delete process.env.EMAIL_REPLY_TO;
+  try {
+    mock.method(PlatformSettings, "findOneAndUpdate", async () => ({
+      mapProvider: "leaflet",
+      platformName: "Munasaba",
+      supportEmail: "help@munasabahub.com",
+      replyToEmail: "",
+      safetyEmail: "safety@munasabahub.com",
+      feedbackEmail: "feedback@munasabahub.com",
+      legalEmail: "legal@munasabahub.com",
+      privacyEmail: "privacy@munasabahub.com",
+      supportPhone: "",
+      supportWhatsappNumber: "",
+      supportWhatsappEnabled: false,
+      maintenanceMode: false,
+      registrationEnabled: true,
+      defaultCurrency: "USD",
+      maxUploadSizeMB: 10,
+      sessionTimeoutMinutes: 120,
+      requireEmailVerification: true,
+      allowGoogleAuth: true,
+      allowAppleAuth: true,
+    }));
+
+    const app = express();
+    app.get("/api/admin/settings", settingsController.getSettings);
+
+    const res = await request(app).get("/api/admin/settings");
+    assert.equal(res.status, 200);
+    assert.equal(res.body.data.supportEmail, "help@munasabahub.com");
+    assert.equal(res.body.data.replyToEmail, "help@munasabahub.com");
+  } finally {
+    if (prevReplyTo === undefined) delete process.env.EMAIL_REPLY_TO;
+    else process.env.EMAIL_REPLY_TO = prevReplyTo;
+  }
+});
+
+test("platformSettingsService.getPlatformSettings merges replyToEmail and falls back to supportEmail when blank", async () => {
+  const prevReplyTo = process.env.EMAIL_REPLY_TO;
+  const origReadyState = Object.getOwnPropertyDescriptor(mongoose.connection, "readyState");
+  delete process.env.EMAIL_REPLY_TO;
+  Object.defineProperty(mongoose.connection, "readyState", { value: 1, configurable: true });
+  platformSettingsService.invalidatePlatformSettingsCache();
+
+  try {
+    let dbDoc = {
+      supportEmail: "desk@munasabahub.com",
+      replyToEmail: "care@munasabahub.com",
+    };
+    mock.method(PlatformSettings, "findOne", () => ({
+      lean: async () => dbDoc,
+    }));
+
+    const explicit = await platformSettingsService.getPlatformSettings();
+    assert.equal(explicit.supportEmail, "desk@munasabahub.com");
+    assert.equal(explicit.replyToEmail, "care@munasabahub.com");
+
+    platformSettingsService.invalidatePlatformSettingsCache();
+    dbDoc = {
+      supportEmail: "desk@munasabahub.com",
+      replyToEmail: "",
+    };
+    const fallback = await platformSettingsService.getPlatformSettings();
+    assert.equal(fallback.supportEmail, "desk@munasabahub.com");
+    assert.equal(fallback.replyToEmail, "desk@munasabahub.com");
+  } finally {
+    platformSettingsService.invalidatePlatformSettingsCache();
+    if (origReadyState) {
+      Object.defineProperty(mongoose.connection, "readyState", origReadyState);
+    } else {
+      delete mongoose.connection.readyState;
+    }
+    if (prevReplyTo === undefined) delete process.env.EMAIL_REPLY_TO;
+    else process.env.EMAIL_REPLY_TO = prevReplyTo;
+  }
+});
+
+test("emailService resolves replyTo from PlatformSettings and honors overrides and null", async () => {
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevApiKey = process.env.RESEND_API_KEY;
+  const prevEmailFrom = process.env.EMAIL_FROM;
+  process.env.RESEND_API_KEY = "re_test_fixture";
+  process.env.EMAIL_FROM = "Munasaba <notifications@munasabahub.com>";
+
+  let activeSettings = {
+    supportEmail: "desk@munasabahub.com",
+    replyToEmail: "replies@munasabahub.com",
+  };
+  mock.method(platformSettingsService, "getPlatformSettings", async () => activeSettings);
+
+  try {
+    assert.equal(await emailService.resolveReplyToEmail(), "replies@munasabahub.com");
+    assert.equal(await emailService.resolveReplyToEmail("  Custom@MunasabaHub.com "), "custom@munasabahub.com");
+    assert.equal(await emailService.resolveReplyToEmail(null), undefined);
+
+    activeSettings = { supportEmail: "desk@munasabahub.com", replyToEmail: "" };
+    assert.equal(await emailService.resolveReplyToEmail(), "desk@munasabahub.com");
+
+    activeSettings = { supportEmail: "desk@munasabahub.com", replyToEmail: "live-reply@munasabahub.com" };
+    const sentPayloads = [];
+    const client = emailService.getResendClient();
+    mock.method(client.emails, "send", async (payload) => {
+      sentPayloads.push(payload);
+      return { data: { id: "email-sent-1" }, error: null };
+    });
+
+    process.env.NODE_ENV = "production";
+    await emailService.sendEmail({ to: "guest@example.com", subject: "Default reply", html: "<p>Hi</p>" });
+    await emailService.sendEmail({
+      to: "guest@example.com",
+      subject: "Explicit reply",
+      html: "<p>Hi</p>",
+      replyTo: "override@munasabahub.com",
+    });
+    await emailService.sendEmail({
+      to: "guest@example.com",
+      subject: "No reply",
+      html: "<p>Hi</p>",
+      replyTo: null,
+    });
+
+    assert.equal(sentPayloads.length, 3);
+    assert.equal(sentPayloads[0].replyTo, "live-reply@munasabahub.com");
+    assert.equal(sentPayloads[1].replyTo, "override@munasabahub.com");
+    assert.equal("replyTo" in sentPayloads[2], false);
+  } finally {
+    process.env.NODE_ENV = prevNodeEnv;
+    if (prevApiKey === undefined) delete process.env.RESEND_API_KEY;
+    else process.env.RESEND_API_KEY = prevApiKey;
+    if (prevEmailFrom === undefined) delete process.env.EMAIL_FROM;
+    else process.env.EMAIL_FROM = prevEmailFrom;
   }
 });
 
@@ -132,17 +297,41 @@ test("PUT /api/admin/settings validates legalEmail and privacyEmail and saves va
   assert.equal(emptySupportRes.status, 400);
   assert.match(emptySupportRes.body.message, /Support email is required/i);
 
-  const okRes = await request(app)
-    .put("/api/admin/settings")
-    .send({
-      legalEmail: "  Legal@MunasabaHub.com ",
-      privacyEmail: "  Privacy@MunasabaHub.com ",
-    });
-  assert.equal(okRes.status, 200);
-  assert.equal(capturedUpdate.legalEmail, "legal@munasabahub.com");
-  assert.equal(capturedUpdate.privacyEmail, "privacy@munasabahub.com");
-  assert.equal(okRes.body.data.legalEmail, "legal@munasabahub.com");
-  assert.equal(okRes.body.data.privacyEmail, "privacy@munasabahub.com");
+  const prevReplyTo = process.env.EMAIL_REPLY_TO;
+  delete process.env.EMAIL_REPLY_TO;
+
+  try {
+    const okRes = await request(app)
+      .put("/api/admin/settings")
+      .send({
+        replyToEmail: "  Reply@MunasabaHub.com ",
+        legalEmail: "  Legal@MunasabaHub.com ",
+        privacyEmail: "  Privacy@MunasabaHub.com ",
+      });
+    assert.equal(okRes.status, 200);
+    assert.equal(capturedUpdate.replyToEmail, "reply@munasabahub.com");
+    assert.equal(capturedUpdate.legalEmail, "legal@munasabahub.com");
+    assert.equal(capturedUpdate.privacyEmail, "privacy@munasabahub.com");
+    assert.equal(okRes.body.data.replyToEmail, "reply@munasabahub.com");
+    assert.equal(okRes.body.data.legalEmail, "legal@munasabahub.com");
+    assert.equal(okRes.body.data.privacyEmail, "privacy@munasabahub.com");
+
+    const badReplyToRes = await request(app)
+      .put("/api/admin/settings")
+      .send({ replyToEmail: "not-a-reply-email" });
+    assert.equal(badReplyToRes.status, 400);
+    assert.match(badReplyToRes.body.message, /Reply-To email/i);
+
+    const clearReplyToRes = await request(app)
+      .put("/api/admin/settings")
+      .send({ replyToEmail: "   " });
+    assert.equal(clearReplyToRes.status, 200);
+    assert.equal(capturedUpdate.replyToEmail, "");
+    assert.equal(clearReplyToRes.body.data.replyToEmail, "support@munasabahub.com");
+  } finally {
+    if (prevReplyTo === undefined) delete process.env.EMAIL_REPLY_TO;
+    else process.env.EMAIL_REPLY_TO = prevReplyTo;
+  }
 });
 
 test("checkReleaseConfiguration validates optional contact email env vars when provided", () => {

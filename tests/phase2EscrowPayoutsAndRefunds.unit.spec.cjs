@@ -31,6 +31,7 @@ const {
   computeEventReleaseEligibleAt,
   buildEventPayoutReference,
   syncHoldingEventPayouts,
+  setEventPayoutReleaseDelay,
   processEventPayout,
   initiateEventPayoutTransfer,
   finalizeEventPayoutTransfer,
@@ -390,7 +391,7 @@ test("venue cancel cancels HOLDING payout and queues Paystack refund for ESCROW 
 
   assert.equal(payout.status, "CANCELLED");
   assert.equal(booking.cancellation.refundMode, undefined);
-  assert.equal(booking.refund.state, "QUEUED");
+  assert.equal(booking.refund.state, "PENDING_APPROVAL");
   assert.equal(booking.refund.amountMinor, 1000000);
   assert.equal(manualCreate.mock.callCount(), 0);
 });
@@ -1485,4 +1486,154 @@ test("initiateEventPayoutTransfer (OTP) + finalizeEventPayoutTransfer settles Ev
   assert.equal(payoutDoc.status, "SUCCESS");
   assert.equal(payoutDoc.settlementReference, payoutDoc.reference);
   assert.ok(payoutDoc.settledAt instanceof Date);
+});
+
+test("syncHoldingEventPayouts honors per-payout releaseDelayHoursOverride over global setting", async () => {
+  const eventId = new mongoose.Types.ObjectId().toString();
+  const eventIdDefault = new mongoose.Types.ObjectId().toString();
+  const end = new Date("2030-05-01T18:00:00.000Z");
+
+  mock.method(EventSettings, "getSingleton", async () => ({
+    escrow: { releaseDelayHours: 24 },
+  }));
+
+  mock.method(EventBooking, "find", () =>
+    query([
+      {
+        _id: new mongoose.Types.ObjectId().toString(),
+        eventId,
+        occurrence: 0,
+        currency: "NGN",
+        totalAmount: 100000,
+        platformFeeAmount: 10000,
+        organiserPayoutAmount: 90000,
+        payoutDestination: { bankCode: "058", accountNumber: "0123456789" },
+      },
+      {
+        _id: new mongoose.Types.ObjectId().toString(),
+        eventId: eventIdDefault,
+        occurrence: 0,
+        currency: "NGN",
+        totalAmount: 100000,
+        platformFeeAmount: 10000,
+        organiserPayoutAmount: 90000,
+        payoutDestination: { bankCode: "058", accountNumber: "0123456789" },
+      },
+    ]),
+  );
+
+  mock.method(Event, "findById", (id) =>
+    query({
+      _id: id,
+      createdBy: oid,
+      status: "COMPLETED",
+      occurrence: 0,
+      schedule: { to: end },
+    }),
+  );
+
+  mock.method(EventPayout, "findOne", (filter) =>
+    query(
+      filter.event === eventId
+        ? { _id: "ep-override", status: "HOLDING", releaseDelayHoursOverride: 12 }
+        : { _id: "ep-default", status: "HOLDING", releaseDelayHoursOverride: null },
+    ),
+  );
+
+  const updates = [];
+  mock.method(EventPayout, "updateOne", async (filter, update) => {
+    updates.push({ filter, update });
+    return { modifiedCount: 1 };
+  });
+  mock.method(EventPayout, "find", () => query([]));
+
+  const res = await syncHoldingEventPayouts();
+  assert.equal(res.synced, 2);
+  const overrideUpdate = updates.find((u) => u.filter._id === "ep-override");
+  const defaultUpdate = updates.find((u) => u.filter._id === "ep-default");
+  assert.equal(
+    overrideUpdate.update.$set.releaseEligibleAt.toISOString(),
+    "2030-05-02T06:00:00.000Z",
+  );
+  assert.equal(
+    defaultUpdate.update.$set.releaseEligibleAt.toISOString(),
+    "2030-05-02T18:00:00.000Z",
+  );
+});
+
+test("setEventPayoutReleaseDelay recomputes eligibility, promotes when due, resets on null, and rejects invalid states/inputs", async () => {
+  const payoutId = new mongoose.Types.ObjectId().toString();
+  const eventId = new mongoose.Types.ObjectId().toString();
+  const endedSixHoursAgo = new Date(Date.now() - 6 * 3600000);
+
+  mock.method(EventSettings, "getSingleton", async () => ({
+    escrow: { releaseDelayHours: 24 },
+  }));
+
+  const payoutDoc = {
+    _id: payoutId,
+    event: eventId,
+    reference: `evpay-${eventId}-0`,
+    status: "HOLDING",
+    releaseDelayHoursOverride: null,
+    releaseEligibleAt: new Date(endedSixHoursAgo.getTime() + 24 * 3600000),
+    attemptHistory: [],
+    save: async () => payoutDoc,
+  };
+
+  mock.method(EventPayout, "findById", () => query(payoutDoc));
+  mock.method(Event, "findById", () =>
+    query({ _id: eventId, status: "COMPLETED", schedule: { to: endedSixHoursAgo } }),
+  );
+
+  // Reject invalid values
+  for (const invalid of [-1, 337, "bad", "", true, undefined]) {
+    await assert.rejects(
+      () => setEventPayoutReleaseDelay(payoutId, { releaseDelayHours: invalid }),
+      (err) => err.statusCode === 400,
+    );
+  }
+
+  // Shorten to 12h -> still in the future, stays HOLDING
+  const r1 = await setEventPayoutReleaseDelay(payoutId, {
+    releaseDelayHours: 12,
+    actorId: "staff-1",
+    reason: "Half window",
+  });
+  assert.equal(r1.promotedToReady, false);
+  assert.equal(r1.effectiveDelayHours, 12);
+  assert.equal(payoutDoc.status, "HOLDING");
+  assert.equal(payoutDoc.releaseDelayHoursOverride, 12);
+  assert.equal(
+    payoutDoc.releaseEligibleAt.getTime(),
+    endedSixHoursAgo.getTime() + 12 * 3600000,
+  );
+  assert.equal(payoutDoc.attemptHistory.length, 1);
+
+  // Reset to platform default (null) -> 24h
+  const r2 = await setEventPayoutReleaseDelay(payoutId, {
+    releaseDelayHours: null,
+    actorId: "staff-1",
+  });
+  assert.equal(r2.promotedToReady, false);
+  assert.equal(r2.effectiveDelayHours, 24);
+  assert.equal(payoutDoc.releaseDelayHoursOverride, null);
+  assert.equal(
+    payoutDoc.releaseEligibleAt.getTime(),
+    endedSixHoursAgo.getTime() + 24 * 3600000,
+  );
+
+  // Shorten to 4h (past due) -> immediately promoted to READY
+  const r3 = await setEventPayoutReleaseDelay(payoutId, {
+    releaseDelayHours: 4,
+    actorId: "staff-1",
+  });
+  assert.equal(r3.promotedToReady, true);
+  assert.equal(payoutDoc.status, "READY");
+
+  // Once READY, adjusting release delay is rejected with 409
+  await assert.rejects(
+    () => setEventPayoutReleaseDelay(payoutId, { releaseDelayHours: 16 }),
+    (err) => err.statusCode === 409,
+  );
 });

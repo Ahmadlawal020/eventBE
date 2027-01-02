@@ -18,15 +18,23 @@ async function prepare(id, dates, actor, session = null) {
  const increase = Math.max(0, base.newPriceMinor - base.paidMinor);
  const fees = await require("./ticketFees.service").getPlatformFees();
  const feeCollectionMode = booking.feeMode || (venue?.basePrice?.feeMode === "deduct" ? "ABSORB_BY_ORGANISER" : "PASS_TO_BUYER");
- const pricing = require("./ticketFees.service").calculateEventCenterPricing({ subtotalAmount: increase / 100, currency: quote.currency, fees, feeCollectionMode });
- const additionalFeeMinor = approvalRequired ? 0 : minor(pricing.buyerFeeAmount);
- const finalNewPriceMinor = base.newPriceMinor + additionalFeeMinor;
+ const feeService = require("./ticketFees.service");
+ const pricing = feeService.calculateEventCenterPricing({ subtotalAmount: increase / 100, currency: quote.currency, fees, feeCollectionMode });
+ let additionalFeeMinor = approvalRequired ? 0 : minor(pricing.buyerFeeAmount);
+ let finalNewPriceMinor = base.newPriceMinor + additionalFeeMinor;
+ let payNowMinor = approvalRequired ? 0 : Math.max(0, finalNewPriceMinor - base.paidMinor);
+ if (!approvalRequired && payNowMinor > 0 && payNowMinor % 100 !== 0) {
+   const delta = feeService.roundUpToWholeUnitMinor(payNowMinor) - payNowMinor;
+   additionalFeeMinor += delta;
+   finalNewPriceMinor += delta;
+   payNowMinor += delta;
+ }
  const review = { ...base, approvalRequired, additionalFeeMinor,
    newPriceMinor: finalNewPriceMinor,
    priceDifferenceMinor: finalNewPriceMinor - base.previousPriceMinor,
    balanceMinor: Math.max(0, finalNewPriceMinor - base.paidMinor),
    refundMinor: Math.max(0, base.paidMinor - finalNewPriceMinor),
-   payNowMinor: approvalRequired ? 0 : Math.max(0, finalNewPriceMinor - base.paidMinor) };
+   payNowMinor };
  if (![review.newPriceMinor, review.payNowMinor, additionalFeeMinor].every(Number.isSafeInteger)) throw fail(400, "Invalid reschedule amount.");
  review.reviewToken = createHash("sha256").update(JSON.stringify(review)).digest("hex");
  return { booking, venue, record, quote, review };
@@ -50,6 +58,9 @@ async function apply(booking, venue, record, review, actor, reason, session, att
   priceDifferenceMinor: review.newPriceMinor - review.previousPriceMinor, balanceMinor: 0, refundMinor: review.refundMinor,
   reason: reason || "Client rescheduled automatically; any lower-price refund is paid directly by the organiser.",
  });
+ if (!attempt && booking?.settlementModel === "ESCROW") {
+  await require("./venuePayout.service").applyEscrowRescheduleTopUp({ booking, attempt: null, session });
+ }
  return { completed: true, review };
 }
 async function submit(id, dates, actor, { reviewToken, reason }) {
@@ -124,7 +135,7 @@ async function release(attempt, session) {
 }
 async function complete(reference, transaction, actor) {
  return mongoose.connection.transaction(async session => {
-  const attempt = await Attempt.findOne({ paymentReference: reference }).session(session);
+  const attempt = await Attempt.findOne({ paymentReference: reference }).select("+payoutDestination").session(session);
   require("./checkoutSafety.service").validatePayment(attempt, transaction, "EVENT_CENTER", actor);
   if (attempt.status === "COMPLETED" || attempt.refund?.state || attempt.paymentResolutionRequired) {
    return {
@@ -153,11 +164,46 @@ async function complete(reference, transaction, actor) {
   }
   if (!valid) {
    await release(attempt, session);
-   attempt.status = "CANCELLED"; attempt.paymentStatus = "COMPLETED"; attempt.paymentResolutionRequired = true;
-   attempt.refund = undefined;
+   const isEscrowAttempt =
+    require("./settlementRouting.service").resolveBookingSettlementModel(attempt) === "ESCROW";
+   attempt.status = "CANCELLED";
+   attempt.paymentStatus = "COMPLETED";
+   attempt.paymentResolutionRequired = true;
    const rawFee = Number(transaction?.fees);
    if (Number.isFinite(rawFee) && rawFee >= 0) attempt.gatewayFeeMinor = Math.round(rawFee);
    if (typeof transaction?.channel === "string" && transaction.channel.trim()) attempt.paymentChannel = transaction.channel.trim().toLowerCase();
+
+   if (isEscrowAttempt) {
+    const {
+     readFinanceSettings,
+     isAutoProviderSettlementEnabled,
+     shouldAutoApproveEscrowRefund,
+    } = require("./financeSettings.service");
+    const financeSettings = await readFinanceSettings();
+    const refundMinor = Math.round(Number(attempt.totalPrice?.amount || 0) * 100);
+    const autoApprove =
+     isAutoProviderSettlementEnabled(financeSettings, "eventCenter") &&
+     shouldAutoApproveEscrowRefund(financeSettings, "eventCenter", refundMinor);
+    attempt.refund = {
+     state: autoApprove ? "QUEUED" : "PENDING_APPROVAL",
+     requestedAt: new Date(),
+     amountMinor: refundMinor,
+    };
+    await attempt.save({ session });
+    await require("./eventCenterRefundNotifications.service").queueNotices([{
+     key: `reschedule-payment-return:${attempt._id}`,
+     recipient: attempt.buyer,
+     type: "SYSTEM",
+     title: autoApprove ? "Refund queued for reschedule payment" : "Escrow refund pending for reschedule payment",
+     message: autoApprove
+      ? "The date change could not be completed. Your original booking remains unchanged and your Paystack refund has been queued automatically."
+      : "The date change could not be completed. Your original booking remains unchanged and your Paystack refund is awaiting management approval.",
+     data: { screen: "TicketDetails", ticketId: String(attempt.booking) },
+    }], session);
+    return { completed: false, manualRefundRequired: false, refundState: attempt.refund.state };
+   }
+
+   attempt.refund = undefined;
    await attempt.save({ session });
    await require("./eventCenterRefundNotifications.service").queueNotices([{
     key: `reschedule-payment-return:${attempt._id}`,
@@ -170,11 +216,20 @@ async function complete(reference, transaction, actor) {
    return { completed: false, manualRefundRequired: true, refundState: "MANUAL_REQUIRED" };
   }
   const result = await apply(booking, venue, record, attempt.review, attempt.buyer, attempt.reason, session, attempt);
+  if (attempt.settlementModel === "ESCROW") {
+   await require("./venuePayout.service").applyEscrowRescheduleTopUp({ booking, attempt, session });
+  }
   attempt.status = "COMPLETED"; attempt.paymentStatus = "COMPLETED";
   const rawFee = Number(transaction?.fees);
   if (Number.isFinite(rawFee) && rawFee >= 0) attempt.gatewayFeeMinor = Math.round(rawFee);
   if (typeof transaction?.channel === "string" && transaction.channel.trim()) attempt.paymentChannel = transaction.channel.trim().toLowerCase();
   await attempt.save({ session });
+  await require("./management/financialLedger.service").recordRescheduleCaptureLedger({
+   attempt,
+   booking,
+   gatewayFeeMinor: attempt.gatewayFeeMinor,
+   session,
+  }).catch((err) => console.warn("[LEDGER RESCHEDULE CAPTURE]", err?.message || err));
   return result;
  });
 }
@@ -201,7 +256,7 @@ async function state(id, actor) {
   buyer: actor,
   $or: [
    { paymentResolutionRequired: true, paymentStatus: { $ne: "REFUNDED" } },
-   { "refund.state": { $in: ["QUEUED", "SUBMITTING", "PENDING", "NEEDS_ATTENTION"] } },
+   { "refund.state": { $in: ["PENDING_APPROVAL", "QUEUED", "SUBMITTING", "PENDING", "NEEDS_ATTENTION"] } },
   ],
   ...(attempt ? { _id: { $ne: attempt._id } } : {}),
  }).select("paymentReference refund.state paymentResolutionRequired totalPrice").lean();

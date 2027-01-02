@@ -5,12 +5,27 @@ const eventService = require("../services/eventSettings.service");
 const venueService = require("../services/eventCenterSettings.service");
 
 test("all event publication requires identity and payout setup", () => {
-  const settings = { publishing: { requireIdentityVerification: true, requirePayoutAccount: false } };
   const owner = { isIdentityVerified: true, bankDetails: { accountNumber: "test", bankCode: "test" } };
-  assert.equal(eventService.organiserMeetsPublishingRequirements(owner, settings, true), true);
-  assert.equal(eventService.organiserMeetsPublishingRequirements({ isIdentityVerified: true }, settings, false), false);
-  assert.equal(eventService.organiserMeetsPublishingRequirements({ isIdentityVerified: true, vendorAccountCode: "test" }, settings, true), true);
-  assert.equal(eventService.organiserMeetsPublishingRequirements({}, settings, false), false);
+  assert.equal(eventService.organiserMeetsPublishingRequirements(owner), true);
+  assert.equal(eventService.organiserMeetsPublishingRequirements({ isIdentityVerified: true }), false);
+  assert.equal(eventService.organiserMeetsPublishingRequirements({ isIdentityVerified: true, vendorAccountCode: "test" }), true);
+  assert.equal(eventService.organiserMeetsPublishingRequirements({}), false);
+
+  const verifiedEvent = {
+    munasabaVerification: { status: "VERIFIED", verifiedOccurrence: 0 },
+    occurrence: 0,
+  };
+  const standardEvent = { munasabaVerification: { status: "NONE" } };
+  assert.equal(
+    eventService.organiserMeetsPublishingRequirements({ isIdentityVerified: true, vendorAccountCode: "test" }, verifiedEvent),
+    true,
+  );
+  assert.equal(eventService.organiserMeetsPublishingRequirements(owner, verifiedEvent), false);
+  assert.equal(eventService.organiserMeetsPublishingRequirements(owner, standardEvent), true);
+  assert.equal(
+    eventService.organiserMeetsPublishingRequirements({ isIdentityVerified: true, vendorAccountCode: "test" }, standardEvent),
+    false,
+  );
 });
 
 function syncHarness({ fail = false, ready = true, listed = false } = {}) {

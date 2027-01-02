@@ -10,8 +10,17 @@ const { generateTicketNumber, generateQRPayload } = require("../utils/qr");
 const fail = (message, statusCode = 400) => Object.assign(new Error(message), { statusCode });
 const currencyForCheckout = (value) => {
   const currency = String(value || "NGN").toUpperCase();
-  const enabled = (process.env.PAYSTACK_SUPPORTED_CURRENCIES || "NGN").split(",").map(s => s.trim().toUpperCase());
-  if (!["NGN","USD","GHS","ZAR","KES"].includes(currency) || !enabled.includes(currency)) throw fail(`Online payment in ${currency} is not enabled. Please contact the organiser.`);
+  let enabled = ["NGN"];
+  try {
+    enabled = require("./financeSettings.service").getSupportedPaystackCurrencies();
+  } catch {
+    enabled = (process.env.PAYSTACK_SUPPORTED_CURRENCIES || "NGN")
+      .split(",")
+      .map((s) => s.trim().toUpperCase());
+  }
+  if (!["NGN", "USD", "GHS", "ZAR", "KES"].includes(currency) || !enabled.includes(currency)) {
+    throw fail(`Online payment in ${currency} is not enabled. Please contact the organiser.`);
+  }
   return currency;
 };
 const dayKey = value => {
@@ -144,7 +153,38 @@ async function reserveEventBooking(data) {
         throw fail("Ticket sales are closed. Refresh and try again.", 409);
       if (!updated) throw fail(`Ticket availability or pricing changed for ${item.name}. Refresh and try again.`,409);
     }
-    const booking = new EventBooking({...bookingData, occurrence: event.occurrence || 0, reservationExpiresAt:data.paymentStatus === "PENDING" ? new Date(Date.now()+30*60*1000) : undefined, inventoryReserved:true});
+    let reservationExpiryMinutes = 30;
+    try {
+      let configured = null;
+      if (mongoose.connection.readyState === 1) {
+        const EventSettings = require("../models/management/eventSettings.schema");
+        const eventSettingsDoc = await EventSettings.findOne({
+          key: "event_settings",
+        })
+          .select("ticketing.reservationExpiryMinutes")
+          .lean();
+        configured = eventSettingsDoc?.ticketing?.reservationExpiryMinutes;
+      }
+      if (!Number.isFinite(Number(configured))) {
+        configured =
+          require("./financeSettings.service").getCachedPaystackSettings()
+            ?.checkout?.reservationExpiryMinutes;
+      }
+      if (Number.isFinite(Number(configured)) && Number(configured) >= 10) {
+        reservationExpiryMinutes = Math.min(120, Math.round(Number(configured)));
+      }
+    } catch {
+      reservationExpiryMinutes = 30;
+    }
+    const booking = new EventBooking({
+      ...bookingData,
+      occurrence: event.occurrence || 0,
+      reservationExpiresAt:
+        data.paymentStatus === "PENDING"
+          ? new Date(Date.now() + reservationExpiryMinutes * 60 * 1000)
+          : undefined,
+      inventoryReserved: true,
+    });
     await booking.save({session});
     if (booking.paymentStatus === "COMPLETED") {
       const {createTicketsForBooking}=require("../controllers/client/userEventTicket.controller");
@@ -215,27 +255,60 @@ async function completePayment(reference, transaction, {buyerId, kind} = {}) {
         booking.reservationExpiresAt = undefined;
         await booking.save({ session });
         if (event && booking.totalAmount > 0) {
-          const Refund = require("../models/client/eventRefund.schema");
-          if (await Refund.exists({ eventId: event._id, bookingId: booking._id, ticketId: null }).session(session)) {
-            throw fail("Existing cancellation refund needs migration or manual review before this payment can be reconciled.", 409);
-          }
-          const { allocateTicketRefunds } = require("./ticketRefundAllocation.service");
           const { queueNotices, cancellationNotices } = require("./refundNotifications.service");
           let tickets = await UserTicket.find({ bookingId: booking._id }).session(session);
           if (!tickets.length) {
             await require("../controllers/client/userEventTicket.controller").createTicketsForBooking(booking, session);
-            await UserTicket.updateMany({ bookingId: booking._id }, { $set: { status: "CANCELLED", invalidatedReason: "EVENT_CANCELLED", invalidatedAt: new Date() } }, { session });
+            if (booking.settlementModel !== "ESCROW") {
+              await UserTicket.updateMany({ bookingId: booking._id }, { $set: { status: "CANCELLED", invalidatedReason: "EVENT_CANCELLED", invalidatedAt: new Date() } }, { session });
+            }
             tickets = await UserTicket.find({ bookingId: booking._id }).session(session);
           }
-          const allocations = allocateTicketRefunds(booking, tickets, event, event.lifecycle?.refundDueAt || new Date(Date.now() + 7 * 86400000));
-          for (const allocation of allocations) await Refund.updateOne({ ticketId: allocation.ticketId }, { $setOnInsert: allocation }, { upsert: true, runValidators: true, session });
-          const recipientIds = [...new Set(allocations.map(a => String(a.buyer)).filter(Boolean))];
-          await queueNotices([...cancellationNotices(event, recipientIds.length ? recipientIds : [booking.buyer]), {
-            key: `cancelled-payment:${booking._id}`, recipient: event.createdBy, sender: booking.buyer,
-            type: "SYSTEM", title: "Payment received for a cancelled event",
-            message: "A paid booking requires a cancellation refund. Review the buyer refund details.",
-            data: { eventId: String(event._id), screen: "OrganiserRefunds" },
-          }], session);
+
+          if (booking.settlementModel === "ESCROW") {
+            const rawTickets = tickets.map(t => (typeof t.toObject === "function" ? t.toObject() : t));
+            const { stageEscrowEventRefunds } = require("./eventEscrowRefund.service");
+            const staged = await stageEscrowEventRefunds({ event, bookings: [booking], tickets: rawTickets, session });
+            await UserTicket.updateMany(
+              { bookingId: booking._id, status: "UNREDEEMED", refundHold: { $ne: true } },
+              { $set: { status: "CANCELLED", invalidatedReason: "EVENT_CANCELLED", invalidatedAt: new Date() } },
+              { session },
+            );
+            if (staged.fallbackManualBookings.length > 0) {
+              const Refund = require("../models/client/eventRefund.schema");
+              if (await Refund.exists({ eventId: event._id, bookingId: booking._id, ticketId: null }).session(session)) {
+                throw fail("Existing cancellation refund needs migration or manual review before this payment can be reconciled.", 409);
+              }
+              const { allocateTicketRefunds } = require("./ticketRefundAllocation.service");
+              const allocations = allocateTicketRefunds(booking, tickets, event, event.lifecycle?.refundDueAt || new Date(Date.now() + 7 * 86400000));
+              for (const allocation of allocations) await Refund.updateOne({ ticketId: allocation.ticketId }, { $setOnInsert: allocation }, { upsert: true, runValidators: true, session });
+              const recipientIds = [...new Set(allocations.map(a => String(a.buyer)).filter(Boolean))];
+              await queueNotices([...cancellationNotices(event, recipientIds.length ? recipientIds : [booking.buyer]), {
+                key: `cancelled-payment:${booking._id}`, recipient: event.createdBy, sender: booking.buyer,
+                type: "SYSTEM", title: "Payment received for a cancelled event",
+                message: "A paid booking requires a cancellation refund. Review the buyer refund details.",
+                data: { eventId: String(event._id), screen: "OrganiserRefunds" },
+              }], session);
+            } else {
+              const recipients = [...new Set([booking.recipientUser || booking.buyer].filter(Boolean).map(String))];
+              await queueNotices(cancellationNotices(event, recipients), session);
+            }
+          } else {
+            const Refund = require("../models/client/eventRefund.schema");
+            if (await Refund.exists({ eventId: event._id, bookingId: booking._id, ticketId: null }).session(session)) {
+              throw fail("Existing cancellation refund needs migration or manual review before this payment can be reconciled.", 409);
+            }
+            const { allocateTicketRefunds } = require("./ticketRefundAllocation.service");
+            const allocations = allocateTicketRefunds(booking, tickets, event, event.lifecycle?.refundDueAt || new Date(Date.now() + 7 * 86400000));
+            for (const allocation of allocations) await Refund.updateOne({ ticketId: allocation.ticketId }, { $setOnInsert: allocation }, { upsert: true, runValidators: true, session });
+            const recipientIds = [...new Set(allocations.map(a => String(a.buyer)).filter(Boolean))];
+            await queueNotices([...cancellationNotices(event, recipientIds.length ? recipientIds : [booking.buyer]), {
+              key: `cancelled-payment:${booking._id}`, recipient: event.createdBy, sender: booking.buyer,
+              type: "SYSTEM", title: "Payment received for a cancelled event",
+              message: "A paid booking requires a cancellation refund. Review the buyer refund details.",
+              data: { eventId: String(event._id), screen: "OrganiserRefunds" },
+            }], session);
+          }
         }
         return { booking, type, conflict: true, changed };
       }
@@ -246,7 +319,7 @@ async function completePayment(reference, transaction, {buyerId, kind} = {}) {
       if (gatewayFeeMinor !== null) booking.gatewayFeeMinor = gatewayFeeMinor;
       if (paymentChannel) booking.paymentChannel = paymentChannel;
       if (!booking.checkoutSubaccount) {
-        booking.refund = { state: "QUEUED", requestedAt: new Date(), amountMinor: Math.round(booking.totalPrice.amount * 100) };
+        booking.refund = { state: "PENDING_APPROVAL", requestedAt: new Date(), amountMinor: Math.round(booking.totalPrice.amount * 100) };
       }
       await booking.save({ session });
     }
@@ -285,21 +358,22 @@ async function completePayment(reference, transaction, {buyerId, kind} = {}) {
         return dayBlocked || hoursBlocked;
       });
       if (conflict) {
-        const isReviewEscrow = booking.bookingMode === "REVIEW" && !booking.checkoutSubaccount;
+        const isEscrowBooking =
+          require("./settlementRouting.service").resolveBookingSettlementModel(booking) === "ESCROW";
         booking.paymentStatus = "COMPLETED";
         booking.status = "CANCELLED";
         booking.paymentResolutionRequired = true;
         if (gatewayFeeMinor !== null) booking.gatewayFeeMinor = gatewayFeeMinor;
         if (paymentChannel) booking.paymentChannel = paymentChannel;
-        if (isReviewEscrow) {
-          booking.refund = { state: "QUEUED", requestedAt: new Date(), amountMinor: Math.round(booking.totalPrice.amount * 100) };
+        if (isEscrowBooking) {
+          booking.refund = { state: "PENDING_APPROVAL", requestedAt: new Date(), amountMinor: Math.round(booking.totalPrice.amount * 100) };
         }
         booking.inventoryReserved = false;
         await booking.save({ session });
         await Venue.updateOne({ _id: booking.eventCenter }, { $pull: { "availability.unavailableDates": { bookingId: String(booking._id) }, "availability.unavailableSlots": { bookingId: String(booking._id) } } }, { session });
         await require("./venueBookingEvents.service").recordVenueEvent(booking, "CANCELLED", null, session, {
-          reason: isReviewEscrow
-            ? "Payment received, but the reservation could not be confirmed. A provider refund is queued."
+          reason: isEscrowBooking
+            ? "Payment received, but the reservation could not be confirmed. An escrow refund is pending management review."
             : "Payment received, but the reservation could not be confirmed. Submit your bank details in Payment History for a manual refund.",
         });
         return { booking, type, conflict: true, changed: true };
@@ -339,13 +413,24 @@ async function completePayment(reference, transaction, {buyerId, kind} = {}) {
       await require("./venueBookingEvents.service").recordVenueEvent(booking, "CREATED", booking.buyer, session);
     }
     if (type === "EVENT_TICKET" && changed) await require("./eventPurchaseNotices.service").queueEventPurchase(booking, session);
+    if (changed) {
+      await require("./management/financialLedger.service").recordClientCaptureLedger({
+        booking,
+        type,
+        gatewayFeeMinor,
+        session,
+      }).catch((err) => console.warn("[LEDGER CLIENT CAPTURE]", err?.message || err));
+    }
     return {booking,type,conflict:false,changed};
   });
 }
 
-async function expireEventReservation(id) {
+async function expireEventReservation(id, { force = false } = {}) {
   return mongoose.connection.transaction(async session => {
-    const booking=await EventBooking.findOne({_id:id,paymentStatus:"PENDING",status:"ACTIVE",reservationExpiresAt:{$lte:new Date()}}).session(session);
+    const filter = force
+      ? { _id: id, paymentStatus: "PENDING", status: "ACTIVE" }
+      : { _id: id, paymentStatus: "PENDING", status: "ACTIVE", reservationExpiresAt: { $lte: new Date() } };
+    const booking = await EventBooking.findOne(filter).session(session);
     if (!booking) return false;
     if (booking.inventoryReserved) {
       const { occurrenceFilter } = require("./eventOccurrence.service");

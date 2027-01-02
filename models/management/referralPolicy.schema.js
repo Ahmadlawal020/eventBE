@@ -11,9 +11,10 @@ const revision = new mongoose.Schema({
   name: String,
   userIds: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
   priority: { type: Number, default: 0 },
-  commissionPercentage: { type: Number, min: 0, max: 100, default: null },
+  commissionPercentage: { type: Number, min: 0, max: 50, default: null },
   duration: { type: period, default: null },
   entryWindow: { type: period, default: null },
+  minPayoutMinor: { type: Number, min: 100000, max: 10000000, default: null },
   status: { type: String, enum: ["ACTIVE", "PAUSED", "ENDED", "INHERIT"], default: "INHERIT" },
   startedAt: { type: Date, default: null },
 }, { _id: false });

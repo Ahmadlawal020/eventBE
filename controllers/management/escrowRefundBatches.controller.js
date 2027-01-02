@@ -2,9 +2,19 @@ const mongoose = require("mongoose");
 const EventRefundBatch = require("../../models/client/eventRefundBatch.schema");
 const EventBooking = require("../../models/client/eventBooking.schema");
 const EventCenterBooking = require("../../models/client/eventCenterBooking.schema");
+const EventCenterRefund = require("../../models/client/eventCenterRefund.schema");
+const VenuePayout = require("../../models/client/venuePayout.schema");
 const EventPayout = require("../../models/client/eventPayout.schema");
 const UserEventTicket = require("../../models/client/userEventTicket.schema");
 const { getPaymentGateway } = require("../../services/payment");
+const {
+  evaluatePaystackRefundEligibility,
+  isBelowProviderRefundMinimum,
+  minProviderRefundMinor,
+} = require("../../services/payment/refundLimits");
+const { readFinanceSettings } = require("../../services/financeSettings.service");
+const { resolveBookingSettlementModel } = require("../../services/settlementRouting.service");
+const { processVenueRefund } = require("../../services/venueRefund.service");
 const {
   triggerEventRefundBatch,
   processEventEscrowRefunds,
@@ -19,10 +29,13 @@ const {
 
 async function listEventRefundBatches(req, res) {
   try {
-    const { status, page = 1, limit = 20 } = req.query;
+    const { status, eventId, page = 1, limit = 20 } = req.query;
     const filter = {};
     if (status && status !== "all") {
       filter.status = String(status).toUpperCase();
+    }
+    if (eventId && mongoose.isValidObjectId(eventId)) {
+      filter.eventId = eventId;
     }
     const pageNumber = Math.max(1, Number.parseInt(page, 10) || 1);
     const limitNumber = Math.min(100, Math.max(1, Number.parseInt(limit, 10) || 20));
@@ -464,7 +477,7 @@ async function getTransferredEscrowTicketReceiptAdmin(req, res) {
       return res.status(400).json({ success: false, message: "Invalid ticket ID." });
     }
     const ticket = await UserEventTicket.findById(ticketId)
-      .select("+escrowRefund.receipt.publicId escrowRefund")
+      .select("+escrowRefund.receipt.publicId")
       .lean();
     if (!ticket?.escrowRefund?.receipt?.publicId) {
       return res.status(404).json({
@@ -883,10 +896,402 @@ async function syncTransferredEscrowPaystackTransfer(req, res) {
   }
 }
 
+async function listVenueEscrowRefunds(req, res) {
+  try {
+    const { status = "all", venueId, search = "", page = 1, limit = 20 } = req.query;
+    if (typeof status !== "string" || (search !== undefined && typeof search !== "string")) {
+      return res.status(400).json({ success: false, message: "Invalid refund filters." });
+    }
+    const pageNumber = Math.max(1, Number.parseInt(page, 10) || 1);
+    const limitNumber = Math.min(100, Math.max(1, Number.parseInt(limit, 10) || 20));
+    const skip = (pageNumber - 1) * limitNumber;
+
+    const baseFilter = {
+      $or: [
+        { "refund.state": { $exists: true, $ne: null } },
+        { paymentStatus: "FAILED_REFUND" },
+      ],
+    };
+
+    const filterClauses = [baseFilter];
+    if (venueId && mongoose.isValidObjectId(venueId)) {
+      filterClauses.push({ eventCenter: venueId });
+    }
+    const normalizedStatus = String(status || "all").toUpperCase();
+    if (normalizedStatus === "IN_PROGRESS") {
+      filterClauses.push({ "refund.state": { $in: ["QUEUED", "SUBMITTING", "PENDING"] } });
+    } else if (
+      ["PENDING_APPROVAL", "QUEUED", "SUBMITTING", "PENDING", "NEEDS_ATTENTION", "PROCESSED"].includes(
+        normalizedStatus,
+      )
+    ) {
+      filterClauses.push({ "refund.state": normalizedStatus });
+    }
+
+    const trimmedSearch = String(search || "").trim();
+    if (trimmedSearch) {
+      const literal = new RegExp(trimmedSearch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+      filterClauses.push({
+        $or: [
+          { paymentReference: literal },
+          { ticketNumber: literal },
+          { "guestDetails.fullName": literal },
+          { "guestDetails.email": literal },
+        ],
+      });
+    }
+
+    const query = filterClauses.length === 1 ? filterClauses[0] : { $and: filterClauses };
+
+    const [rows, total, countRows] = await Promise.all([
+      EventCenterBooking.find(query)
+        .select("-qrPayload +checkoutSubaccount")
+        .populate("eventCenter", "venueName status")
+        .populate("buyer", "firstName surname email phoneNumber bankDetails")
+        .populate("organiser", "firstName surname email")
+        .populate("cancellation.actor", "firstName surname email")
+        .populate("paymentResolution.owner", "firstName surname email")
+        .populate("refund.approvedBy", "firstName surname email")
+        .sort({ "refund.requestedAt": -1, updatedAt: -1 })
+        .skip(skip)
+        .limit(limitNumber)
+        .lean(),
+      EventCenterBooking.countDocuments(query),
+      EventCenterBooking.aggregate([
+        { $match: baseFilter },
+        { $group: { _id: "$refund.state", count: { $sum: 1 } } },
+      ]),
+      readFinanceSettings(),
+    ]);
+
+    const bookingIds = rows.map((r) => r._id);
+    const payouts = bookingIds.length
+      ? await VenuePayout.find({ booking: { $in: bookingIds } })
+          .select("_id booking reference status amountMinor")
+          .lean()
+      : [];
+    const payoutByBooking = new Map(payouts.map((p) => [String(p.booking), p]));
+
+    const countsMap = new Map(countRows.map((c) => [c._id, c.count]));
+    const pendingApproval = countsMap.get("PENDING_APPROVAL") || 0;
+    const inProgress =
+      (countsMap.get("QUEUED") || 0) +
+      (countsMap.get("SUBMITTING") || 0) +
+      (countsMap.get("PENDING") || 0);
+    const needsAttention = countsMap.get("NEEDS_ATTENTION") || 0;
+    const processed = countsMap.get("PROCESSED") || 0;
+    const totalAll = countRows.reduce((sum, c) => sum + (c.count || 0), 0);
+
+    const refunds = rows.map((b) => {
+      const { checkoutSubaccount, ...safeBooking } = b;
+      const currency = safeBooking.totalPrice?.currency || "NGN";
+      const totalPaidMinor = Math.round(Number(safeBooking.totalPrice?.amount || 0) * 100);
+      const subtotalMinor = Math.round(Number(safeBooking.subtotalPrice?.amount || 0) * 100);
+      const platformFeeMinor = Math.round(Number(safeBooking.platformFeeAmount || 0) * 100);
+      const gatewayFeeMinor =
+        safeBooking.gatewayFeeMinor ??
+        Math.round(Number(safeBooking.buyerGatewayFeeAmount || 0) * 100);
+      const refundAmountMinor =
+        safeBooking.refund?.amountMinor !== undefined && safeBooking.refund?.amountMinor !== null
+          ? Number(safeBooking.refund.amountMinor)
+          : totalPaidMinor;
+      const settlementModel = resolveBookingSettlementModel(b);
+      const payout = payoutByBooking.get(String(safeBooking._id)) || null;
+      const refundBankDetails = safeBooking.paymentResolution?.refundBankDetails?.accountNumber
+        ? safeBooking.paymentResolution.refundBankDetails
+        : safeBooking.buyer?.bankDetails?.accountNumber
+          ? safeBooking.buyer.bankDetails
+          : null;
+
+      return {
+        ...safeBooking,
+        bookingId: safeBooking._id,
+        bookingType: "event-center",
+        settlementModel,
+        currency,
+        totalPaidMinor,
+        subtotalMinor,
+        platformFeeMinor,
+        gatewayFeeMinor,
+        refundAmountMinor,
+        refundBankDetails,
+        hasReceipt: Boolean(safeBooking.paymentResolution?.receipt?.uploadedAt),
+        relatedPayout: payout
+          ? {
+              _id: payout._id,
+              reference: payout.reference,
+              status: payout.status,
+              amountMinor: payout.amountMinor,
+            }
+          : null,
+        paystackEligibility: evaluatePaystackRefundEligibility({
+          amountMinor: refundAmountMinor,
+          currency,
+          subtotalMinor,
+          totalPaidMinor,
+          settlementModel,
+          checkoutSubaccount,
+          refundMode: safeBooking.cancellation?.refundMode,
+          refundState: safeBooking.refund?.state,
+          providerId: safeBooking.refund?.providerId,
+          domain: "eventCenter",
+        }),
+      };
+    });
+
+    return res.json({
+      success: true,
+      data: {
+        refunds,
+        counts: {
+          pendingApproval,
+          inProgress,
+          needsAttention,
+          processed,
+          total: totalAll,
+        },
+        pagination: {
+          total,
+          page: pageNumber,
+          limit: limitNumber,
+          pages: Math.ceil(total / limitNumber),
+        },
+      },
+    });
+  } catch (error) {
+    console.error("[ADMIN LIST VENUE ESCROW REFUNDS]", error);
+    return res.status(500).json({
+      success: false,
+      message: "Could not fetch venue escrow refunds.",
+    });
+  }
+}
+
+async function initializeVenueEscrowRefund(req, res) {
+  try {
+    const { bookingId } = req.params;
+    if (!mongoose.isValidObjectId(bookingId)) {
+      return res.status(400).json({ success: false, message: "Invalid booking ID." });
+    }
+    const { notes, waiveFeeToMinimum } = req.body || {};
+    const staffId = req.managementStaff?._id || req.user.id;
+
+    const booking = await EventCenterBooking.findById(bookingId).select("+checkoutSubaccount");
+    if (!booking) {
+      return res.status(404).json({ success: false, message: "Venue booking not found." });
+    }
+    if (booking.status !== "CANCELLED") {
+      return res.status(409).json({
+        success: false,
+        message: "Only cancelled venue bookings can have a refund initialized.",
+      });
+    }
+    if (booking.paymentStatus === "REFUNDED" || booking.refund?.state === "PROCESSED") {
+      return res.status(409).json({
+        success: false,
+        message: "This booking has already been refunded.",
+      });
+    }
+    if (
+      booking.cancellation?.refundMode === "DIRECT" ||
+      (await EventCenterRefund.exists({ bookingId: booking._id }))
+    ) {
+      return res.status(409).json({
+        success: false,
+        message: "This booking uses a direct organiser refund. Manage it in Direct Refund Cases.",
+      });
+    }
+    const settlementModel = resolveBookingSettlementModel(booking);
+    if (settlementModel !== "ESCROW" || !booking.paymentReference) {
+      return res.status(409).json({
+        success: false,
+        message: "Only escrow venue bookings with a Paystack payment reference can be initialized via Paystack.",
+      });
+    }
+    if (booking.refund?.providerId) {
+      return res.status(409).json({
+        success: false,
+        message: `Paystack already created refund #${booking.refund.providerId}. Use Retry with Customer Bank Details or reconcile it in Paystack.`,
+      });
+    }
+    if (!["PENDING_APPROVAL", "NEEDS_ATTENTION"].includes(booking.refund?.state)) {
+      return res.status(409).json({
+        success: false,
+        message: `Refund cannot be initialized while in status ${booking.refund?.state || "NONE"}.`,
+      });
+    }
+
+    const financeSettings = await readFinanceSettings();
+    const allowFeeWaiver =
+      financeSettings?.eventCenterRefunds?.escrow
+        ?.allowFeeWaiverToMeetGatewayMinimum !== false;
+    const currency = booking.totalPrice?.currency || "NGN";
+    const subtotalMinor = Math.round(Number(booking.subtotalPrice?.amount || 0) * 100);
+    const totalPaidMinor = Math.round(Number(booking.totalPrice?.amount || 0) * 100);
+    const currentAmountMinor =
+      booking.refund?.amountMinor !== undefined && booking.refund?.amountMinor !== null
+        ? Number(booking.refund.amountMinor)
+        : totalPaidMinor;
+    const minMinor = minProviderRefundMinor(currency, "eventCenter");
+    let effectiveAmountMinor = currentAmountMinor;
+    let feeWaived = false;
+
+    if (isBelowProviderRefundMinimum(effectiveAmountMinor, currency, "eventCenter")) {
+      if (waiveFeeToMinimum === true && !allowFeeWaiver) {
+        return res.status(400).json({
+          success: false,
+          message:
+            "Fee waivers to meet the gateway minimum are disabled in Venue Refund Settings. Settle this refund via manual bank transfer and upload the receipt.",
+        });
+      }
+      if (
+        waiveFeeToMinimum === true &&
+        allowFeeWaiver &&
+        subtotalMinor >= minMinor &&
+        (totalPaidMinor <= 0 || minMinor <= totalPaidMinor)
+      ) {
+        effectiveAmountMinor = Math.min(subtotalMinor, minMinor);
+        feeWaived = true;
+      } else {
+        return res.status(400).json({
+          success: false,
+          message: `Refund amount (${currency} ${(effectiveAmountMinor / 100).toFixed(2)}) is below Paystack's minimum accepted amount (${currency} ${(minMinor / 100).toFixed(2)}). ${allowFeeWaiver && subtotalMinor >= minMinor ? "Confirm waiving the cancellation fee to meet the minimum, or settle via manual bank transfer." : "Settle this refund via manual bank transfer and upload the receipt."}`,
+        });
+      }
+    }
+
+    const previousState = booking.refund?.state;
+    const previousAmountMinor = currentAmountMinor;
+    const approvalNotes = typeof notes === "string" ? notes.trim().slice(0, 1000) : "";
+
+    const claimed = await EventCenterBooking.findOneAndUpdate(
+      {
+        _id: booking._id,
+        status: "CANCELLED",
+        paymentStatus: { $ne: "REFUNDED" },
+        "refund.state": { $in: ["PENDING_APPROVAL", "NEEDS_ATTENTION"] },
+        $or: [
+          { "refund.providerId": { $exists: false } },
+          { "refund.providerId": null },
+          { "refund.providerId": "" },
+        ],
+      },
+      {
+        $set: {
+          "refund.state": "QUEUED",
+          "refund.amountMinor": effectiveAmountMinor,
+          "refund.approvedAt": new Date(),
+          "refund.approvedBy": staffId,
+          "refund.approvalNotes": approvalNotes,
+          "refund.lastError": "",
+          "refund.leaseUntil": new Date(0),
+          paymentResolutionRequired: true,
+        },
+        $unset: { "refund.leaseToken": "" },
+      },
+      { new: true },
+    );
+
+    if (!claimed) {
+      return res.status(409).json({
+        success: false,
+        message: "This refund was already initialized or updated by another operator.",
+      });
+    }
+
+    if (feeWaived === true && effectiveAmountMinor > previousAmountMinor) {
+      const VenuePayout = require("../../models/client/venuePayout.schema");
+      if (mongoose.connection.readyState === 1 || Boolean(VenuePayout.findOne?.mock)) {
+        const payout = await VenuePayout.findOne({ booking: booking._id });
+        if (payout && payout.status === "FROZEN") {
+          const deltaMinor = effectiveAmountMinor - previousAmountMinor;
+          const nextAmount = Math.max(0, Math.round(Number(payout.amountMinor || 0)) - deltaMinor);
+          payout.amountMinor = nextAmount;
+          if (nextAmount <= 0) {
+            payout.status = "CANCELLED";
+            payout.lastError = "Cancellation fee waived to meet Paystack refund minimum.";
+          }
+          await payout.save();
+        }
+      }
+    }
+
+    await recordAdminAction({
+      req,
+      adminId: staffId,
+      action: "VENUE_ESCROW_REFUND_INITIALIZED",
+      targetType: "EventCenterBooking",
+      targetId: booking._id,
+      previousValue: { refundState: previousState, amountMinor: previousAmountMinor },
+      newValue: { refundState: "QUEUED", amountMinor: effectiveAmountMinor, feeWaived },
+      metadata: {
+        paymentReference: booking.paymentReference,
+        amountMinor: effectiveAmountMinor,
+        currency,
+        feeWaived,
+        notes: approvalNotes || undefined,
+      },
+    });
+
+    try {
+      await processVenueRefund(booking._id);
+    } catch (workerErr) {
+      console.error("[INITIALIZE VENUE ESCROW REFUND WORKER]", workerErr.message);
+    }
+
+    const updated = await EventCenterBooking.findById(booking._id)
+      .select("paymentStatus refund")
+      .lean();
+    const refundState = updated?.refund?.state || "QUEUED";
+    const providerId = updated?.refund?.providerId || null;
+    const lastError = updated?.refund?.lastError || "";
+
+    let message = "Paystack refund queued for processing.";
+    let requiresAttention = false;
+    if (refundState === "PROCESSED") {
+      message = "Paystack refund completed.";
+    } else if (refundState === "PENDING") {
+      message = providerId
+        ? `Paystack refund initialized (ID: ${providerId}) and is processing.`
+        : "Paystack refund initialized and is processing.";
+    } else if (refundState === "NEEDS_ATTENTION") {
+      requiresAttention = true;
+      message =
+        lastError ||
+        "Paystack rejected or flagged this refund. Review the error details below.";
+    }
+
+    return res.json({
+      success: true,
+      message,
+      data: {
+        bookingId: String(booking._id),
+        refundState,
+        paymentStatus: updated?.paymentStatus,
+        providerId,
+        amountMinor: updated?.refund?.amountMinor ?? effectiveAmountMinor,
+        lastError,
+        requiresAttention,
+        feeWaived,
+      },
+    });
+  } catch (error) {
+    console.error("[ADMIN INITIALIZE VENUE ESCROW REFUND]", error);
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      message: error.statusCode
+        ? error.message
+        : "Could not initialize venue escrow refund.",
+    });
+  }
+}
+
 module.exports = {
   listEventRefundBatches,
   getEventRefundBatchDetail,
   triggerBatch,
+  listVenueEscrowRefunds,
+  initializeVenueEscrowRefund,
   retryEscrowRefundWithCustomerDetails,
   settleTransferredEscrowTicketRefund,
   getTransferredEscrowTicketReceiptAdmin,

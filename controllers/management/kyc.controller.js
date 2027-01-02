@@ -217,6 +217,61 @@ const reviewKyc = asyncHandler(async (req, res) => {
     isIdentityVerified: isApproved,
   });
 
+  if (!isApproved) {
+    const Event = require("../../models/client/event.schema");
+    const EventCenter = require("../../models/client/eventCenter.schema");
+    if (
+      mongoose.connection.readyState === 1 ||
+      Boolean(Event.updateMany?.mock) ||
+      Boolean(EventCenter.updateMany?.mock)
+    ) {
+      const revokedAt = new Date();
+      const revocationReason =
+        rejectionReason?.trim() || "Organiser KYC verification was rejected or revoked.";
+      const revokeUpdate = {
+        $set: {
+          "munasabaVerification.status": "REVOKED",
+          "munasabaVerification.revokedAt": revokedAt,
+          "munasabaVerification.revokedBy": req.user.id,
+          "munasabaVerification.revocationReason": revocationReason,
+        },
+        $push: {
+          "munasabaVerification.history": {
+            action: "REVOKE",
+            previousStatus: "VERIFIED",
+            nextStatus: "REVOKED",
+            reason: revocationReason,
+            actor: req.user.id,
+            actorModel: "Staff",
+            createdAt: revokedAt,
+          },
+        },
+      };
+      const revokeFilter = {
+        createdBy: verification.userId,
+        "munasabaVerification.status": "VERIFIED",
+      };
+      await Promise.all([
+        Event.updateMany(revokeFilter, revokeUpdate),
+        EventCenter.updateMany(revokeFilter, revokeUpdate),
+      ]);
+      try {
+        const {
+          expirePendingSplitCheckouts,
+        } = require("../../services/munasabaVerification.service");
+        await expirePendingSplitCheckouts({
+          organiserId: verification.userId,
+          reason: revocationReason,
+        });
+      } catch (expireErr) {
+        console.error(
+          "[KYC REJECT EXPIRE PENDING SPLIT]",
+          expireErr?.message || expireErr,
+        );
+      }
+    }
+  }
+
   // Sync listings immediately for both KYC approvals and rejections/revocations.
   const { syncUserListingsCompliance } = require("../../services/listingComplianceSync.service");
   await syncUserListingsCompliance(verification.userId, { throwOnError: isApproved });

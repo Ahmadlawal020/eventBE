@@ -49,5 +49,6 @@ module.exports = {
   SIMPLE_EMAIL_REGEX,
   isValidEmailAddress,
   normalizeEmailDomain,
+  pickEmail,
   getPlatformEmailDefaults,
 };

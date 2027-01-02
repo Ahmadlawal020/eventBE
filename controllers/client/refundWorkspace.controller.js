@@ -378,7 +378,12 @@ const holderTickets = safe(async (req, res) => {
   const query = {
     eventId: event._id,
     ticketTypeId: typeId,
-    $or: [{ owner: holderId }, { owner: null, _id: holderId }],
+    $or: [
+      { owner: holderId, walkInBuyer: { $ne: true } },
+      { walkInBuyer: true, bookingId: holderId },
+      { walkInBuyer: true, bookingId: null, _id: holderId },
+      { owner: null, _id: holderId },
+    ],
   };
   const [tickets, total, type] = await Promise.all([
     Tickets.find(query)

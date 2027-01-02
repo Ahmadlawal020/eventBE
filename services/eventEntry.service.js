@@ -1,8 +1,14 @@
 const mongoose = require("mongoose");
 const Event = require("../models/client/event.schema");
 const Ticket = require("../models/client/userEventTicket.schema");
-const fail = (message, statusCode = 409) =>
-  Object.assign(new Error(message), { statusCode });
+const fail = (message, statusCode = 409, code) =>
+  Object.assign(new Error(message), { statusCode, ...(code ? { code } : {}) });
+function eventStart(event) {
+  const raw = event?.schedule?.from || event?.schedule?.startDate;
+  if (!raw) return null;
+  const ts = new Date(raw).getTime();
+  return Number.isFinite(ts) ? ts : null;
+}
 function eventEnd(event) {
   if (event?.schedule?.to) return new Date(event.schedule.to).getTime();
   return event?.schedule?.from
@@ -16,6 +22,27 @@ function assertEntryOpen(event, now = Date.now()) {
   if (end == null || !Number.isFinite(end) || end <= now)
     throw fail("This event has ended. Entry is closed.");
 }
+function assertCheckInOpen(event, now = Date.now()) {
+  assertEntryOpen(event, now);
+  const start = eventStart(event);
+  if (start == null) {
+    throw fail(
+      "Event start time is not scheduled. Check-in is not open yet.",
+      409,
+      "EVENT_NOT_STARTED",
+    );
+  }
+  if (now < start) {
+    throw Object.assign(
+      fail(
+        "Check-in is not open yet. Tickets can only be redeemed once the event starts.",
+        409,
+        "EVENT_NOT_STARTED",
+      ),
+      { startsAt: new Date(start).toISOString() },
+    );
+  }
+}
 function isEntryClosed(event, now = Date.now()) {
   try {
     assertEntryOpen(event, now);
@@ -24,23 +51,46 @@ function isEntryClosed(event, now = Date.now()) {
     return true;
   }
 }
-// Read-only preview shares the occurrence, end-date and hold restrictions of check-in.
+// Read-only preview shares the occurrence, start/end-date and hold restrictions of check-in.
 function ticketEntryPreview(ticket, event, now = Date.now()) {
   const end = ticket.validSchedule?.to || ticket.eventSnapshot?.schedule?.endDate;
   const validityExpired = (ticket.occurrence || 0) !== (event?.occurrence || 0) ||
     !end || !Number.isFinite(new Date(end).getTime()) || new Date(end).getTime() <= now;
   const eventClosed = isEntryClosed(event, now);
+  const startRaw =
+    ticket.validSchedule?.from ||
+    event?.schedule?.from ||
+    ticket.eventSnapshot?.schedule?.startDate;
+  const startTs = startRaw ? new Date(startRaw).getTime() : null;
+  const notStarted =
+    !eventClosed &&
+    !validityExpired &&
+    (startTs == null || !Number.isFinite(startTs) || now < startTs);
   const status = ticket.status === "UNREDEEMED" && validityExpired ? "EXPIRED" : ticket.status;
   const entryClosed = eventClosed || Boolean(ticket.refundHold) || validityExpired ||
     ["CANCELLED", "EXPIRED"].includes(status);
-  const canCheckIn = !entryClosed && status === "UNREDEEMED" && !ticket.checkIn?.isCheckedIn;
+  const canCheckIn =
+    !entryClosed &&
+    !notStarted &&
+    status === "UNREDEEMED" &&
+    !ticket.checkIn?.isCheckedIn;
   return {
-    status, entryClosed, canCheckIn, refundHold: Boolean(ticket.refundHold),
-    eventDate: ticket.validSchedule?.from || ticket.eventSnapshot?.schedule?.startDate || event?.schedule?.from,
+    status,
+    entryClosed,
+    notStarted,
+    startsAt:
+      startTs != null && Number.isFinite(startTs)
+        ? new Date(startTs).toISOString()
+        : undefined,
+    canCheckIn,
+    refundHold: Boolean(ticket.refundHold),
+    eventDate: startRaw,
     entryReason: validityExpired ? "This ticket has expired or belongs to a previous event occurrence." :
       ticket.refundHold ? "Entry is on hold during manual refund settlement." :
       eventClosed ? "Entry is closed for this event." :
-      status === "REDEEMED" || ticket.checkIn?.isCheckedIn ? "This ticket has already been used." : undefined,
+      status === "REDEEMED" || ticket.checkIn?.isCheckedIn ? "This ticket has already been used." :
+      notStarted ? "Check-in is not open yet. Tickets can only be redeemed once the event starts." :
+      undefined,
   };
 }
 async function checkInEventTicket({
@@ -58,8 +108,8 @@ async function checkInEventTicket({
       { $inc: { saleVersion: 1 } },
       { new: true, session },
     );
-    assertEntryOpen(event);
     const now = new Date();
+    assertCheckInOpen(event, now.getTime());
     const { resolveActorContext, recordEventActivity } = require("./recordAudit.service");
     const actorCtx = await resolveActorContext({
       actorId: actor,
@@ -75,6 +125,13 @@ async function checkInEventTicket({
         ...(ticketNumber ? { ticketNumber } : {}),
         status: "UNREDEEMED", refundHold: { $ne: true },
         $and: [
+          {
+            $or: [
+              { "validSchedule.from": { $lte: now } },
+              { "validSchedule.from": null },
+              { "validSchedule.from": { $exists: false } },
+            ],
+          },
           {
             $or: [
               { "validSchedule.to": { $gt: now } },
@@ -135,8 +192,10 @@ async function checkInEventTicket({
   });
 }
 module.exports = {
+  eventStart,
   eventEnd,
   assertEntryOpen,
+  assertCheckInOpen,
   isEntryClosed,
   checkInEventTicket,
   ticketEntryPreview,

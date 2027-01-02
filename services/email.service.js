@@ -1,5 +1,6 @@
 const { Resend } = require("resend");
-const { getPlatformEmailDefaults, isValidEmailAddress } = require("../config/platformEmails");
+const { getPlatformEmailDefaults, isValidEmailAddress, pickEmail } = require("../config/platformEmails");
+const platformSettingsService = require("./platformSettings.service");
 
 let resendInstance = null;
 
@@ -13,6 +14,18 @@ function getResendClient() {
     resendInstance = new Resend(apiKey);
   }
   return resendInstance;
+}
+
+async function resolveReplyToEmail(replyTo) {
+  if (replyTo === null) {
+    return undefined;
+  }
+  if (isValidEmailAddress(replyTo)) {
+    return replyTo.trim().toLowerCase();
+  }
+  const settings = await platformSettingsService.getPlatformSettings();
+  const fallbackDefaults = getPlatformEmailDefaults(process.env);
+  return pickEmail(settings?.replyToEmail || settings?.supportEmail, fallbackDefaults.replyToEmail);
 }
 
 /**
@@ -37,17 +50,7 @@ async function sendEmail({ to, subject, html, replyTo, idempotencyKey }) {
   }
 
   const fromEmail = (process.env.EMAIL_FROM || "").trim() || "Munasaba <onboarding@resend.dev>";
-  const hasReplyToEnv = Boolean(
-    process.env.EMAIL_REPLY_TO || process.env.SUPPORT_EMAIL || process.env.PLATFORM_EMAIL_DOMAIN
-  );
-  let resolvedReplyTo;
-  if (replyTo === null) {
-    resolvedReplyTo = undefined;
-  } else if (isValidEmailAddress(replyTo)) {
-    resolvedReplyTo = replyTo.trim().toLowerCase();
-  } else if (hasReplyToEnv) {
-    resolvedReplyTo = getPlatformEmailDefaults(process.env).replyToEmail;
-  }
+  const resolvedReplyTo = await resolveReplyToEmail(replyTo);
 
   const { data, error } = await client.emails.send({
     from: fromEmail,
@@ -64,4 +67,4 @@ async function sendEmail({ to, subject, html, replyTo, idempotencyKey }) {
   return data;
 }
 
-module.exports = { sendEmail };
+module.exports = { sendEmail, resolveReplyToEmail, getResendClient };

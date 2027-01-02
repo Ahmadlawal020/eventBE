@@ -8,6 +8,7 @@ module.exports = [
     ["venue-refund-operations", "* * * * *", 60000, "eventCenterRefundOperations", "run"],
     ["notification-triggers", "*/2 * * * *", 120000, "notificationTrigger", "run"],
     ["referral-reconciliation", "* * * * *", 60000, "referralReconciliation", "run"],
+    ["paystack-reconciliation", "0 3 * * *", 86400000, "paystackReconciliation", "run"],
     ["venue-checkout", "* * * * *", 60000, "venueCheckout", "run"],
     ["venue-payout", "* * * * *", 60000, "venuePayout", "settleVenuePayouts"],
     ["event-payout", "*/5 * * * *", 300000, "eventPayout", "settleEventPayouts"],

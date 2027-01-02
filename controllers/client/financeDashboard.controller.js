@@ -148,7 +148,14 @@ const getFinanceStats = async (req, res) => {
     const todayEarnings = Number((venueTodayRev + ticketTodayRev).toFixed(2));
 
     const primaryPayoutSummary = venueFinance.find((row) => row.currency === primaryCurrency);
-    const EVENT_READY_STATUSES = new Set(["READY", "PREPARING", "SUBMITTING", "PENDING"]);
+    const EVENT_READY_STATUSES = new Set([
+      "READY",
+      "PREPARING",
+      "SUBMITTING",
+      "PENDING",
+      "FAILED",
+      "NEEDS_ATTENTION",
+    ]);
     const round2 = (v) => Math.round(Number(v || 0) * 100) / 100;
 
     let holdingInEscrow = 0;
@@ -1092,6 +1099,23 @@ const removeSubaccount = async (req, res) => {
       });
     }
 
+    const organiserEvents = await Event.find({ createdBy: userId }).select("_id").lean();
+    const organiserEventIds = organiserEvents.map((e) => e._id);
+    const inFlightEventCheckout = organiserEventIds.length
+      ? await EventBooking.exists({
+          eventId: { $in: organiserEventIds },
+          status: "ACTIVE",
+          paymentStatus: "PENDING",
+          reservationExpiresAt: { $gt: new Date() },
+        })
+      : false;
+    if (inFlightEventCheckout) {
+      return res.status(409).json({
+        success: false,
+        message: "A guest ticket checkout is currently in progress for one of your events. Wait a few minutes and try again.",
+      });
+    }
+
     const ReferralPayout = require("../../models/client/referralPayout.schema");
     const openReferralPayout = await ReferralPayout.exists({
       referrer: userId,
@@ -1259,7 +1283,7 @@ const submitBuyerPlatformRefundBankDetails = async (req, res) => {
     const needsRefund =
       booking.paymentResolutionRequired ||
       booking.paymentStatus === "FAILED_REFUND" ||
-      ["QUEUED", "PENDING", "NEEDS_ATTENTION"].includes(booking.refund?.state || "");
+      ["PENDING_APPROVAL", "QUEUED", "PENDING", "NEEDS_ATTENTION"].includes(booking.refund?.state || "");
     if (!needsRefund || booking.paymentStatus === "REFUNDED") {
       return res.status(409).json({
         success: false,
@@ -1313,12 +1337,12 @@ const getBuyerPlatformRefundReceipt = async (req, res) => {
     }
     const Model = kind === "event-center" ? EventCenterBooking : EventBooking;
     let booking = await Model.findOne({ _id: id, buyer: req.user.id })
-      .select("+paymentResolution.receipt.publicId paymentResolution paymentReference")
+      .select("+paymentResolution.receipt.publicId")
       .lean();
     if (!booking && kind === "event-center") {
       const VenueRescheduleCheckout = require("../../models/client/venueRescheduleCheckout.schema");
       booking = await VenueRescheduleCheckout.findOne({ _id: id, buyer: req.user.id })
-        .select("+paymentResolution.receipt.publicId paymentResolution paymentReference")
+        .select("+paymentResolution.receipt.publicId")
         .lean();
     }
     if (!booking) {

@@ -42,6 +42,7 @@ const eventSettingsSchema = new Schema(
             maxTicketTiers: { type: Number, default: 20, min: 1, max: 100 },
             maxTicketsPerOrder: { type: Number, default: 20, min: 1, max: 1000 },
             salesCutoffMinutes: { type: Number, default: 0, min: 0, max: 10080 },
+            reservationExpiryMinutes: { type: Number, default: 30, min: 10, max: 120 },
         },
         pricing: {
             feeCollectionMode: {

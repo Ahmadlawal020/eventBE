@@ -195,9 +195,12 @@ const eventCenterTicketSchema = new mongoose.Schema(
     },
     cancellation: { at: Date, actor: { type: mongoose.Schema.Types.ObjectId, ref: "User" }, mode: { type: String, enum: ["cancel", "decline", "expire", "withdraw"] }, reason: String, refundMode: { type: String, enum: ["DIRECT"] } },
     refund: {
-      state: { type: String, enum: ["QUEUED", "SUBMITTING", "PENDING", "PROCESSED", "NEEDS_ATTENTION"] },
+      state: { type: String, enum: ["PENDING_APPROVAL", "QUEUED", "SUBMITTING", "PENDING", "PROCESSED", "NEEDS_ATTENTION"] },
       requestedAt: Date, amountMinor: Number, providerId: String, leaseUntil: Date,
       leaseToken: String, lastError: String, attempts: { type: Number, default: 0 },
+      approvedAt: Date,
+      approvedBy: { type: mongoose.Schema.Types.ObjectId, ref: "Staff" },
+      approvalNotes: String,
     },
     payoutDestination: { type: mongoose.Schema.Types.Mixed, select: false },
     checkoutSubaccount: { type: String, select: false },

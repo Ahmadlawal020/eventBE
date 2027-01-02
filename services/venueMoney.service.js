@@ -126,11 +126,24 @@ function venueMoneyBreakdown(bookings = [], refunds = [], manualBookings = [], o
     }
 
     // If refunded by provider before payout, it was never settled to organiser
+    // unless a partial cancellation fee was retained on the booking.
     if (!providerRefunded && !providerRefundPending) {
       if (b.bookingMode === "REVIEW") {
         r.reviewBookingsReceived += baseNet;
       } else {
         r.instantBookingsReceived += baseNet;
+      }
+    } else if (
+      providerRefunded &&
+      b.cancellation?.mode === "cancel" &&
+      b.refund?.amountMinor != null &&
+      baseNet > Number(b.refund.amountMinor)
+    ) {
+      const retainedNet = Math.max(0, baseNet - Number(b.refund.amountMinor));
+      if (b.bookingMode === "REVIEW") {
+        r.reviewBookingsReceived += retainedNet;
+      } else {
+        r.instantBookingsReceived += retainedNet;
       }
     }
 

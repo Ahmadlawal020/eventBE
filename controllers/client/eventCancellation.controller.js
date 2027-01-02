@@ -6,6 +6,16 @@ const TicketTransferRequest = require("../../models/client/ticketTransferRequest
 const EventRefund = require("../../models/client/eventRefund.schema");
 const { queueNotices, cancellationNotices } = require("../../services/refundNotifications.service");
 
+async function readDefaultEventRefundDays() {
+  try {
+    const { readFinanceSettings } = require("../../services/financeSettings.service");
+    const settings = await readFinanceSettings();
+    return settings?.eventRefunds?.deadlines?.defaultCancellationRefundDays ?? 7;
+  } catch {
+    return 7;
+  }
+}
+
 const isOwner = (event, userId) => String(event.createdBy) === String(userId);
 const validId = (id) => mongoose.Types.ObjectId.isValid(id);
 
@@ -28,7 +38,11 @@ async function cancellationPreview(req, res) {
       return result;
     }, {});
     const ticketCount = tickets.filter(ticket => ticket.status === "UNREDEEMED" && !ticket.refundHold && (ticket.occurrence || 0) === (event.occurrence || 0)).length;
-    const refundDueDays = event.cancellationRefundDays ?? event.ticketGuide?.cancellationRefundDays ?? 7;
+    const defaultEventRefundDays = await readDefaultEventRefundDays();
+    const refundDueDays =
+      event.cancellationRefundDays ??
+      event.ticketGuide?.cancellationRefundDays ??
+      defaultEventRefundDays;
     const rawMinDays = event.cancellationRefundMinDays ?? event.ticketGuide?.cancellationRefundMinDays;
     const refundMinDays = Number.isInteger(rawMinDays) && rawMinDays >= 1 ? Math.min(rawMinDays, refundDueDays) : refundDueDays;
     return res.json({ success: true, data: {
@@ -66,7 +80,11 @@ async function cancelEvent(req, res) {
       if (!isOwner(event, req.user.id)) throw Object.assign(new Error("Only the original organiser can cancel this event."), { statusCode: 403 });
       if (["CANCELLED", "COMPLETED"].includes(event.status)) throw Object.assign(new Error(`This event is already ${event.status.toLowerCase()}.`), { statusCode: 409 });
 
-      const days = event.cancellationRefundDays ?? event.ticketGuide?.cancellationRefundDays ?? 7;
+      const defaultEventRefundDays = await readDefaultEventRefundDays();
+      const days =
+        event.cancellationRefundDays ??
+        event.ticketGuide?.cancellationRefundDays ??
+        defaultEventRefundDays;
       if (!Number.isInteger(days) || days < 1 || days > 30) throw Object.assign(new Error("Correct the event refund deadline before cancelling."), { statusCode: 409 });
       const dueAt = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
       const bookings = await EventBooking.find({ eventId: event._id, paymentStatus: { $in: ["COMPLETED", "REFUNDED"] } }).session(session);

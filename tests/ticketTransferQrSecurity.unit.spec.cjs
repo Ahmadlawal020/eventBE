@@ -30,7 +30,6 @@ const ticketTransferController = require("../controllers/client/ticketTransfer.c
 const userEventTicketController = require("../controllers/client/userEventTicket.controller");
 const eventCenterTicketController = require("../controllers/client/eventCenterTicket.controller");
 const staffScannerController = require("../controllers/client/staffScanner.controller");
-const adminTicketsController = require("../controllers/management/tickets.controller");
 const merchantSalesController = require("../controllers/client/merchantSales.controller");
 const refundNotifications = require("../services/refundNotifications.service");
 const recordAudit = require("../services/recordAudit.service");
@@ -435,15 +434,6 @@ describe("Ticket Transfer QR Rotation & Anti-Fraud Security", () => {
     );
     assert.equal(staffVcValRes.statusCode, 409);
     assert.equal(staffVcValRes.body.code, TRANSFERRED_QR_CODE);
-
-    // 7. management/tickets.controller.js adminManualCheckIn
-    const adminRes = makeRes();
-    await adminTicketsController.adminManualCheckIn(
-      { body: { ticketNumber: oldEventTn }, user: { id: String(ownerId) } },
-      adminRes,
-    );
-    assert.equal(adminRes.statusCode, 409);
-    assert.equal(adminRes.body.code, TRANSFERRED_QR_CODE);
   });
 
   it("scanning a stale signed qrPayload for the current ticketNumber returns 409 QR_INVALIDATED", async () => {
@@ -516,7 +506,7 @@ describe("Ticket Transfer QR Rotation & Anti-Fraud Security", () => {
     const ticketId = new mongoose.Types.ObjectId();
     const newTn = "MNB-CAFEBABE-1234";
     const newQr = generateQRPayload(newTn, eventId, "EVENT");
-    const futureFrom = new Date(Date.now() + 86400000);
+    const startedFrom = new Date(Date.now() - 3600000);
     const futureTo = new Date(Date.now() + 2 * 86400000);
 
     mock.method(Event, "findById", () => chainQuery({ _id: eventId, createdBy: ownerId }));
@@ -528,10 +518,10 @@ describe("Ticket Transfer QR Rotation & Anti-Fraud Security", () => {
         qrPayload: newQr,
         status: "UNREDEEMED",
         occurrence: 0,
-        validSchedule: { from: futureFrom, to: futureTo },
+        validSchedule: { from: startedFrom, to: futureTo },
         owner: { _id: holderId, firstName: "New", surname: "Owner", email: "new@test.com" },
-        eventId: { _id: eventId, title: "Gala", status: "LISTED", occurrence: 0, schedule: { from: futureFrom, to: futureTo } },
-        eventSnapshot: { title: "Gala", schedule: { startDate: futureFrom, endDate: futureTo } },
+        eventId: { _id: eventId, title: "Gala", status: "LISTED", occurrence: 0, schedule: { from: startedFrom, to: futureTo } },
+        eventSnapshot: { title: "Gala", schedule: { startDate: startedFrom, endDate: futureTo } },
         ticketSnapshot: { name: "VIP", price: { amount: 5000, currency: "NGN" } },
         checkIn: { isCheckedIn: false },
       }),

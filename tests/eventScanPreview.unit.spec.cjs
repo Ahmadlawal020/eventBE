@@ -43,3 +43,73 @@ test("transfer accepts the same valid legacy snapshot as admission", () => {
   const { assertTicketOccurrence } = require("../services/eventOccurrence.service");
   assert.doesNotThrow(() => assertTicketOccurrence({ occurrence: 2, eventSnapshot: { schedule: { endDate: new Date(Date.now() + 86400000) } } }, event));
 });
+
+test("scan preview blocks check-in before event start and allows it once started", () => {
+  const futureEvent = {
+    status: "LISTED",
+    occurrence: 2,
+    schedule: { from: new Date(now + 3600000), to: new Date(now + 86400000) },
+  };
+  const futureTicket = { status: "UNREDEEMED", occurrence: 2, validSchedule: futureEvent.schedule };
+  const before = ticketEntryPreview(futureTicket, futureEvent, now);
+  assert.equal(before.notStarted, true);
+  assert.equal(before.entryClosed, false);
+  assert.equal(before.canCheckIn, false);
+  assert.match(before.entryReason, /Check-in is not open yet/);
+
+  const atStart = ticketEntryPreview(futureTicket, futureEvent, now + 3600000);
+  assert.equal(atStart.notStarted, false);
+  assert.equal(atStart.canCheckIn, true);
+});
+
+test("assertCheckInOpen rejects before event start while assertEntryOpen allows pre-event actions", () => {
+  const { assertEntryOpen, assertCheckInOpen } = require("../services/eventEntry.service");
+  const futureEvent = {
+    status: "LISTED",
+    schedule: { from: new Date(now + 3600000), to: new Date(now + 86400000) },
+  };
+  assert.doesNotThrow(() => assertEntryOpen(futureEvent, now));
+  assert.throws(
+    () => assertCheckInOpen(futureEvent, now),
+    (err) => err.statusCode === 409 && err.code === "EVENT_NOT_STARTED" && /not open yet/i.test(err.message),
+  );
+  assert.doesNotThrow(() => assertCheckInOpen(futureEvent, now + 3600000));
+  assert.throws(
+    () => assertCheckInOpen({ ...futureEvent, schedule: { to: futureEvent.schedule.to } }, now),
+    (err) => err.statusCode === 409 && err.code === "EVENT_NOT_STARTED",
+  );
+});
+
+test("checkInEventTicket refuses redemption before event start without updating ticket", async () => {
+  const { mock } = require("node:test");
+  const mongoose = require("mongoose");
+  const Event = require("../models/client/event.schema");
+  const Ticket = require("../models/client/userEventTicket.schema");
+  const { checkInEventTicket } = require("../services/eventEntry.service");
+
+  const futureFrom = new Date(Date.now() + 3600000);
+  const futureTo = new Date(Date.now() + 86400000);
+  const txMock = mock.method(mongoose.connection, "transaction", (fn) => fn({}));
+  const eventMock = mock.method(Event, "findOneAndUpdate", async () => ({
+    _id: "evt-1",
+    createdBy: "org-1",
+    status: "LISTED",
+    occurrence: 0,
+    schedule: { from: futureFrom, to: futureTo },
+  }));
+  const ticketMock = mock.method(Ticket, "findOneAndUpdate", () => {
+    assert.fail("Ticket must not be updated before event start time");
+  });
+
+  try {
+    await assert.rejects(
+      checkInEventTicket({ eventId: "evt-1", ticketNumber: "MNB-EARLY", actor: "org-1" }),
+      (err) => err.statusCode === 409 && err.code === "EVENT_NOT_STARTED",
+    );
+    assert.equal(ticketMock.mock.callCount(), 0);
+  } finally {
+    txMock.mock.restore();
+    eventMock.mock.restore();
+    ticketMock.mock.restore();
+  }
+});

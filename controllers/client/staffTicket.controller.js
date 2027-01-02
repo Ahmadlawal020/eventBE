@@ -373,7 +373,12 @@ exports.staffTicketCheckIn = async (req, res) => {
     }
   } catch (error) {
     console.error("[STAFF TICKET CHECK-IN ERROR]", error);
-    res.status(error.statusCode || 500).json({ success: false, message: error.statusCode ? error.message : "Server error." });
+    res.status(error.statusCode || 500).json({
+      success: false,
+      ...(error.code ? { code: error.code } : {}),
+      ...(error.startsAt ? { startsAt: error.startsAt } : {}),
+      message: error.statusCode ? error.message : "Server error.",
+    });
   }
 };
 

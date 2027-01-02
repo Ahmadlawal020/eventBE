@@ -32,7 +32,24 @@ async function handleTransferEvent(event) {
     { reference: event.reference, status: { $in: NON_TERMINAL_PAYOUT_STATUSES } },
     { $set: update },
   );
-  if (venueRes?.matchedCount || eventRes?.matchedCount) return;
+  if (venueRes?.matchedCount || eventRes?.matchedCount) {
+    if (event.event === "transfer.success") {
+      try {
+        const ledger = require("../../services/management/financialLedger.service");
+        if (venueRes?.matchedCount) {
+          const vp = await VenuePayout.findOne({ reference: event.reference }).lean();
+          if (vp) await ledger.recordOrganiserPayoutLedger({ payout: vp, kind: "venue", settlementMethod: "PAYSTACK_TRANSFER" });
+        }
+        if (eventRes?.matchedCount) {
+          const ep = await EventPayout.findOne({ reference: event.reference }).lean();
+          if (ep) await ledger.recordOrganiserPayoutLedger({ payout: ep, kind: "event", settlementMethod: "PAYSTACK_TRANSFER" });
+        }
+      } catch (err) {
+        console.warn("[WEBHOOK LEDGER ORGANISER PAYOUT]", err?.message || err);
+      }
+    }
+    return;
+  }
 
   // Also reconcile Paystack transfers for cancelled transferred escrow tickets.
   const ticket = await UserEventTicket.findOne({
@@ -96,6 +113,8 @@ async function handleTransferEvent(event) {
   });
   if (referralPayout) {
     if (!referralPayout.paystackTransfer) referralPayout.paystackTransfer = {};
+    referralPayout.paystackTransfer.leaseToken = null;
+    referralPayout.paystackTransfer.leaseUntil = null;
     if (event.event === "transfer.success") {
       referralPayout.status = "PAID";
       referralPayout.paidAt = new Date();
@@ -104,6 +123,9 @@ async function handleTransferEvent(event) {
       referralPayout.paystackTransfer.status = "success";
       referralPayout.paystackTransfer.lastError = "";
       await referralPayout.save();
+      await require("../../services/management/financialLedger.service")
+        .recordReferralPayoutLedger({ payout: referralPayout, settlementMethod: "PAYSTACK_TRANSFER" })
+        .catch((err) => console.warn("[WEBHOOK LEDGER REFERRAL PAYOUT]", err?.message || err));
       try {
         const { dispatchNotification } = require("../../services/notification");
         const { NOTIFICATION_TYPES } = require("../../constants/notificationTypes");
@@ -171,20 +193,80 @@ async function handleRefundEvent(event) {
   }
 
   const venueRes = await EventCenterBooking.updateOne(query, { $set });
-  if (!venueRes?.matchedCount) {
+  if (venueRes?.matchedCount) {
+    if (event.event === "refund.processed") {
+      try {
+        const vb = await EventCenterBooking.findOne({ $or: filters }).select("_id paymentReference totalPrice.currency refund.amountMinor").lean();
+        const refundMinor = vb?.refund?.amountMinor ?? (Number.isFinite(event.amount) ? Math.round(event.amount * 100) : 0);
+        if (vb && refundMinor > 0) {
+          await require("../../services/management/financialLedger.service").recordClientRefundLedger({
+            sourceType: "EventCenterBooking",
+            sourceId: vb._id,
+            reference: vb.paymentReference || event.transactionReference || "",
+            amountMinor: refundMinor,
+            currency: vb.totalPrice?.currency || event.currency || "NGN",
+            settlementMethod: "PAYSTACK_REFUND",
+          });
+        }
+      } catch (err) {
+        console.warn("[WEBHOOK LEDGER VENUE REFUND]", err?.message || err);
+      }
+    }
+  } else {
     const updatedEventBooking = await EventBooking.findOneAndUpdate(
       query,
       { $set },
       { new: true },
     )
-      .select("refund.batchId")
+      .select("refund.batchId refund.amountMinor paymentReference currency")
       .lean();
+    if (event.event === "refund.processed" && updatedEventBooking?._id) {
+      const refundMinor = updatedEventBooking.refund?.amountMinor ?? (Number.isFinite(event.amount) ? Math.round(event.amount * 100) : 0);
+      if (refundMinor > 0) {
+        await require("../../services/management/financialLedger.service")
+          .recordClientRefundLedger({
+            sourceType: "EventBooking",
+            sourceId: updatedEventBooking._id,
+            reference: updatedEventBooking.paymentReference || event.transactionReference || "",
+            amountMinor: refundMinor,
+            currency: updatedEventBooking.currency || event.currency || "NGN",
+            settlementMethod: "PAYSTACK_REFUND",
+          })
+          .catch((err) => console.warn("[WEBHOOK LEDGER EVENT REFUND]", err?.message || err));
+      }
+    }
     if (updatedEventBooking?.refund?.batchId) {
       try {
         const { refreshBatchCounters } = require("../../services/eventEscrowRefund.service");
         await refreshBatchCounters(updatedEventBooking.refund.batchId);
       } catch (err) {
         console.warn("[WEBHOOK REFRESH BATCH COUNTERS]", err.message);
+      }
+    } else if (!updatedEventBooking) {
+      const RescheduleCheckout = require("../../models/client/venueRescheduleCheckout.schema");
+      const updatedReschedule = await RescheduleCheckout.findOneAndUpdate(
+        query,
+        { $set },
+        { new: true },
+      )
+        .select("_id paymentReference totalPrice.currency refund.amountMinor")
+        .lean();
+      if (event.event === "refund.processed" && updatedReschedule?._id) {
+        const refundMinor =
+          updatedReschedule.refund?.amountMinor ??
+          (Number.isFinite(event.amount) ? Math.round(event.amount * 100) : 0);
+        if (refundMinor > 0) {
+          await require("../../services/management/financialLedger.service")
+            .recordClientRefundLedger({
+              sourceType: "VenueRescheduleCheckout",
+              sourceId: updatedReschedule._id,
+              reference: updatedReschedule.paymentReference || event.transactionReference || "",
+              amountMinor: refundMinor,
+              currency: updatedReschedule.totalPrice?.currency || event.currency || "NGN",
+              settlementMethod: "PAYSTACK_REFUND",
+            })
+            .catch((err) => console.warn("[WEBHOOK LEDGER RESCHEDULE REFUND]", err?.message || err));
+        }
       }
     }
   }

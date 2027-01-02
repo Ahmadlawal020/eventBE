@@ -937,8 +937,55 @@ const syncUserEventCenters = async (userId, { throwOnError = false } = {}) => {
     const candidates = await EventCenter.find({ createdBy: userId, archivedAt: null, status: { $in: ["ACTION_REQUIRED", "LISTED"] } }).lean();
     for (const venue of candidates) {
       const ready = ownerMeetsPublishingRequirements(user, settings, venue);
+      const shouldRevokeVerification =
+        !user.isIdentityVerified && venue.munasabaVerification?.status === "VERIFIED";
       if (!ready && venue.status === "LISTED") {
-        await EventCenter.updateOne({ _id: venue._id, status: "LISTED", updatedAt: venue.updatedAt }, { $set: { status: "ACTION_REQUIRED" } });
+        const now = new Date();
+        const update = shouldRevokeVerification
+          ? {
+              $set: {
+                status: "ACTION_REQUIRED",
+                "munasabaVerification.status": "REVOKED",
+                "munasabaVerification.revokedAt": now,
+                "munasabaVerification.revocationReason":
+                  "Organiser KYC verification was revoked or rejected",
+              },
+              $push: {
+                "munasabaVerification.history": {
+                  action: "REVOKE",
+                  previousStatus: "VERIFIED",
+                  nextStatus: "REVOKED",
+                  reason: "Organiser KYC verification was revoked or rejected",
+                  actorModel: "Staff",
+                  createdAt: now,
+                },
+              },
+            }
+          : { $set: { status: "ACTION_REQUIRED" } };
+        await EventCenter.updateOne({ _id: venue._id, status: "LISTED", updatedAt: venue.updatedAt }, update);
+      } else if (shouldRevokeVerification) {
+        const now = new Date();
+        await EventCenter.updateOne(
+          { _id: venue._id, updatedAt: venue.updatedAt },
+          {
+            $set: {
+              "munasabaVerification.status": "REVOKED",
+              "munasabaVerification.revokedAt": now,
+              "munasabaVerification.revocationReason":
+                "Organiser KYC verification was revoked or rejected",
+            },
+            $push: {
+              "munasabaVerification.history": {
+                action: "REVOKE",
+                previousStatus: "VERIFIED",
+                nextStatus: "REVOKED",
+                reason: "Organiser KYC verification was revoked or rejected",
+                actorModel: "Staff",
+                createdAt: now,
+              },
+            },
+          },
+        );
       } else if (ready && venue.status === "ACTION_REQUIRED" && settings.publishing.autoPublishVerifiedOwners) {
         if (validateVenuePayload(venue, settings, { publishing: true, requireComplete: true }).length) continue;
         await EventCenter.updateOne({ _id: venue._id, status: "ACTION_REQUIRED", updatedAt: venue.updatedAt }, { $set: { status: "LISTED" } });

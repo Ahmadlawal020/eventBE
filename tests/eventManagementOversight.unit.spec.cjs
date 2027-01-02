@@ -44,7 +44,7 @@ test("management routes register event oversight endpoints (gate, alerts, refund
   const ticketsRouter = require("../routes/management/tickets.route");
   const ticketPaths = ticketsRouter.stack.filter((l) => l.route).map((l) => `${Object.keys(l.route.methods)[0].toUpperCase()} ${l.route.path}`);
   assert.ok(ticketPaths.includes("GET /gate-overview"));
-  assert.ok(ticketPaths.includes("POST /manual-checkin"));
+  assert.ok(!ticketPaths.includes("POST /manual-checkin"), "Management must not expose manual ticket check-in");
 
   const refundsRouter = require("../routes/management/refunds.route");
   const refundPaths = refundsRouter.stack.filter((l) => l.route).map((l) => `${Object.keys(l.route.methods)[0].toUpperCase()} ${l.route.path}`);

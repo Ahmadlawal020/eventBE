@@ -6,6 +6,15 @@ const EventRefundBatch = require("../models/client/eventRefundBatch.schema");
 const UserEventTicket = require("../models/client/userEventTicket.schema");
 const User = require("../models/client/user.schema");
 const { getPaymentGateway } = require("./payment");
+const {
+  isBelowProviderRefundMinimum,
+  minProviderRefundMinor,
+  extractProviderErrorMessage,
+} = require("./payment/refundLimits");
+const {
+  readFinanceSettings,
+  shouldAutoApproveEscrowRefund,
+} = require("./financeSettings.service");
 
 const CANCELLED_EVENT_FREEZE_REASON =
   "Event cancelled after ticket check-in; management review required before releasing retained escrow.";
@@ -172,9 +181,10 @@ async function stageEscrowEventRefunds({ event, bookings, tickets = [], session 
     let transferredEntries = [];
     let originalChannelRefundMinor = 0;
     let transferredRefundMinor = 0;
+    let shareByTicketId = null;
 
     if (hasTicketRecords) {
-      const shareByTicketId = allocateBookingTicketNetShares(
+      shareByTicketId = allocateBookingTicketNetShares(
         booking,
         bookingTickets,
       );
@@ -205,7 +215,17 @@ async function stageEscrowEventRefunds({ event, bookings, tickets = [], session 
 
     const totalRefundForBooking =
       originalChannelRefundMinor + transferredRefundMinor;
-    const retainedNetMinor = Math.max(0, bookingNetMinor - totalRefundForBooking);
+    const redeemedTickets = hasTicketRecords
+      ? bookingTickets.filter(
+          (t) => t.status === "REDEEMED" || Boolean(t.checkIn?.isCheckedIn),
+        )
+      : [];
+    const retainedNetMinor = hasTicketRecords
+      ? redeemedTickets.reduce(
+          (sum, t) => sum + (shareByTicketId.get(String(t._id)) || 0),
+          0,
+        )
+      : Math.max(0, bookingNetMinor - totalRefundForBooking);
     if (retainedNetMinor > 0) {
       const retainedFeeMinor =
         retainedNetMinor === bookingNetMinor
@@ -363,6 +383,7 @@ async function stageEscrowEventRefunds({ event, bookings, tickets = [], session 
     }
   }
 
+  const financeSettings = await readFinanceSettings();
   const batches = [];
   for (const group of batchGroups.values()) {
     const existingBatchQuery = EventRefundBatch.findOne({
@@ -374,14 +395,24 @@ async function stageEscrowEventRefunds({ event, bookings, tickets = [], session 
       ? await existingBatchQuery.session(session)
       : await existingBatchQuery;
 
+    let batchAlreadyApproved = false;
     if (!batch) {
+      const shouldAutoApprove = shouldAutoApproveEscrowRefund(
+        financeSettings,
+        "event",
+        group.totalRefundMinor,
+      );
       const [created] = await EventRefundBatch.create(
         [
           {
             eventId: event._id,
             occurrence,
             organiser: event.createdBy,
-            status: group.bookings.length > 0 ? "PENDING_APPROVAL" : "PROCESSING",
+            status:
+              group.bookings.length > 0 && !shouldAutoApprove
+                ? "PENDING_APPROVAL"
+                : "PROCESSING",
+            ...(shouldAutoApprove ? { triggeredAt: now } : {}),
             currency: group.currency,
             totalBookings: group.bookings.length,
             totalTickets: group.totalTickets,
@@ -393,7 +424,13 @@ async function stageEscrowEventRefunds({ event, bookings, tickets = [], session 
         session ? { session } : {},
       );
       batch = created;
+      batchAlreadyApproved = shouldAutoApprove;
     } else {
+      batchAlreadyApproved = batch.status !== "PENDING_APPROVAL";
+      if (batchAlreadyApproved && (group.bookings.length > 0 || group.transferredTickets.length > 0)) {
+        batch.status = "PROCESSING";
+        batch.completedAt = undefined;
+      }
       batch.totalBookings = (batch.totalBookings || 0) + group.bookings.length;
       batch.totalTickets = (batch.totalTickets || 0) + group.totalTickets;
       batch.totalRefundMinor =
@@ -449,7 +486,7 @@ async function stageEscrowEventRefunds({ event, bookings, tickets = [], session 
       booking.status = "CANCELLED";
       booking.paymentResolutionRequired = true;
       booking.refund = {
-        state: "PENDING_APPROVAL",
+        state: batchAlreadyApproved ? "QUEUED" : "PENDING_APPROVAL",
         requestedAt: now,
         amountMinor: refundMinor,
         attempts: 0,
@@ -588,29 +625,36 @@ async function processEventEscrowRefund(bookingId) {
   try {
     let response;
     if (state === "QUEUED") {
-      const claimed = await EventBooking.updateOne(
-        {
-          ...filter,
-          "refund.state": "QUEUED",
-          "refund.leaseUntil": { $gt: new Date() },
-        },
-        {
-          $set: { "refund.state": "SUBMITTING" },
-          $inc: { "refund.attempts": 1 },
-        },
-      );
-      if (!claimed.modifiedCount) return;
-      state = "SUBMITTING";
-      const totalMinor = Math.round(Number(booking.totalAmount || 0));
-      const refundOpts = {
-        currency: booking.currency || "NGN",
-        customerNote: "Event cancelled refund",
-        merchantNote: booking.refund.batchId ? `Batch ${booking.refund.batchId}` : "Escrow cancellation refund",
-      };
-      if (booking.refund.amountMinor > 0 && booking.refund.amountMinor < totalMinor) {
-        refundOpts.amountMinor = booking.refund.amountMinor;
+      await readFinanceSettings();
+      const currency = booking.currency || "NGN";
+      if (isBelowProviderRefundMinimum(booking.refund.amountMinor, currency, "event")) {
+        state = "NEEDS_ATTENTION";
+        lastError = `Refund amount (${currency} ${(booking.refund.amountMinor / 100).toFixed(2)}) is below Paystack's minimum accepted amount (${currency} ${(minProviderRefundMinor(currency, "event") / 100).toFixed(2)}). Settle via manual bank transfer.`;
+      } else {
+        const claimed = await EventBooking.updateOne(
+          {
+            ...filter,
+            "refund.state": "QUEUED",
+            "refund.leaseUntil": { $gt: new Date() },
+          },
+          {
+            $set: { "refund.state": "SUBMITTING" },
+            $inc: { "refund.attempts": 1 },
+          },
+        );
+        if (!claimed.modifiedCount) return;
+        state = "SUBMITTING";
+        const totalMinor = Math.round(Number(booking.totalAmount || 0));
+        const refundOpts = {
+          currency,
+          customerNote: "Event cancelled refund",
+          merchantNote: booking.refund.batchId ? `Batch ${booking.refund.batchId}` : "Escrow cancellation refund",
+        };
+        if (booking.refund.amountMinor > 0 && booking.refund.amountMinor < totalMinor) {
+          refundOpts.amountMinor = booking.refund.amountMinor;
+        }
+        response = await gateway.refundPayment(booking.paymentReference, refundOpts);
       }
-      response = await gateway.refundPayment(booking.paymentReference, refundOpts);
     } else if (providerId) {
       response = await gateway.verifyRefund(providerId);
     } else {
@@ -619,16 +663,17 @@ async function processEventEscrowRefund(bookingId) {
       if (refunds.length === 1) response = refunds[0];
     }
 
-    if (response?.id) providerId = String(response.id);
-    state = refundOutcome(response, booking);
-    if (state === "NEEDS_ATTENTION") {
-      lastError =
-        "Refund outcome needs provider reconciliation. No additional refund was submitted.";
+    if (state !== "NEEDS_ATTENTION" || !lastError) {
+      if (response?.id) providerId = String(response.id);
+      state = refundOutcome(response, booking);
+      if (state === "NEEDS_ATTENTION") {
+        lastError =
+          booking.refund.lastError ||
+          "Refund outcome needs provider reconciliation. No additional refund was submitted.";
+      }
     }
   } catch (error) {
-    lastError =
-      "Provider reconciliation unavailable: " +
-      (error.response?.status || error.code || "network error");
+    lastError = extractProviderErrorMessage(error);
     state = state === "QUEUED" ? "QUEUED" : "NEEDS_ATTENTION";
   }
 

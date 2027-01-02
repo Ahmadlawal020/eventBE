@@ -34,7 +34,7 @@ async function respond(bookingId, res) {
     return data;
   };
   const result = async payment => res.json({ success: true, data: { booking: publicBooking(), pricing: booking.checkoutPricing,
-    ...(payment ? { payment } : { tickets: await Tickets.find({ bookingId }).lean() }) } });
+    ...(payment ? { payment } : { tickets: await Tickets.find({ bookingId, owner: booking.buyer }).lean() }) } });
   if (booking.paymentStatus === "COMPLETED") return result();
   if (booking.checkoutUrl && booking.checkoutAccessCode)
     return result({ reference: booking.paymentReference, access_code: booking.checkoutAccessCode, authorization_url: booking.checkoutUrl });
@@ -50,17 +50,39 @@ async function respond(bookingId, res) {
     if (booking.status !== "ACTIVE" || booking.paymentResolutionRequired) throw fail("This checkout is closed. Check payment status.", 409, { terminal: true, paymentReference: booking.paymentReference });
     if (booking.paymentStatus === "COMPLETED") return result();
     if (booking.checkoutUrl && booking.checkoutAccessCode) return result({ reference: booking.paymentReference, access_code: booking.checkoutAccessCode, authorization_url: booking.checkoutUrl });
+    const financeSettingsService = require("./financeSettings.service");
+    const { paystack: paystackSettings } =
+      typeof financeSettingsService.readFinanceSettings === "function"
+        ? await financeSettingsService.readFinanceSettings()
+        : { paystack: null };
+    if (paystackSettings?.checkout?.onlineCheckoutEnabled === false) {
+      throw fail(
+        "Online card and bank payments are temporarily paused. Please try again shortly.",
+        503,
+        { paymentReference: booking.paymentReference },
+      );
+    }
     const gateway = require("./payment").getPaymentGateway();
     const isSplit = Boolean(booking.checkoutSubaccount) && booking.settlementModel !== "ESCROW";
     const resolvedSettlementModel = booking.settlementModel || (isSplit ? "SPLIT" : "ESCROW");
+    const channels = paystackSettings?.checkout?.restrictChannels
+      ? paystackSettings.checkout.enabledChannels
+      : undefined;
+    const splitFeeBearer =
+      paystackSettings?.transfersAndWebhooks?.splitFeeBearer || "subaccount";
+    const splitChargeMinor =
+      splitFeeBearer === "account"
+        ? Math.round(Number(booking.platformFeeAmount || 0) + Number(booking.buyerGatewayFeeAmount || 0))
+        : booking.platformFeeAmount;
     const payment = await gateway.initializePayment({
       email: booking.payerEmail || booking.guestDetails?.email,
       amount: booking.totalAmount / 100,
       currency: booking.currency,
       reference: booking.paymentReference,
       subaccount: isSplit ? booking.checkoutSubaccount : undefined,
-      transactionCharge: isSplit ? booking.platformFeeAmount : undefined,
-      bearer: isSplit ? "subaccount" : undefined,
+      transactionCharge: isSplit ? splitChargeMinor : undefined,
+      bearer: isSplit ? splitFeeBearer : undefined,
+      channels,
       metadata: {
         type: "EVENT_TICKET",
         eventId: String(booking.eventId),

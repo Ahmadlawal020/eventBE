@@ -65,15 +65,36 @@ async function resumeVenueCheckout(id, gateway, Booking = require("../models/cli
     }
     // Older attempts lack an immutable split destination and cannot safely be initialized again.
     if (!booking.checkoutSnapshotVersion) return response(booking, true);
+    const financeSettingsService = require("./financeSettings.service");
+    const { paystack: paystackSettings } =
+      typeof financeSettingsService.readFinanceSettings === "function"
+        ? await financeSettingsService.readFinanceSettings()
+        : { paystack: null };
+    if (paystackSettings?.checkout?.onlineCheckoutEnabled === false) {
+      throw fail(
+        503,
+        "Online card and bank payments are temporarily paused. Please try again shortly.",
+      );
+    }
     await Booking.updateOne({ _id: id, checkoutToken: token }, { $set: { checkoutAttemptedAt: new Date() } });
     const primaryVenueName = booking.venueSnapshot?.venueName || booking.eventCenter?.venueName || "";
     const isSplit = Boolean(booking.checkoutSubaccount) && booking.bookingMode !== "REVIEW" && booking.settlementModel !== "ESCROW";
     const resolvedSettlementModel = booking.settlementModel || (isSplit ? "SPLIT" : "ESCROW");
+    const channels = paystackSettings?.checkout?.restrictChannels
+      ? paystackSettings.checkout.enabledChannels
+      : undefined;
+    const splitFeeBearer =
+      paystackSettings?.transfersAndWebhooks?.splitFeeBearer || "subaccount";
+    const splitChargeMajor =
+      splitFeeBearer === "account"
+        ? Number(booking.platformFeeAmount || 0) + Number(booking.buyerGatewayFeeAmount || 0)
+        : Number(booking.platformFeeAmount || 0);
     const payment = await gateway.initializePayment({ email: booking.payerEmail || booking.guestDetails?.email, amount: booking.totalPrice.amount,
       currency: booking.totalPrice.currency, reference: booking.paymentReference,
       subaccount: isSplit ? booking.checkoutSubaccount : undefined,
-      transactionCharge: isSplit ? Math.round(booking.platformFeeAmount * 100) : undefined,
-      bearer: isSplit ? "subaccount" : undefined,
+      transactionCharge: isSplit ? Math.round(splitChargeMajor * 100) : undefined,
+      bearer: isSplit ? splitFeeBearer : undefined,
+      channels,
       metadata: { type: "EVENT_CENTER", eventCenterId: String(booking.eventCenter), organiserId: String(booking.organiser),
         buyerId: String(booking.buyer), bookingMode: booking.bookingMode,
         saleChannel: booking.saleChannel || "ONLINE",

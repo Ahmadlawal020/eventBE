@@ -7,10 +7,14 @@ const EventRefund = require("../../models/client/eventRefund.schema");
 const VenueRescheduleCheckout = require("../../models/client/venueRescheduleCheckout.schema");
 const mongoose = require("mongoose");
 const Staff = require("../../models/management/staff.schema");
+const VenuePayout = require("../../models/client/venuePayout.schema");
 const { recordAdminAction } = require("../../services/management/adminAudit.service");
+const { evaluatePaystackRefundEligibility } = require("../../services/payment/refundLimits");
+const { readFinanceSettings } = require("../../services/financeSettings.service");
+const { resolveBookingSettlementModel } = require("../../services/settlementRouting.service");
 const getRefunds = async (req, res) => {
   try {
-    const { search, type = "all", page = 1, limit = 20, support } = req.query;
+    const { search, type = "all", page = 1, limit = 20, support, eventId, status } = req.query;
     if (
       !["all", "event", "event-center", "direct"].includes(type) ||
       (search !== undefined && typeof search !== "string")
@@ -26,6 +30,21 @@ const getRefunds = async (req, res) => {
     );
     if (type === "direct") {
       const directQuery = support === "open" ? { "supportRequest.status": "OPEN" } : {};
+      if (eventId && mongoose.isValidObjectId(eventId)) {
+        directQuery.eventId = eventId;
+      }
+      const allowedDirectStatuses = new Set([
+        "AWAITING_BUYER_DETAILS",
+        "DUE_FROM_ORGANISER",
+        "MARKED_PAID",
+        "CONFIRMED_BY_BUYER",
+        "OVERDUE",
+        "DISPUTED",
+      ]);
+      const normalizedStatus = typeof status === "string" ? status.toUpperCase() : "";
+      if (allowedDirectStatuses.has(normalizedStatus)) {
+        directQuery.status = normalizedStatus;
+      }
       if (search) {
         const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
         directQuery.$or = [
@@ -179,14 +198,17 @@ const getRefundDetail = async (req, res) => {
     }
 
     refund = await EventCenterBooking.findById(id)
-      .populate("buyer", "firstName surname email phoneNumber profilePicture")
+      .populate("buyer", "firstName surname email phoneNumber profilePicture bankDetails")
       .populate("organiser", "firstName surname email")
+      .populate("cancellation.actor", "firstName surname email")
+      .populate("paymentResolution.owner", "firstName surname email")
+      .populate("refund.approvedBy", "firstName surname email")
       .populate({
         path: "eventCenter",
         select: "venueName status images location createdBy",
         populate: { path: "createdBy", select: "firstName surname email" },
       })
-      .select("-qrPayload")
+      .select("-qrPayload +checkoutSubaccount")
       .lean();
 
     if (
@@ -195,13 +217,48 @@ const getRefundDetail = async (req, res) => {
         refund.refund?.state ||
         refund.paymentResolutionRequired)
     ) {
+      const { checkoutSubaccount, ...safeRefund } = refund;
+      const currency = safeRefund.totalPrice?.currency || "NGN";
+      const totalPaidMinor = Math.round(Number(safeRefund.totalPrice?.amount || 0) * 100);
+      const subtotalMinor = Math.round(Number(safeRefund.subtotalPrice?.amount || 0) * 100);
+      const refundAmountMinor =
+        safeRefund.refund?.amountMinor !== undefined && safeRefund.refund?.amountMinor !== null
+          ? Number(safeRefund.refund.amountMinor)
+          : totalPaidMinor;
+      const settlementModel = resolveBookingSettlementModel(refund);
+      const [payout] = await Promise.all([
+        VenuePayout.findOne({ booking: safeRefund._id })
+          .select("_id reference status amountMinor")
+          .lean(),
+        readFinanceSettings(),
+      ]);
+      const refundBankDetails = safeRefund.paymentResolution?.refundBankDetails?.accountNumber
+        ? safeRefund.paymentResolution.refundBankDetails
+        : safeRefund.buyer?.bankDetails?.accountNumber
+          ? safeRefund.buyer.bankDetails
+          : null;
       return res.status(200).json({
         success: true,
         data: {
           refund: {
-            ...refund,
+            ...safeRefund,
             bookingType: "event-center",
-            hasPlatformReceipt: Boolean(refund.paymentResolution?.receipt?.uploadedAt),
+            settlementModel,
+            hasPlatformReceipt: Boolean(safeRefund.paymentResolution?.receipt?.uploadedAt),
+            refundBankDetails,
+            relatedPayout: payout || null,
+            paystackEligibility: evaluatePaystackRefundEligibility({
+              amountMinor: refundAmountMinor,
+              currency,
+              subtotalMinor,
+              totalPaidMinor,
+              settlementModel,
+              checkoutSubaccount,
+              refundMode: safeRefund.cancellation?.refundMode,
+              refundState: safeRefund.refund?.state,
+              providerId: safeRefund.refund?.providerId,
+              domain: "eventCenter",
+            }),
           },
         },
       });
@@ -281,7 +338,7 @@ const getRefundReceipt = async (req, res) => {
       [VenueRescheduleCheckout, "VenueRescheduleCheckout"],
     ]) {
       const doc = await Model.findById(req.params.id)
-        .select("+paymentResolution.receipt.publicId paymentResolution")
+        .select("+paymentResolution.receipt.publicId")
         .lean();
       if (doc) {
         if (!doc.paymentResolution?.receipt?.publicId) {

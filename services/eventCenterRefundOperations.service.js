@@ -5,6 +5,7 @@ const Health = require("../models/client/eventCenterRefundWorkerHealth.schema");
 const { processRefundNotices } = require("./eventCenterRefundNotifications.service");
 const { cleanupRefundUploads } = require("./eventCenterRefundUploadCleanup.service");
 const { markOverdueEventCenterRefunds } = require("../jobs/eventCenterRefundOverdue.job");
+const { readFinanceSettings } = require("./financeSettings.service");
 const bounded = (value, fallback, max) => {
   const n = Number(value);
   return Number.isInteger(n) && n > 0 ? Math.min(n, max) : fallback;
@@ -84,6 +85,13 @@ async function getRefundOperations() {
       Health.find().select("-lockToken").lean(),
       Refund.countDocuments({ ticketId: null }),
     ]);
+  const financeSettings = await readFinanceSettings();
+  const staleMinutes =
+    financeSettings?.eventCenterRefunds?.operations?.noticeStaleAlertMinutes ||
+    15;
+  const backlogThreshold =
+    financeSettings?.eventCenterRefunds?.operations
+      ?.overdueBacklogAlertThreshold || 500;
   const oldestPendingSeconds = oldest
     ? Math.max(0, Math.floor((now - oldest.createdAt) / 1000))
     : 0;
@@ -93,9 +101,10 @@ async function getRefundOperations() {
     alerts.push(
       `${failed} notices require manual retry or recipient correction`,
     );
-  if (oldestPendingSeconds > 900)
-    alerts.push("Oldest pending notice exceeds 15 minutes");
-  if (overdue > 500) alerts.push("Overdue processing backlog exceeds 500");
+  if (oldestPendingSeconds > staleMinutes * 60)
+    alerts.push(`Oldest pending notice exceeds ${staleMinutes} minutes`);
+  if (overdue > backlogThreshold)
+    alerts.push(`Overdue processing backlog exceeds ${backlogThreshold}`);
   for (const name of ["notifications", "overdue", "upload-cleanup", "manual-upload-cleanup"]) {
     const worker = workers.find((item) => item.name === name);
     if (!worker?.completedAt || now - worker.completedAt > 300000)

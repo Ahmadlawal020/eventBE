@@ -23,13 +23,16 @@ const resolvePolicy = (policies, userId, at = new Date()) => {
     .sort((a,b) => a.rule.priority - b.rule.priority || new Date(a.rule.effectiveAt) - new Date(b.rule.effectiveAt) || a.key.localeCompare(b.key));
   const individual = available.find(p => p.scope === "USER" && String(p.targetUser) === String(userId));
   const matched = [global, ...groups, ...(individual ? [individual] : [])];
-  const result = { policyVersions: [], status: "ACTIVE", startedAt: null };
+  const result = { policyVersions: [], status: "ACTIVE", startedAt: null, minPayoutMinor: 500000 };
   for (const policy of matched) {
     const r = policy.rule;
     result.policyVersions.push({ key: policy.key, version: r.version });
     if (r.commissionPercentage !== null && r.commissionPercentage !== undefined) result.commissionPercentage = r.commissionPercentage;
     if (r.duration) result.duration = r.duration;
     if (r.entryWindow && policy.scope === "GLOBAL") result.entryWindow = r.entryWindow;
+    if (policy.scope === "GLOBAL" && typeof r.minPayoutMinor === "number" && Number.isFinite(r.minPayoutMinor)) {
+      result.minPayoutMinor = r.minPayoutMinor;
+    }
     if (r.status !== "INHERIT") result.status = r.status;
     if (r.startedAt && (!result.startedAt || new Date(r.startedAt) > new Date(result.startedAt))) result.startedAt = r.startedAt;
   }

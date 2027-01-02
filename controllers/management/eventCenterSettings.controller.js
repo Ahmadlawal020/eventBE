@@ -12,6 +12,7 @@ const SECTION_FIELDS = {
   publishing: [
     "autoPublishVerifiedOwners",
     "requireIdentityVerification",
+    "requirePayoutAccount",
     "minimumImages",
     "minimumSafetyItems",
   ],
@@ -75,6 +76,40 @@ const updateAdminEventCenterSettings = async (req, res) => {
     const previousValue = serialise(settings);
     let changed = false;
 
+    if (req.body.escrow?.releaseAfterCheckInHours !== undefined) {
+      const raw = req.body.escrow.releaseAfterCheckInHours;
+      const parsed =
+        typeof raw === "boolean" ||
+        raw === null ||
+        (typeof raw === "string" && raw.trim() === "")
+          ? NaN
+          : Number(raw);
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 168) {
+        return res.status(400).json({
+          success: false,
+          message: "Post-check-in release delay must be between 0 and 168 hours.",
+        });
+      }
+      req.body.escrow.releaseAfterCheckInHours = parsed;
+    }
+
+    if (req.body.escrow?.noShowFallbackHours !== undefined) {
+      const raw = req.body.escrow.noShowFallbackHours;
+      const parsed =
+        typeof raw === "boolean" ||
+        raw === null ||
+        (typeof raw === "string" && raw.trim() === "")
+          ? NaN
+          : Number(raw);
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 336) {
+        return res.status(400).json({
+          success: false,
+          message: "No-show fallback release delay must be between 0 and 336 hours.",
+        });
+      }
+      req.body.escrow.noShowFallbackHours = parsed;
+    }
+
     for (const [section, fields] of Object.entries(SECTION_FIELDS)) {
       if (!req.body[section]) continue;
       const current =
@@ -133,6 +168,24 @@ const updateAdminEventCenterSettings = async (req, res) => {
 
     await settings.save();
     const newValue = serialise(settings);
+    const escrowChanged =
+      previousValue.escrow?.releaseAfterCheckInHours !==
+        newValue.escrow?.releaseAfterCheckInHours ||
+      previousValue.escrow?.noShowFallbackHours !==
+        newValue.escrow?.noShowFallbackHours;
+
+    let escrowSync = null;
+    if (escrowChanged) {
+      try {
+        const {
+          syncHoldingVenuePayouts,
+        } = require("../../services/venuePayout.service");
+        escrowSync = await syncHoldingVenuePayouts();
+      } catch (syncError) {
+        console.error("[ADMIN UPDATE EVENT CENTER SETTINGS SYNC]", syncError);
+      }
+    }
+
     await recordAdminAction({
       req,
       action: "EVENT_CENTER_SETTINGS_UPDATED",
@@ -145,6 +198,7 @@ const updateAdminEventCenterSettings = async (req, res) => {
       success: true,
       message: "Event center settings updated",
       data: newValue,
+      ...(escrowSync ? { escrowSync } : {}),
     });
   } catch (error) {
     console.error("[ADMIN UPDATE EVENT CENTER SETTINGS]", error);

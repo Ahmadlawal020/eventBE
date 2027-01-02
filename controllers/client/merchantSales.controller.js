@@ -356,7 +356,7 @@ const createMerchantEventSale = async (req, res) => {
           message: `Ticket "${ticketType.name}" is not on sale yet.`,
         });
       }
-      if (ticketType.salesEndAt && now > new Date(ticketType.salesEndAt)) {
+      if (ticketType.salesEndAt && now >= new Date(ticketType.salesEndAt)) {
         return res.status(400).json({
           success: false,
           message: `Ticket sales for "${ticketType.name}" have ended.`,
@@ -425,6 +425,7 @@ const createMerchantEventSale = async (req, res) => {
     const bookingPricing = {
       subtotalAmount: pricing.subtotalAmount,
       platformFeeAmount: pricing.platformFeeAmount,
+      buyerGatewayFeeAmount: pricing.gatewayFeeAmount || 0,
       buyerFeeAmount: pricing.buyerFeeAmount,
       organiserFeeAmount: pricing.organiserFeeAmount,
       organiserPayoutAmount: pricing.organiserPayoutAmount,
@@ -875,6 +876,7 @@ const createMerchantVenueSale = async (req, res) => {
         totalPrice: { amount: pricing.totalAmount, currency: quote.currency },
         subtotalPrice: { amount: pricing.subtotalAmount, currency: quote.currency },
         platformFeeAmount: pricing.platformFeeAmount,
+        buyerGatewayFeeAmount: pricing.gatewayFeeAmount || 0,
         buyerFeeAmount: pricing.buyerFeeAmount,
         organiserFeeAmount: pricing.organiserFeeAmount,
         organiserPayoutAmount: pricing.organiserPayoutAmount,

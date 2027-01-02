@@ -36,6 +36,7 @@ const SECTION_FIELDS = {
     "maxTicketTiers",
     "maxTicketsPerOrder",
     "salesCutoffMinutes",
+    "reservationExpiryMinutes",
   ],
   pricing: [
     "feeCollectionMode",
@@ -59,6 +60,18 @@ const serialise = (settings) => {
   delete value.__v;
   delete value.key;
   if (value.general) delete value.general.draftsEnabled;
+  if (value.ticketing) {
+    value.ticketing.reservationExpiryMinutes = Number.isInteger(
+      Number(value.ticketing.reservationExpiryMinutes),
+    )
+      ? Math.min(120, Math.max(10, Number(value.ticketing.reservationExpiryMinutes)))
+      : 30;
+  }
+  value.escrow = {
+    releaseDelayHours: Number.isFinite(Number(value.escrow?.releaseDelayHours))
+      ? Number(value.escrow.releaseDelayHours)
+      : 24,
+  };
   return value;
 };
 
@@ -87,6 +100,45 @@ const updateAdminEventSettings = async (req, res) => {
     const settings = await getEventSettings();
     const previousValue = serialise(settings);
     let changed = false;
+
+    if (req.body.ticketing?.reservationExpiryMinutes !== undefined) {
+      const rawExpiry = req.body.ticketing.reservationExpiryMinutes;
+      const parsedExpiry =
+        typeof rawExpiry === "boolean" ||
+        rawExpiry === null ||
+        (typeof rawExpiry === "string" && rawExpiry.trim() === "")
+          ? NaN
+          : Number(rawExpiry);
+      if (
+        !Number.isInteger(parsedExpiry) ||
+        parsedExpiry < 10 ||
+        parsedExpiry > 120
+      ) {
+        return res.status(400).json({
+          success: false,
+          message:
+            "Checkout reservation expiry must be a whole number between 10 and 120 minutes.",
+        });
+      }
+      req.body.ticketing.reservationExpiryMinutes = parsedExpiry;
+    }
+
+    if (req.body.escrow?.releaseDelayHours !== undefined) {
+      const rawDelay = req.body.escrow.releaseDelayHours;
+      const parsedDelay =
+        typeof rawDelay === "boolean" ||
+        rawDelay === null ||
+        (typeof rawDelay === "string" && rawDelay.trim() === "")
+          ? NaN
+          : Number(rawDelay);
+      if (!Number.isFinite(parsedDelay) || parsedDelay < 0 || parsedDelay > 336) {
+        return res.status(400).json({
+          success: false,
+          message: "Escrow release delay must be between 0 and 336 hours.",
+        });
+      }
+      req.body.escrow.releaseDelayHours = parsedDelay;
+    }
 
     for (const [section, fields] of Object.entries(SECTION_FIELDS)) {
       if (!req.body[section]) continue;
@@ -129,6 +181,21 @@ const updateAdminEventSettings = async (req, res) => {
 
     await settings.save();
     const newValue = serialise(settings);
+    const escrowDelayChanged =
+      previousValue.escrow?.releaseDelayHours !==
+      newValue.escrow?.releaseDelayHours;
+
+    let escrowSync = null;
+    if (escrowDelayChanged) {
+      try {
+        const payoutService = require("../../services/eventPayout.service");
+        if (typeof payoutService?.syncHoldingEventPayouts === "function") {
+          escrowSync = await payoutService.syncHoldingEventPayouts();
+        }
+      } catch (syncError) {
+        console.error("[ADMIN EVENT SETTINGS ESCROW SYNC]", syncError);
+      }
+    }
 
     await recordAdminAction({
       req,
@@ -143,6 +210,7 @@ const updateAdminEventSettings = async (req, res) => {
       success: true,
       message: "Event settings updated",
       data: newValue,
+      ...(escrowSync ? { escrowSync } : {}),
     });
   } catch (error) {
     console.error("[ADMIN UPDATE EVENT SETTINGS]", error);

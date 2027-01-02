@@ -89,7 +89,7 @@ const getTicketDetails = async (req, res) => {
       .populate("ticketTypeId")
       .populate(
         "bookingId",
-        "_id buyer settlementModel currency subtotalAmount totalAmount platformFeeAmount organiserPayoutAmount items paymentStatus refund",
+        "_id buyer recipientUser guestDetails settlementModel currency subtotalAmount totalAmount platformFeeAmount organiserPayoutAmount items paymentStatus refund",
       );
 
     if (!ticket) {
@@ -101,6 +101,24 @@ const getTicketDetails = async (req, res) => {
       rawObj.bookingId && typeof rawObj.bookingId === "object"
         ? rawObj.bookingId
         : null;
+    const isOriginalOrderParty =
+      !populatedBooking ||
+      String(populatedBooking.buyer) === String(userId) ||
+      (rawObj.saleChannel === "MERCHANT" &&
+        String(populatedBooking.recipientUser || "") === String(userId));
+    if (!isOriginalOrderParty && rawObj.guestDetails) {
+      const hasTransferHistory =
+        Array.isArray(rawObj.transferHistory) &&
+        rawObj.transferHistory.length > 0;
+      const bookingGuest = populatedBooking.guestDetails || {};
+      const matchesBookingGuest =
+        (bookingGuest.email && rawObj.guestDetails.email === bookingGuest.email) ||
+        (bookingGuest.phoneNumber &&
+          rawObj.guestDetails.phoneNumber === bookingGuest.phoneNumber);
+      if (!hasTransferHistory || matchesBookingGuest) {
+        delete rawObj.guestDetails;
+      }
+    }
     const escrowRefund = rawObj.escrowRefund
       ? {
           ...rawObj.escrowRefund,
@@ -120,19 +138,20 @@ const getTicketDetails = async (req, res) => {
         ...rawObj,
         bookingId: populatedBooking?._id || rawObj.bookingId,
         escrowRefund,
-        bookingSummary: populatedBooking
-          ? {
-              _id: populatedBooking._id,
-              buyer: populatedBooking.buyer,
-              settlementModel: populatedBooking.settlementModel,
-              currency: populatedBooking.currency,
-              totalAmount: populatedBooking.totalAmount,
-              platformFeeAmount: populatedBooking.platformFeeAmount,
-              organiserPayoutAmount: populatedBooking.organiserPayoutAmount,
-              paymentStatus: populatedBooking.paymentStatus,
-              refund: populatedBooking.refund,
-            }
-          : null,
+        bookingSummary:
+          isOriginalOrderParty && populatedBooking
+            ? {
+                _id: populatedBooking._id,
+                buyer: populatedBooking.buyer,
+                settlementModel: populatedBooking.settlementModel,
+                currency: populatedBooking.currency,
+                totalAmount: populatedBooking.totalAmount,
+                platformFeeAmount: populatedBooking.platformFeeAmount,
+                organiserPayoutAmount: populatedBooking.organiserPayoutAmount,
+                paymentStatus: populatedBooking.paymentStatus,
+                refund: populatedBooking.refund,
+              }
+            : null,
       },
     });
   } catch (error) {
@@ -448,6 +467,8 @@ const validateTicket = async (req, res) => {
     console.error("[VALIDATE TICKET ERROR]", error);
     res.status(error.statusCode || 500).json({
       success: false,
+      ...(error.code ? { code: error.code } : {}),
+      ...(error.startsAt ? { startsAt: error.startsAt } : {}),
       message: error.statusCode ? error.message : "Server error during ticket validation.",
     });
   }
@@ -923,7 +944,7 @@ const getTransferredEscrowRefundReceipt = async (req, res) => {
       return res.status(400).json({ success: false, message: "Invalid ticket ID." });
     }
     const ticket = await UserEventTicket.findOne({ _id: id, owner: req.user.id })
-      .select("+escrowRefund.receipt.publicId ticketNumber escrowRefund")
+      .select("+escrowRefund.receipt.publicId")
       .lean();
     if (!ticket) {
       return res.status(404).json({ success: false, message: "Ticket not found." });

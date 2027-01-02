@@ -7,6 +7,12 @@ const Refund = require("../../models/client/eventRefund.schema");
 const VenueRefund = require("../../models/client/eventCenterRefund.schema");
 const { queueNotices } = require("../../services/refundNotifications.service");
 const { queueNotices: queueVenueNotices } = require("../../services/eventCenterRefundNotifications.service");
+const { evaluatePaystackRefundEligibility } = require("../../services/payment/refundLimits");
+const {
+  readFinanceSettings,
+  isAutoProviderSettlementEnabled,
+} = require("../../services/financeSettings.service");
+const { resolveBookingSettlementModel } = require("../../services/settlementRouting.service");
 const {
   uploadManagementReceipt,
   getSignedReceiptUrl,
@@ -57,7 +63,7 @@ async function list(req, res) {
       $or: [
         { paymentResolutionRequired: true },
         { paymentStatus: "FAILED_REFUND" },
-        { "refund.state": { $in: ["QUEUED", "PENDING", "NEEDS_ATTENTION"] } },
+        { "refund.state": { $in: ["PENDING_APPROVAL", "QUEUED", "PENDING", "NEEDS_ATTENTION"] } },
       ],
     };
     const [
@@ -79,6 +85,7 @@ async function list(req, res) {
         .populate("paymentResolution.owner", "firstName surname email")
         .lean(),
       VenueBooking.find(venueFilter)
+        .select("+checkoutSubaccount -qrPayload")
         .sort({ createdAt: 1, _id: 1 })
         .limit(200)
         .populate("buyer", "firstName surname email phoneNumber bankDetails")
@@ -86,6 +93,7 @@ async function list(req, res) {
         .populate("paymentResolution.owner", "firstName surname email")
         .lean(),
       RescheduleCheckout.find(venueFilter)
+        .select("+checkoutSubaccount")
         .sort({ createdAt: 1, _id: 1 })
         .limit(200)
         .populate("buyer", "firstName surname email phoneNumber bankDetails")
@@ -99,24 +107,70 @@ async function list(req, res) {
       Booking.findOne(eventFilter).sort({ createdAt: 1 }).select("createdAt").lean(),
       VenueBooking.findOne(venueFilter).sort({ createdAt: 1 }).select("createdAt").lean(),
       RescheduleCheckout.findOne(venueFilter).sort({ createdAt: 1 }).select("createdAt").lean(),
+      readFinanceSettings(),
     ]);
-    const normalizedVenueItems = venueItems.map((item) => ({
-      ...item,
-      bookingType: "event-center",
-      totalAmount: item.refund?.amountMinor || Math.round((item.totalPrice?.amount || 0) * 100),
-      currency: item.totalPrice?.currency || "NGN",
-      refundBankDetails: resolveBuyerBankDetails(item),
-      hasReceipt: Boolean(item.paymentResolution?.receipt?.uploadedAt),
-    }));
-    const normalizedRescheduleItems = rescheduleItems.map((item) => ({
-      ...item,
-      bookingType: "event-center-reschedule",
-      totalAmount: item.refund?.amountMinor || Math.round((item.totalPrice?.amount || 0) * 100),
-      currency: item.totalPrice?.currency || "NGN",
-      ticketNumber: item.booking?.ticketNumber || item.paymentReference,
-      refundBankDetails: resolveBuyerBankDetails(item),
-      hasReceipt: Boolean(item.paymentResolution?.receipt?.uploadedAt),
-    }));
+    const normalizedVenueItems = venueItems.map((item) => {
+      const { checkoutSubaccount, ...safeItem } = item;
+      const currency = safeItem.totalPrice?.currency || "NGN";
+      const totalPaidMinor = Math.round((safeItem.totalPrice?.amount || 0) * 100);
+      const subtotalMinor = Math.round((safeItem.subtotalPrice?.amount || 0) * 100);
+      const refundAmountMinor =
+        safeItem.refund?.amountMinor !== undefined && safeItem.refund?.amountMinor !== null
+          ? Number(safeItem.refund.amountMinor)
+          : totalPaidMinor;
+      const settlementModel = resolveBookingSettlementModel(item);
+      return {
+        ...safeItem,
+        bookingType: "event-center",
+        settlementModel,
+        totalAmount: refundAmountMinor,
+        paidAmount: totalPaidMinor,
+        currency,
+        refundBankDetails: resolveBuyerBankDetails(safeItem),
+        hasReceipt: Boolean(safeItem.paymentResolution?.receipt?.uploadedAt),
+        paystackEligibility: evaluatePaystackRefundEligibility({
+          amountMinor: refundAmountMinor,
+          currency,
+          subtotalMinor,
+          totalPaidMinor,
+          settlementModel,
+          checkoutSubaccount,
+          refundMode: safeItem.cancellation?.refundMode,
+          refundState: safeItem.refund?.state,
+          providerId: safeItem.refund?.providerId,
+          domain: "eventCenter",
+        }),
+      };
+    });
+    const normalizedRescheduleItems = rescheduleItems.map((item) => {
+      const { checkoutSubaccount, ...safeItem } = item;
+      const currency = safeItem.totalPrice?.currency || "NGN";
+      const totalPaidMinor = Math.round((safeItem.totalPrice?.amount || 0) * 100);
+      const refundAmountMinor = safeItem.refund?.amountMinor || totalPaidMinor;
+      const settlementModel = resolveBookingSettlementModel(item);
+      return {
+        ...safeItem,
+        bookingType: "event-center-reschedule",
+        settlementModel,
+        totalAmount: refundAmountMinor,
+        paidAmount: totalPaidMinor,
+        currency,
+        ticketNumber: safeItem.booking?.ticketNumber || safeItem.paymentReference,
+        refundBankDetails: resolveBuyerBankDetails(safeItem),
+        hasReceipt: Boolean(safeItem.paymentResolution?.receipt?.uploadedAt),
+        paystackEligibility: evaluatePaystackRefundEligibility({
+          amountMinor: refundAmountMinor,
+          currency,
+          subtotalMinor: totalPaidMinor,
+          totalPaidMinor,
+          settlementModel,
+          checkoutSubaccount,
+          refundState: safeItem.refund?.state,
+          providerId: safeItem.refund?.providerId,
+          domain: "eventCenter",
+        }),
+      };
+    });
     const normalizedEventItems = eventItems.map((item) => ({
       ...item,
       bookingType: "event",
@@ -178,9 +232,9 @@ async function update(req, res) {
           $or: [
             { paymentResolutionRequired: true },
             { paymentStatus: "FAILED_REFUND" },
-            { "refund.state": { $in: ["QUEUED", "PENDING", "NEEDS_ATTENTION"] } },
+            { "refund.state": { $in: ["PENDING_APPROVAL", "QUEUED", "PENDING", "NEEDS_ATTENTION"] } },
           ],
-        }).session(session);
+        }).select("+checkoutSubaccount").session(session);
         isVenue = Boolean(booking);
       }
       if (!booking) {
@@ -189,9 +243,9 @@ async function update(req, res) {
           $or: [
             { paymentResolutionRequired: true },
             { paymentStatus: "FAILED_REFUND" },
-            { "refund.state": { $in: ["QUEUED", "PENDING", "NEEDS_ATTENTION"] } },
+            { "refund.state": { $in: ["PENDING_APPROVAL", "QUEUED", "PENDING", "NEEDS_ATTENTION"] } },
           ],
-        }).session(session);
+        }).select("+checkoutSubaccount").session(session);
         isReschedule = Boolean(booking);
       }
       if (!booking) throw fail("This payment is no longer awaiting resolution");
@@ -214,17 +268,24 @@ async function update(req, res) {
           throw fail("Another finance operator owns this case");
         booking.paymentResolution = { ...before, owner: req.user.id, claimedAt: new Date() };
       } else if (action === "RETRY_PROVIDER_REFUND") {
-        if (process.env.ENABLE_AUTO_PROVIDER_SETTLEMENTS !== "true") {
+        const financeSettings = await readFinanceSettings();
+        if (!isAutoProviderSettlementEnabled(financeSettings, "eventCenter")) {
           throw fail(
             "Automatic provider refunds are disabled. Transfer the refund manually and upload the receipt below.",
             409,
           );
         }
-        if (!isVenue) throw fail("Automatic provider refund retry is only available for venue bookings", 400);
+        if (!isVenue && !isReschedule) throw fail("Automatic provider refund retry is only available for venue bookings", 400);
+        if (resolveBookingSettlementModel(booking) !== "ESCROW") {
+          throw fail(
+            "Only escrow venue bookings are eligible for automatic Paystack refunds. Settle split bookings manually.",
+            409,
+          );
+        }
         if (String(before.owner) !== req.user.id) throw fail("Claim this case before retrying provider refund");
         if (booking.status !== "CANCELLED")
           throw fail("Only cancelled venue bookings can be queued for a provider refund");
-        if (await VenueRefund.exists({ bookingId: booking._id }).session(session))
+        if (isVenue && (await VenueRefund.exists({ bookingId: booking._id }).session(session)))
           throw fail(
             "This booking has a direct organiser refund record. Resolve it in the venue refund workspace to avoid double refunds.",
           );
@@ -305,6 +366,20 @@ async function update(req, res) {
         else await queueNotices(noticePayload, session);
       }
       await booking.save({ session });
+      if (action === "RECORD_REFUND") {
+        await require("../../services/management/financialLedger.service")
+          .recordClientRefundLedger({
+            sourceType: targetType,
+            sourceId: booking._id,
+            reference: booking.paymentReference || "",
+            amountMinor,
+            currency,
+            settlementMethod: "MANUAL",
+            actorId: req.user.id,
+            session,
+          })
+          .catch((err) => console.warn("[LEDGER MANUAL EXCEPTION REFUND]", err?.message || err));
+      }
       await Audit.create(
         [
           {
@@ -343,7 +418,7 @@ async function update(req, res) {
     if (
       req.body.action === "RETRY_PROVIDER_REFUND" &&
       result.isVenue &&
-      process.env.ENABLE_AUTO_PROVIDER_SETTLEMENTS === "true"
+      isAutoProviderSettlementEnabled(await readFinanceSettings(), "eventCenter")
     ) {
       try {
         await require("../../services/venueRefund.service").processVenueRefund(result.booking._id);

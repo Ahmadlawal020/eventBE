@@ -13,13 +13,15 @@ test('client rescheduling quotes, collects and applies exactly one price adjustm
  mock.method(require('../services/ticketFees.service'), 'getPlatformFees', async () => ({ eventCenterCommission: 10 }));
  try {
  db = await MongoMemoryReplSet.create({ replSet: { count: 1 } }); await mongoose.connect(db.getUri(), { dbName: 'isolated_client_reschedule' });
- await Promise.all([Venue, Booking, Operations, Attempt, History].map(model => model.init()));
- async function fixture({ approval = false, price = 150, unit = 'day' } = {}) {
+ const FinancialLedgerEntry = require('../models/management/financialLedgerEntry.schema');
+ const FinanceSettings = require('../models/management/financeSettings.schema');
+ await Promise.all([Venue, Booking, Operations, Attempt, History, FinancialLedgerEntry, FinanceSettings].map(model => model.init()));
+ async function fixture({ approval = false, price = 150, unit = 'day', verified = true } = {}) {
   const owner = new mongoose.Types.ObjectId(), buyer = new mongoose.Types.ObjectId(), venueId = new mongoose.Types.ObjectId(), id = new mongoose.Types.ObjectId();
   const dates = [{ date: day(20), ...(unit === 'hour' ? { startTime: '10:00', endTime: '12:00' } : {}) }];
   const target = [{ date: day(21), ...(unit === 'hour' ? { startTime: '10:00', endTime: '12:00' } : {}) }];
-  await User.collection.insertOne({ _id: owner, email: `${owner}@example.test`, vendorAccountCode: 'ACCT-test' });
-  await Venue.collection.insertOne({ _id: venueId, createdBy: owner, venueName: 'Test venue', status: 'LISTED', updatedAt: new Date(), basePrice: { amount: unit === 'hour' ? price / 2 : price, currency: 'NGN', unit }, availability: { minDuration: 1, maxDuration: 10, unavailableDates: unit === 'day' ? dates.map(d => ({ ...d, type: 'BOOKED', bookingId: String(id) })) : [], unavailableSlots: unit === 'hour' ? dates.map(d => ({ ...d, type: 'BOOKED', bookingId: String(id) })) : [] } });
+  await User.collection.insertOne({ _id: owner, email: `${owner}@example.test`, vendorAccountCode: 'ACCT-test', bankDetails: { bankName: 'GTBank', bankCode: '058', accountName: 'Host', accountNumber: '0123456789' } });
+  await Venue.collection.insertOne({ _id: venueId, createdBy: owner, venueName: 'Test venue', status: 'LISTED', updatedAt: new Date(), ...(verified ? { munasabaVerification: { status: 'VERIFIED', verifiedAt: new Date() } } : {}), basePrice: { amount: unit === 'hour' ? price / 2 : price, currency: 'NGN', unit }, availability: { minDuration: 1, maxDuration: 10, unavailableDates: unit === 'day' ? dates.map(d => ({ ...d, type: 'BOOKED', bookingId: String(id) })) : [], unavailableSlots: unit === 'hour' ? dates.map(d => ({ ...d, type: 'BOOKED', bookingId: String(id) })) : [] } });
   await Booking.create({ _id: id, buyer, organiser: owner, eventCenter: venueId, guestDetails: { email: 'client@example.test', fullName: 'Client' }, selectedDates: dates, bookingUnit: unit, duration: unit === 'hour' ? 2 : 1, totalPrice: { amount: 110, currency: 'NGN' }, subtotalPrice: { amount: 100, currency: 'NGN' }, platformFeeAmount: 10, status: 'CONFIRMED', paymentStatus: 'COMPLETED', cancellationPolicy: { rescheduleApprovalRequired: approval, allowGuestReschedule: true, maxReschedules: 5 } });
   return { id, buyer, owner, venueId, dates, target };
  }
@@ -137,6 +139,40 @@ test('client rescheduling quotes, collects and applies exactly one price adjustm
   await assert.rejects(require('../services/organiserReschedule.service').prepare(String(f.id), String(f.venueId), f.target, f.owner), /pending reschedule payment/);
   await assert.rejects(require('../services/venueCancellation.service').adjustedRefund(b), /pending reschedule payment/);
   await assert.rejects(require('../services/bookingOperations.service').saveOperation(f.venueId, b, { action: 'PAYMENT', expectedRevision: 0 }, f.owner), /pending reschedule payment/);
+ });
+ await t.test('escrow conflicted reschedule payment stages escrow refund and processes automatically via Paystack when queued', async () => {
+  const FinancialLedgerEntry = require('../models/management/financialLedgerEntry.schema');
+  const f = await fixture({ verified: false, price: 300 }); const { result } = await start(f);
+  await Attempt.updateOne({ booking: f.id }, { $set: { reservationExpiresAt: new Date(Date.now() - 1) } });
+  const outcome = await service.complete(result.payment.reference, { reference: result.payment.reference, status: 'success', amount: result.review.payNowMinor, currency: 'NGN' }, f.buyer);
+  assert.equal(outcome.completed, false);
+  assert.equal(outcome.manualRefundRequired, false);
+  assert.equal(outcome.refundState, 'PENDING_APPROVAL');
+  let a = await Attempt.findOne({ booking: f.id });
+  assert.equal(a.settlementModel, 'ESCROW');
+  assert.equal(a.refund.state, 'PENDING_APPROVAL');
+  assert.ok(a.refund.amountMinor >= 10000);
+  const expectedAmount = a.refund.amountMinor;
+  const origRefund = gateway.refundPayment;
+  gateway.refundPayment = async () => { refundCalls++; return { id: 'provider-refund', status: 'processed', currency: 'NGN', amount: expectedAmount }; };
+  try {
+   await Attempt.updateOne({ _id: a._id }, { $set: { 'refund.state': 'QUEUED', 'refund.leaseUntil': new Date(0) } });
+   const before = refundCalls;
+   await require('../services/venueRefund.service').processVenueRefunds();
+   assert.equal(refundCalls, before + 1);
+  } finally {
+   gateway.refundPayment = origRefund;
+  }
+  a = await Attempt.findById(a._id);
+  assert.equal(a.paymentStatus, 'REFUNDED');
+  assert.equal(a.refund.state, 'PROCESSED');
+  const refundLedger = await FinancialLedgerEntry.findOne({ idempotencyKey: `refund:VenueRescheduleCheckout:${a._id}` }).lean();
+  assert.ok(refundLedger, 'expected balanced CLIENT_REFUND ledger entry for reschedule refund');
+  assert.equal(refundLedger.eventType, 'CLIENT_REFUND');
+  const debits = refundLedger.lines.filter(l => l.direction === 'DEBIT').reduce((s, l) => s + l.amountMinor, 0);
+  const credits = refundLedger.lines.filter(l => l.direction === 'CREDIT').reduce((s, l) => s + l.amountMinor, 0);
+  assert.equal(debits, expectedAmount);
+  assert.equal(credits, expectedAmount);
  });
  } finally { mock.restoreAll(); await mongoose.disconnect(); if (db) await db.stop(); }
 });

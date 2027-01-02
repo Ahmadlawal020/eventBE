@@ -195,6 +195,18 @@ app.use(
   "/api/admin/platform-fees",
   require("./routes/management/platformFees.route"),
 );
+app.use(
+  "/api/admin/payout-settings",
+  require("./routes/management/payoutSettings.route"),
+);
+app.use(
+  "/api/admin/refund-settings",
+  require("./routes/management/refundSettings.route"),
+);
+app.use(
+  "/api/admin/paystack-settings",
+  require("./routes/management/paystackSettings.route"),
+);
 app.use("/api/admin/staff", require("./routes/management/staff.route"));
 app.use("/api/admin/kyc", require("./routes/management/kyc.route"));
 app.use("/api/admin/munasaba-verification", require("./routes/management/munasabaVerification.route"));

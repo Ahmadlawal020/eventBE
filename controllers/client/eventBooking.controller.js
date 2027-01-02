@@ -215,7 +215,7 @@ const createBooking = async (req, res) => {
           message: `Ticket "${ticketType.name}" is not on sale yet.`,
         });
       }
-      if (ticketType.salesEndAt && now > new Date(ticketType.salesEndAt)) {
+      if (ticketType.salesEndAt && now >= new Date(ticketType.salesEndAt)) {
         return res.status(400).json({
           success: false,
           message: `Ticket sales for "${ticketType.name}" have ended.`,

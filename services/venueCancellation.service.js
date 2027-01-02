@@ -7,6 +7,11 @@ const { bookingSessions } = require("./bookingAttendance.service");
 const fail = (message, statusCode = 400) => Object.assign(new Error(message), { statusCode });
 const { queueNotices } = require("./eventCenterRefundNotifications.service");
 const { resolveBookingSettlementModel } = require("./settlementRouting.service");
+const { applyCancellationFeeWithMinimumFloor } = require("./payment/refundLimits");
+const {
+  readFinanceSettings,
+  shouldAutoApproveEscrowRefund,
+} = require("./financeSettings.service");
 
 function cancellationTerms(booking, now = new Date()) {
   const policy = booking.cancellationPolicy || {};
@@ -56,44 +61,77 @@ async function adjustedRefund(booking, session = null, options = {}) {
     baseRefundMinor = Math.max(0, refundAmount(booking) + adjustment);
   }
   if (options?.applyCancellationFee) {
-    const rawPct = Number(booking.cancellationPolicy?.cancellationFeePercentage || 0);
-    const pct = Number.isFinite(rawPct) && rawPct > 0 ? Math.min(100, rawPct) : 0;
-    const feeMinor = Math.round((baseRefundMinor * pct) / 100);
-    return Math.max(0, baseRefundMinor - feeMinor);
+    return applyCancellationFeeWithMinimumFloor(
+      baseRefundMinor,
+      booking.cancellationPolicy?.cancellationFeePercentage,
+      {
+        currency: booking.totalPrice?.currency || "NGN",
+        enforceProviderMinimum: options?.enforceProviderMinimum ?? true,
+      },
+    ).refundMinor;
   }
   return baseRefundMinor;
 }
 async function preview(booking, guest = false) {
   const terms = cancellationTerms(booking);
-  const payout = await Payout.findOne({ booking: booking._id }).lean();
+  const [payout, financeSettings] = await Promise.all([
+    Payout.findOne({ booking: booking._id }).lean(),
+    readFinanceSettings(),
+  ]);
   let grossRefundMinor = null;
   let priceError;
   try { grossRefundMinor = await adjustedRefund(booking); } catch (error) { priceError = error.message; }
   const rawPct = Number(terms.policy.cancellationFeePercentage || 0);
   const feePct = guest && Number.isFinite(rawPct) && rawPct > 0 ? Math.min(100, rawPct) : 0;
-  const cancellationFeeMinor = grossRefundMinor !== null && feePct > 0 ? Math.round((grossRefundMinor * feePct) / 100) : 0;
-  const amount = grossRefundMinor !== null ? Math.max(0, grossRefundMinor - cancellationFeeMinor) : null;
-  const maxDays = terms.policy.refundDays || 7;
+  const feeCalc = grossRefundMinor !== null
+    ? applyCancellationFeeWithMinimumFloor(grossRefundMinor, feePct, {
+        currency: booking.totalPrice?.currency || "NGN",
+        enforceProviderMinimum: true,
+        domain: "eventCenter",
+      })
+    : null;
+  const cancellationFeeMinor = feeCalc ? feeCalc.cancellationFeeMinor : 0;
+  const feeAdjustedForMinimum = feeCalc ? feeCalc.feeAdjustedForMinimum : false;
+  const minProviderRefundMinor = feeCalc ? feeCalc.minProviderRefundMinor : null;
+  const amount = feeCalc ? feeCalc.refundMinor : null;
+  const maxDays =
+    terms.policy.refundDays ||
+    financeSettings?.eventCenterRefunds?.deadlines?.defaultCancellationRefundDays ||
+    7;
   const minDays = terms.policy.refundMinDays != null ? Math.min(terms.policy.refundMinDays, maxDays) : maxDays;
   const deadlineText = minDays < maxDays ? `${minDays}-${maxDays} days` : `${maxDays} ${maxDays === 1 ? "day" : "days"}`;
   const settlementModel = resolveBookingSettlementModel(booking);
+  const payoutLeaseActive = Boolean(
+    payout &&
+      payout.leaseUntil &&
+      new Date(payout.leaseUntil) > new Date() &&
+      payout.status !== "CANCELLED",
+  );
   const canRefundFromEscrow =
     settlementModel === "ESCROW" &&
+    !payoutLeaseActive &&
     (!payout || ["HOLDING", "READY", "FROZEN", "CANCELLED"].includes(payout.status));
   const escrowSettling =
     settlementModel === "ESCROW" &&
-    Boolean(payout && ["PREPARING", "SUBMITTING", "PENDING", "FAILED", "NEEDS_ATTENTION"].includes(payout.status));
+    Boolean(
+      payoutLeaseActive ||
+        (payout && ["PREPARING", "SUBMITTING", "PENDING", "FAILED", "NEEDS_ATTENTION"].includes(payout.status)),
+    );
   const payoutReady = !escrowSettling;
   const refundRail = canRefundFromEscrow ? "PLATFORM_ESCROW" : "ORGANISER_DIRECT";
   const feeNote = cancellationFeeMinor > 0
-    ? `A ${feePct}% cancellation fee applies per the policy saved at booking. `
-    : "";
+    ? feeAdjustedForMinimum
+      ? `A ${feePct}% cancellation fee was reduced so your refund meets the payment provider's minimum refund threshold. `
+      : `A ${feePct}% cancellation fee applies per the policy saved at booking. `
+    : feeAdjustedForMinimum
+      ? "The cancellation fee was waived so your refund meets the payment provider's minimum refund threshold. "
+      : "";
   return { ...terms, payoutStatus: payout?.status || null, refundRail, canCancel: (guest ? terms.canGuestCancel : terms.canOrganiserCancel) && amount !== null && payoutReady,
-    refundMinor: amount, grossRefundMinor, cancellationFeeMinor, cancellationFeePercentage: Number(terms.policy.cancellationFeePercentage || 0), currency: booking.totalPrice.currency,
+    refundMinor: amount, grossRefundMinor, cancellationFeeMinor, feeAdjustedForMinimum, minProviderRefundMinor, cancellationFeePercentage: Number(terms.policy.cancellationFeePercentage || 0), currency: booking.totalPrice.currency,
     terms: amount === 0 && cancellationFeeMinor > 0
       ? feeNote + "No refund is due if you cancel this booking."
       : canRefundFromEscrow
-        ? feeNote + "This booking is held in platform escrow. If cancelled, Munasaba will queue a Paystack refund excluding platform fees."
+        ? feeNote + "This booking is held in platform escrow. If cancelled, Munasaba will stage a refund for management review before initiating it via Paystack (excluding platform fees)."
         : terms.hasStarted
           ? feeNote + "This booking has already started. Any refund for the remaining cancelled time is handled manually by the organiser within " + deadlineText + ". Platform fees are excluded."
           : feeNote + "The organiser refunds the " + (cancellationFeeMinor > 0 ? "remaining " : "") + "booking price manually within " + deadlineText +
@@ -119,36 +157,87 @@ async function cancel(id, { actor, guest = false, reason = "", expectedRefundMin
     if (booking.status === "CANCELLED") return booking;
     const settlementModel = resolveBookingSettlementModel(booking);
     const payout = await Payout.findOne({ booking: booking._id }).session(session);
+    const payoutLeaseActive = Boolean(
+      payout &&
+        payout.leaseUntil &&
+        new Date(payout.leaseUntil) > new Date() &&
+        payout.status !== "CANCELLED",
+    );
     const escrowSettling =
       settlementModel === "ESCROW" &&
-      Boolean(payout && ["PREPARING", "SUBMITTING", "PENDING", "FAILED", "NEEDS_ATTENTION"].includes(payout.status));
+      Boolean(
+        payoutLeaseActive ||
+          (payout && ["PREPARING", "SUBMITTING", "PENDING", "FAILED", "NEEDS_ATTENTION"].includes(payout.status)),
+      );
     if (escrowSettling) {
       throw fail("Organiser payout is currently settling. Wait until settlement completes or contact support.", 409);
     }
     const canRefundFromEscrow =
       settlementModel === "ESCROW" &&
+      !payoutLeaseActive &&
       (!payout || ["HOLDING", "READY", "FROZEN", "CANCELLED"].includes(payout.status));
     const terms = cancellationTerms(booking);
     if (!adminOverride && !(guest ? terms.canGuestCancel : terms.canOrganiserCancel))
       throw fail(guest ? "Cancellation is not allowed or the cancellation deadline has passed." : "Only paid bookings that have not started can be cancelled.", 409);
     if (adminOverride && (!["ACTIVE", "CONFIRMED"].includes(booking.status) || booking.paymentStatus !== "COMPLETED"))
       throw fail("Only active or confirmed paid bookings can be cancelled.", 409);
-    const amountMinor = await adjustedRefund(booking, session, { applyCancellationFee: Boolean(guest) });
+    const grossRefundMinor = await adjustedRefund(booking, session, { applyCancellationFee: false });
+    const amountMinor = guest
+      ? applyCancellationFeeWithMinimumFloor(
+          grossRefundMinor,
+          booking.cancellationPolicy?.cancellationFeePercentage,
+          {
+            currency: booking.totalPrice?.currency || "NGN",
+            enforceProviderMinimum: true,
+            domain: "eventCenter",
+          },
+        ).refundMinor
+      : grossRefundMinor;
     if (expectedRefundMinor !== undefined && expectedRefundMinor !== amountMinor) throw fail("The refund amount changed. Refresh before cancelling.", 409);
     const venue = await Venue.findById(booking.eventCenter).session(session);
     if (!venue) throw fail("Venue not found.", 404);
     const now = new Date();
     booking.status = "CANCELLED";
     require("./venueReschedulePolicy.service").closeCancelledBookingRequest(booking, actor, now);
+    const financeSettings = await readFinanceSettings();
+    const autoApproveVenueRefund = shouldAutoApproveEscrowRefund(
+      financeSettings,
+      "eventCenter",
+      amountMinor,
+    );
+    const defaultVenueRefundDays =
+      financeSettings?.eventCenterRefunds?.deadlines?.defaultCancellationRefundDays ||
+      7;
     if (canRefundFromEscrow) {
       if (payout && payout.status !== "CANCELLED") {
-        payout.status = "CANCELLED";
+        const payoutMinor = Number.isFinite(Number(payout.amountMinor))
+          ? Math.max(0, Math.round(Number(payout.amountMinor)))
+          : 0;
+        const retainedMinor =
+          guest && grossRefundMinor > amountMinor
+            ? Math.max(0, payoutMinor - amountMinor)
+            : 0;
+        if (retainedMinor > 0) {
+          payout.amountMinor = retainedMinor;
+          payout.status = "FROZEN";
+          payout.frozenAt = now;
+          payout.freezeReason =
+            amountMinor > 0
+              ? "Guest cancelled with retained cancellation fee; confirm guest refund before releasing retained payout."
+              : "Guest cancelled with 100% cancellation fee; management review required before releasing retained payout.";
+        } else {
+          payout.status = "CANCELLED";
+        }
         await payout.save({ session });
       }
       booking.cancellation = { at: now, actor, mode: "cancel", reason: reason.trim() };
       if (amountMinor > 0) {
         booking.paymentResolutionRequired = true;
-        booking.refund = { state: "QUEUED", requestedAt: now, amountMinor };
+        booking.refund = {
+          state: autoApproveVenueRefund ? "QUEUED" : "PENDING_APPROVAL",
+          requestedAt: now,
+          amountMinor,
+        };
       }
     } else {
       booking.cancellation = { at: now, actor, mode: "cancel", reason: reason.trim(), refundMode: "DIRECT" };
@@ -158,7 +247,7 @@ async function cancel(id, { actor, guest = false, reason = "", expectedRefundMin
       resourceTitle: venue.venueName, eventCenterId: venue._id, bookingId: booking._id, ticketId: booking._id,
       buyer: booking.buyer, originalBuyer: booking.transferHistory?.[0]?.fromUser || booking.buyer,
       organiser: booking.organiser, amountMinor, currency: booking.totalPrice.currency,
-      dueAt: new Date(+now + (terms.policy.refundDays || 7) * 86400000),
+      dueAt: new Date(+now + (terms.policy.refundDays || defaultVenueRefundDays) * 86400000),
     }], { session }) : [];
     await Venue.updateOne({ _id: venue._id }, { $pull: {
       "availability.unavailableDates": { bookingId: String(id) },
@@ -224,7 +313,7 @@ async function cancel(id, { actor, guest = false, reason = "", expectedRefundMin
         title: "Booking cancelled",
         message: amountMinor
           ? canRefundFromEscrow
-            ? "Your booking was cancelled. A refund from escrow has been queued with Paystack (excluding platform fees)."
+            ? "Your booking was cancelled. Your refund from escrow is pending management review before Paystack initiation (excluding platform fees)."
             : "Open your refund details to submit bank details and track your direct refund."
           : "Your event center booking was cancelled. No payment refund is due.",
         data: createdRefund
@@ -240,7 +329,7 @@ async function cancel(id, { actor, guest = false, reason = "", expectedRefundMin
         title: "Event center booking cancelled",
         message: amountMinor
           ? canRefundFromEscrow
-            ? "The booking was cancelled. The escrow payout was cancelled and a Paystack refund is queued."
+            ? "The booking was cancelled. The escrow payout was cancelled and the refund is pending management review."
             : "A booking-price refund is due. Open the booking refund to arrange direct payment."
           : "The booking was cancelled. No refund is due.",
         data: canRefundFromEscrow

@@ -1,6 +1,6 @@
 const express = require("express");
 const router = express.Router();
-const { getPlatformEmailDefaults } = require("../../config/platformEmails");
+const { getPlatformEmailDefaults, pickEmail } = require("../../config/platformEmails");
 const platformSettingsService = require("../../services/platformSettings.service");
 const { normalizeMobileAppPolicies } = require("../../services/appVersionPolicy.service");
 const { normalizeMaintenanceConfig } = require("../../services/maintenancePolicy.service");
@@ -10,12 +10,14 @@ router.get("/", async (_req, res) => {
   try {
     const settings = await platformSettingsService.getPlatformSettings();
     const emailDefaults = getPlatformEmailDefaults();
+    const supportEmail = settings.supportEmail || emailDefaults.supportEmail;
     const whatsappDigits = String(settings.supportWhatsappNumber || "").replace(/\D/g, "");
     return res.json({
       success: true,
       data: {
         platformName: settings.platformName || "Munasaba",
-        supportEmail: settings.supportEmail || emailDefaults.supportEmail,
+        supportEmail,
+        replyToEmail: settings.replyToEmail || pickEmail(process.env.EMAIL_REPLY_TO, supportEmail),
         safetyEmail: settings.safetyEmail || emailDefaults.safetyEmail,
         feedbackEmail: settings.feedbackEmail || emailDefaults.feedbackEmail,
         legalEmail: settings.legalEmail || emailDefaults.legalEmail,

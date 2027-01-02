@@ -286,8 +286,14 @@ test("manual notification retry preserves sent channels and writes an audit reco
 
 
 async function issueForLifecycle() { const booking=await reserveEventBooking(eventData());await completePayment(booking.paymentReference,paid(booking.paymentReference,20000));return UserTicket.findOne(); }
+async function setEventOngoing() {
+  const schedule = { from: new Date(Date.now() - 3600000), to: new Date(Date.now() + 86400000) };
+  await Event.updateOne({ _id: event }, { $set: { schedule } });
+  await UserTicket.updateMany({ eventId: event }, { $set: { validSchedule: schedule } });
+  return schedule;
+}
 test("event check-in is atomic across simultaneous scanners and closes at completion",async()=>{
- const issued=await issueForLifecycle();const service=require("../services/eventEntry.service");
+ const issued=await issueForLifecycle();await setEventOngoing();const service=require("../services/eventEntry.service");
  const attempts=await Promise.all([1,2].map(()=>service.checkInEventTicket({eventId:event,ticketNumber:issued.ticketNumber,actor:owner})));
  assert.equal(attempts.filter(Boolean).length,1);
  const unused=await UserTicket.findOne({status:"UNREDEEMED"});await Event.updateOne({_id:event},{$set:{status:"COMPLETED"}});
@@ -312,6 +318,7 @@ test("transfer acceptance commits request, ownership, QR rotation and notice tog
  const res=response();await require("../controllers/client/ticketTransfer.controller").acceptTransfer({params:{requestId:String(request._id)},user:{id:String(recipient)}},res);
  assert.equal(res.code,200,JSON.stringify(res.body));const current=await UserTicket.findById(issued._id);assert.equal(String(current.owner),String(recipient));assert.notEqual(current.ticketNumber,issued.ticketNumber);assert.equal((await Request.findById(request._id)).status,"ACCEPTED");
  assert.equal(await Outbox.countDocuments({key:`ticket-transfer-accepted:${request._id}`}),1);
+ await setEventOngoing();
  assert.equal(await require("../services/eventEntry.service").checkInEventTicket({eventId:event,ticketNumber:issued.ticketNumber,actor:owner}),null);
 });
 test("failed transfer notification persistence rolls ownership and request state back",async()=>{
@@ -362,10 +369,12 @@ test("new dates expire old unused tickets by default and old QR cannot enter", a
   const current = await restartOccurrence();
   assert.equal(current.occurrence, 1);
   assert.equal((await UserTicket.findById(issued._id)).status, "EXPIRED");
+  await Event.updateOne({ _id: event }, { $set: { schedule: { from: new Date(Date.now() - 3600000), to: new Date(Date.now() + 86400000) } } });
   assert.equal(await require("../services/eventEntry.service").checkInEventTicket({ eventId: event, ticketNumber: issued.ticketNumber, actor: owner }), null);
 });
 test("explicit carry-over revives only unused tickets from the immediately previous occurrence", async () => {
   const issued = await issueForLifecycle();
+  await setEventOngoing();
   const other = await UserTicket.findOne({ _id: { $ne: issued._id } });
   await require("../services/eventEntry.service").checkInEventTicket({ eventId: event, ticketId: other._id, actor: owner });
   await Event.updateOne({ _id: event }, { $set: { status: "COMPLETED" } });
@@ -373,6 +382,7 @@ test("explicit carry-over revives only unused tickets from the immediately previ
   const carried = await UserTicket.findById(issued._id);
   assert.equal(carried.status, "UNREDEEMED"); assert.equal(carried.occurrence, 1);
   assert.equal(carried.occurrenceHistory.length, 1); assert.ok(carried.validSchedule.from > carried.eventSnapshot.schedule.startDate);
+  await setEventOngoing();
   assert.equal(await require("../services/eventEntry.service").checkInEventTicket({ eventId: event, ticketNumber: other.ticketNumber, actor: owner }), null);
   assert.ok(await require("../services/eventEntry.service").checkInEventTicket({ eventId: event, ticketNumber: carried.ticketNumber, actor: owner }));
 });
@@ -498,6 +508,7 @@ test("public event details exclude organiser and team email addresses", async ()
 });
 test("undo check-in cannot revive a redeemed ticket from a previous occurrence", async () => {
   const issued = await issueForLifecycle();
+  await setEventOngoing();
   await require("../services/eventEntry.service").checkInEventTicket({ eventId: event, ticketNumber: issued.ticketNumber, actor: owner });
   await Event.updateOne({ _id: event }, { $set: { status: "COMPLETED" } }); await restartOccurrence("HONOUR");
   const res = response();
@@ -507,6 +518,7 @@ test("undo check-in cannot revive a redeemed ticket from a previous occurrence",
 
 test("legacy reused events cannot admit tickets whose original validity ended", async () => {
   const issued = await issueForLifecycle();
+  await setEventOngoing();
   await UserTicket.updateOne({ _id: issued._id }, {
     $unset: { occurrence: 1, validSchedule: 1 },
     $set: { "eventSnapshot.schedule.endDate": new Date(0) },
@@ -518,6 +530,7 @@ test("legacy reused events cannot admit tickets whose original validity ended", 
 
 test("cancellation preview and refunds exclude redeemed and previous-occurrence tickets", async () => {
   const issued = await issueForLifecycle();
+  await setEventOngoing();
   await require("../services/eventEntry.service").checkInEventTicket({ eventId: event, ticketNumber: issued.ticketNumber, actor: owner });
   const preview = response();
   await cancellationController.cancellationPreview({ params: { id: String(event) }, user: { id: String(owner) } }, preview);
@@ -551,6 +564,7 @@ test("paid void review requires a settlement hold before approval", async () => 
 test("review approval fails after ticket use or ownership change", async () => {
   const issued = await issueForLifecycle(), service = require("../services/ticketVoidReview.service");
   const requested = await service.requestVoid(issued._id, owner);
+  await setEventOngoing();
   await require("../services/eventEntry.service").checkInEventTicket({ eventId: event, ticketNumber: issued.ticketNumber, actor: owner });
   await assert.rejects(service.reviewVoid(requested.reviewId, oid(), { action: "APPROVE", notes: "Verified test settlement", settlementReference: "REFUND-TEST-002", confirmRefundSettled: true }), /settlement hold|ownership or validity changed/);
   assert.equal((await VoidReview.findById(requested.reviewId)).status, "PENDING");
@@ -691,6 +705,7 @@ test("settlement hold blocks admission, pending transfer acceptance and reschedu
   const transfer = await Request.create({ ticketId: issued._id, ticketCategory: "USER_EVENT", sender: buyer, recipient });
   const service = require("../services/ticketVoidReview.service"), review = await service.requestVoid(issued._id, owner);
   await service.reviewVoid(review.reviewId, oid(), { action: "PREPARE", notes: "Ready to settle refund" });
+  await setEventOngoing();
   assert.equal(await require("../services/eventEntry.service").checkInEventTicket({ eventId: event, ticketNumber: issued.ticketNumber, actor: owner }), null);
   assert.equal((await Request.findById(transfer._id)).status, "CANCELLED");
   const responseTransfer = response();
@@ -997,6 +1012,7 @@ test("payment verification and checkout replay never reveal transferred ticket c
  assert.equal(replay.body.data.tickets.length,1);assert.ok(replay.body.data.tickets.every(row=>String(row.owner)===String(buyer)));
  const owned=response();await require("../controllers/client/userEventTicket.controller").getTicketDetails({params:{id:String(issued._id)},user:{id:String(recipient)}},owned);
  assert.equal(owned.code,200);assert.equal(owned.body.data.qrPayload,current.qrPayload);
+ await setEventOngoing();
  assert.equal(await require("../services/eventEntry.service").checkInEventTicket({eventId:event,ticketNumber:issued.ticketNumber,actor:owner}),null);
  assert.ok(await require("../services/eventEntry.service").checkInEventTicket({eventId:event,ticketNumber:current.ticketNumber,actor:owner}));
 });
@@ -1103,6 +1119,7 @@ test("late collected payments never inflate the organiser's finance dashboard", 
 });
 test("organiser and staff previews agree with check-in on ticket expiry and occurrence", async () => {
   const issued = await issueForLifecycle();
+  await setEventOngoing();
   const staff = oid();
   await require("../models/client/staffInvitation.schema").create({ organiser: owner, staff, staffEmail: "gate@example.test",
     status: "ACCEPTED", permissions: ["SCAN_TICKET"], listings: [{ listingId: event, listingType: "Event" }] });
@@ -1128,7 +1145,10 @@ test("organiser and staff previews agree with check-in on ticket expiry and occu
   }
   const from = new Date(Date.now() + 3 * 86400000);
   await UserTicket.updateOne({ _id: issued._id }, { $set: { "validSchedule.from": from } });
-  assert.equal(new Date((await ownerPreview()).eventDate).getTime(), from.getTime());
+  const futurePreview = await ownerPreview();
+  assert.equal(new Date(futurePreview.eventDate).getTime(), from.getTime());
+  assert.equal(futurePreview.notStarted, true);
+  assert.equal(futurePreview.canCheckIn, false);
 });
 test("buyer payment history persists review cases and isolates other buyers", async () => {
   const first = await reserveEventBooking(eventData("buyer-review"));
@@ -1349,7 +1369,7 @@ test("refund workspace excludes three redeemed holders and flags only the affect
 
 test("paid and free events remain action-required until identity and payout setup are complete", async () => {
   await validEventFixture();
-  await User.updateOne({ _id: owner }, { $unset: { vendorAccountCode: 1 } });
+  await User.updateOne({ _id: owner }, { $unset: { vendorAccountCode: 1, bankDetails: 1 } });
   await Event.updateOne({ _id: event }, { $set: { status: "ACTION_REQUIRED" } });
   const controller = require("../controllers/client/event.controller");
   await controller.syncUserEvents(owner, { throwOnError: true });
@@ -1366,7 +1386,7 @@ test("paid and free events remain action-required until identity and payout setu
 });
 test("ticket creation succeeds and moves an unready listed event to action-required", async () => {
   await validEventFixture();
-  await User.updateOne({ _id: owner }, { $unset: { vendorAccountCode: 1 } });
+  await User.updateOne({ _id: owner }, { $unset: { vendorAccountCode: 1, bankDetails: 1 } });
   const res = response();
   await require("../controllers/client/eventTicketType.controller").createTicket({ user: { id: String(owner) }, body: {
     eventId: String(event), name: "Paid tier", ticketType: "PAID", totalQuantity: 10,
@@ -1396,7 +1416,16 @@ test("event creation and resubmission succeed as action-required for every missi
   const template = (await Event.findById(event)).toObject();
   const controller = require("../controllers/client/event.controller");
   for (const [verified, payout] of [[false, true], [true, false], [false, false]]) {
-    await User.updateOne({ _id: owner }, { $set: { isIdentityVerified: verified, vendorAccountCode: payout ? "test-connected" : "" } });
+    await User.updateOne(
+      { _id: owner },
+      {
+        $set: {
+          isIdentityVerified: verified,
+          vendorAccountCode: payout ? "test-connected" : "",
+        },
+        ...(payout ? {} : { $unset: { bankDetails: 1 } }),
+      },
+    );
     const res = response();
     await controller.createEvent({ user: { id: String(owner) }, body: { ...template, images: [], isDraft: false } }, res);
     assert.equal(res.code, 201, JSON.stringify(res.body));

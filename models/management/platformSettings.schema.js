@@ -63,6 +63,11 @@ const platformSettingsSchema = new Schema(
       default: () => getPlatformEmailDefaults().supportEmail,
       trim: true,
     },
+    replyToEmail: {
+      type: String,
+      default: () => getPlatformEmailDefaults().replyToEmail,
+      trim: true,
+    },
     safetyEmail: {
       type: String,
       default: () => getPlatformEmailDefaults().safetyEmail,

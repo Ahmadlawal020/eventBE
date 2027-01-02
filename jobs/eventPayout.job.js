@@ -3,14 +3,19 @@ const {
   syncHoldingEventPayouts,
   processEventPayout,
 } = require("../services/eventPayout.service");
+const {
+  readFinanceSettings,
+  isAutoProviderSettlementEnabled,
+} = require("../services/financeSettings.service");
 
 async function settleEventPayouts() {
   return require("../services/eventOperations.service").runWorker(
     "event-payout",
     async () => {
       const { synced, promoted } = await syncHoldingEventPayouts();
+      const financeSettings = await readFinanceSettings();
 
-      if (process.env.ENABLE_AUTO_PROVIDER_SETTLEMENTS !== "true") {
+      if (!isAutoProviderSettlementEnabled(financeSettings, "event")) {
         const awaitingManualSettlement = await EventPayout.countDocuments({
           status: { $in: ["READY", "FAILED", "NEEDS_ATTENTION"] },
         });
@@ -23,8 +28,40 @@ async function settleEventPayouts() {
         };
       }
 
+      const reserveMinor = Math.max(
+        0,
+        Math.round(
+          Number(
+            financeSettings?.paystack?.transfersAndWebhooks
+              ?.minimumBalanceReserveMinor || 0,
+          ),
+        ),
+      );
+      let pausedByReserveFloor = false;
+      if (reserveMinor > 0) {
+        try {
+          const balances = await require("../services/payment")
+            .getPaymentGateway("paystack")
+            .getBalance();
+          const ngn = (Array.isArray(balances) ? balances : []).find(
+            (b) => String(b?.currency || "").toUpperCase() === "NGN",
+          );
+          if (Number(ngn?.balance ?? 0) <= reserveMinor) {
+            pausedByReserveFloor = true;
+          }
+        } catch (balanceError) {
+          console.error(
+            "[EVENT PAYOUT BALANCE RESERVE CHECK]",
+            balanceError?.message || balanceError,
+          );
+        }
+      }
+
+      const eligibleStatuses = pausedByReserveFloor
+        ? ["SUBMITTING", "PENDING"]
+        : ["READY", "PREPARING", "SUBMITTING", "PENDING"];
       const jobs = await EventPayout.find({
-        status: { $in: ["READY", "PREPARING", "SUBMITTING", "PENDING"] },
+        status: { $in: eligibleStatuses },
         $or: [{ leaseUntil: null }, { leaseUntil: { $lte: new Date() } }],
       })
         .sort({ updatedAt: 1 })
@@ -39,7 +76,13 @@ async function settleEventPayouts() {
           console.error("[EVENT PAYOUT]", String(payout._id), error.message);
         }
       }
-      return { synced, promoted, processed: jobs.length, failed };
+      return {
+        synced,
+        promoted,
+        processed: jobs.length,
+        failed,
+        ...(pausedByReserveFloor ? { pausedByReserveFloor: true } : {}),
+      };
     },
   );
 }

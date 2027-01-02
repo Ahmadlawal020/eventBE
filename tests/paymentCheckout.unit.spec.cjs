@@ -18,7 +18,7 @@ const Fees=require("../models/management/platformFees.schema");
 const Adapter=require("../services/payment/adapters/paystack.adapter");
 const safety=require("../services/checkoutSafety.service");
 const {confirmReviewBooking,processVenuePayout}=require("../services/venuePayout.service");
-const {calculateEventCenterPricing,calculateTicketPricing,calculateBuyerGatewayFeeMinor,paystackNgnFeeMinor}=require("../services/ticketFees.service");
+const {calculateEventCenterPricing,calculateTicketPricing,calculateBuyerGatewayFeeMinor,paystackNgnFeeMinor,roundUpToWholeUnitMinor}=require("../services/ticketFees.service");
 const id="507f1f77bcf86cd799439011";
 const future=new Date(Date.now()+86400000*2).toISOString().slice(0,10);
 const query=value=>({select(){return this},sort(){return this},lean:async()=>value,session:async()=>value,then(resolve,reject){return Promise.resolve(value).then(resolve,reject)}});
@@ -94,15 +94,121 @@ for(const mode of ["PASS_TO_BUYER","ABSORB_BY_ORGANISER"])test("venue checkout p
 test("calculateBuyerGatewayFeeMinor covers all Paystack NGN regimes, free orders, and non-NGN",()=>{
  assert.equal(calculateBuyerGatewayFeeMinor(0,"NGN"),0);
  assert.equal(calculateBuyerGatewayFeeMinor(115000,"USD"),0);
- for(const net of [11500,115000,248000,1150000,23000000]){
+ for(const net of [11500,115000,246200,248000,1150000,23000000]){
   const fee=calculateBuyerGatewayFeeMinor(net,"NGN");
   const gross=net+fee;
+  assert.equal(gross%100,0,`gross must be whole Naira for net=${net}`);
   assert.ok(gross-paystackNgnFeeMinor(gross)>=net,`gross-fee must cover net=${net}`);
-  assert.ok((gross-1)-paystackNgnFeeMinor(gross-1)<net,`fee must be minimal for net=${net}`);
+  assert.ok((gross-100)-paystackNgnFeeMinor(gross-100)<net,`fee must be minimal whole Naira for net=${net}`);
  }
  assert.equal(calculateBuyerGatewayFeeMinor(23000000,"NGN"),200000);
  assert.equal(paystackNgnFeeMinor(11675),176);
- assert.equal(calculateBuyerGatewayFeeMinor(11500,"NGN"),176);
+ assert.equal(calculateBuyerGatewayFeeMinor(11500,"NGN"),200);
+});
+test("checkout pricing always rounds up to the nearest whole currency unit even for small decimals (.01, .10, .20, .30)",()=>{
+ // Event ticket: ₦200 + 15% = ₦230 base, raw Paystack ₦233.51 -> ₦234
+ const ev1=calculateTicketPricing({
+  items:[{ticketId:"t1",name:"Standard",quantity:1,pricePerUnit:20000,subtotalAmount:20000,commissionType:"ADD_ON"}],
+  fees:{eventCommission:15,ticketFeesEnabled:true,ticketFeeMode:"ORGANISER_CHOICE",ticketFixedFeeCents:0,ticketFeeCapCents:null},
+  currency:{code:"NGN",symbol:"₦"},
+  passGatewayFeeToBuyer:true,
+ });
+ assert.equal(ev1.totalAmount,23400);
+ assert.equal(ev1.gatewayFeeAmount,400);
+ assert.equal(ev1.subtotalAmount+ev1.buyerFeeAmount+ev1.gatewayFeeAmount,ev1.totalAmount);
+
+ // Event ticket: ₦1,000 ABSORB_BY_ORGANISER -> raw Paystack ₦1,015.23 (.23) -> ₦1,016
+ const ev2=calculateTicketPricing({
+  items:[{ticketId:"t2",name:"VIP",quantity:1,pricePerUnit:100000,subtotalAmount:100000,commissionType:"DEDUCT_FROM_PRICE"}],
+  fees:{eventCommission:15,ticketFeesEnabled:true,ticketFeeMode:"ABSORB_BY_ORGANISER",ticketFixedFeeCents:0,ticketFeeCapCents:null},
+  currency:{code:"NGN",symbol:"₦"},
+  passGatewayFeeToBuyer:true,
+ });
+ assert.equal(ev2.totalAmount,101600);
+ assert.equal(ev2.subtotalAmount+ev2.buyerFeeAmount+ev2.gatewayFeeAmount,ev2.totalAmount);
+
+ // Event ticket: ₦200 ABSORB_BY_ORGANISER -> raw Paystack ₦203.05 (.05) -> ₦204
+ const ev3=calculateTicketPricing({
+  items:[{ticketId:"t3",name:"Basic",quantity:1,pricePerUnit:20000,subtotalAmount:20000,commissionType:"DEDUCT_FROM_PRICE"}],
+  fees:{eventCommission:15,ticketFeesEnabled:true,ticketFeeMode:"ABSORB_BY_ORGANISER",ticketFixedFeeCents:0,ticketFeeCapCents:null},
+  currency:{code:"NGN",symbol:"₦"},
+  passGatewayFeeToBuyer:true,
+ });
+ assert.equal(ev3.totalAmount,20400);
+ assert.equal(ev3.subtotalAmount+ev3.buyerFeeAmount+ev3.gatewayFeeAmount,ev3.totalAmount);
+
+ // Event ticket: ₦333 PASS_TO_BUYER (15% raw ₦49.95 -> ₦50)
+ const ev4With=calculateTicketPricing({
+  items:[{ticketId:"t4",name:"Pass",quantity:1,pricePerUnit:33300,subtotalAmount:33300,commissionType:"ADD_ON"}],
+  fees:{eventCommission:15,ticketFeesEnabled:true,ticketFeeMode:"PASS_TO_BUYER",ticketFixedFeeCents:0,ticketFeeCapCents:null},
+  currency:{code:"NGN",symbol:"₦"},
+  passGatewayFeeToBuyer:true,
+ });
+ assert.equal(ev4With.buyerFeeAmount,5000);
+ assert.equal(ev4With.gatewayFeeAmount,600);
+ assert.equal(ev4With.totalAmount,38900);
+ assert.equal(ev4With.platformFeeAmount,ev4With.buyerFeeAmount+ev4With.organiserFeeAmount);
+
+ const ev4NoGw=calculateTicketPricing({
+  items:[{ticketId:"t4",name:"Pass",quantity:1,pricePerUnit:33300,subtotalAmount:33300,commissionType:"ADD_ON"}],
+  fees:{eventCommission:15,ticketFeesEnabled:true,ticketFeeMode:"PASS_TO_BUYER",ticketFixedFeeCents:0,ticketFeeCapCents:null},
+  currency:{code:"NGN",symbol:"₦"},
+  passGatewayFeeToBuyer:false,
+ });
+ assert.equal(ev4NoGw.buyerFeeAmount,5000);
+ assert.equal(ev4NoGw.gatewayFeeAmount,0);
+ assert.equal(ev4NoGw.totalAmount,38300);
+
+ // Event Center: ₦100 PASS_TO_BUYER (15% = ₦115 base, raw Paystack ₦116.76 -> ₦117)
+ const vc1=calculateEventCenterPricing({
+  subtotalAmount:100,fees:{eventCenterCommission:15},feeCollectionMode:"PASS_TO_BUYER",passGatewayFeeToBuyer:true,
+ });
+ assert.equal(vc1.totalAmount,117);
+ assert.equal(vc1.gatewayFeeAmount,2);
+ assert.equal(Math.round((vc1.subtotalAmount+vc1.buyerFeeAmount+vc1.gatewayFeeAmount)*100),Math.round(vc1.totalAmount*100));
+
+ // Event Center: ₦333 PASS_TO_BUYER (15% raw ₦49.95 -> ₦50, no gateway)
+ const vc2=calculateEventCenterPricing({
+  subtotalAmount:333,fees:{eventCenterCommission:15},feeCollectionMode:"PASS_TO_BUYER",passGatewayFeeToBuyer:false,
+ });
+ assert.equal(vc2.buyerFeeAmount,50);
+ assert.equal(vc2.totalAmount,383);
+ assert.equal(vc2.platformFeeAmount,vc2.buyerFeeAmount+vc2.organiserFeeAmount);
+
+ // Exact whole unit & free orders stay exact
+ const vcWhole=calculateEventCenterPricing({
+  subtotalAmount:100,fees:{eventCenterCommission:15},feeCollectionMode:"ABSORB_BY_ORGANISER",passGatewayFeeToBuyer:false,
+ });
+ assert.equal(vcWhole.totalAmount,100);
+ const evFree=calculateTicketPricing({
+  items:[{ticketId:"tf",name:"Free",quantity:1,pricePerUnit:0,subtotalAmount:0,commissionType:"ADD_ON"}],
+  fees:{eventCommission:15,ticketFeesEnabled:true,ticketFeeMode:"PASS_TO_BUYER",ticketFixedFeeCents:0,ticketFeeCapCents:null},
+  currency:{code:"NGN",symbol:"₦"},
+  passGatewayFeeToBuyer:true,
+ });
+ assert.equal(evFree.totalAmount,0);
+
+ // Any non-zero or fractional kobo (e.g. 3 kobo, ₦100.03, 10000.3 kobo) rounds UP to nearest 100 kobo
+ assert.equal(roundUpToWholeUnitMinor(3),100);
+ assert.equal(roundUpToWholeUnitMinor(10003),10100);
+ assert.equal(roundUpToWholeUnitMinor(10000.3),10100);
+ assert.equal(roundUpToWholeUnitMinor(10000),10000);
+ assert.equal(roundUpToWholeUnitMinor(0),0);
+
+ const vc3Kobo=calculateEventCenterPricing({
+  subtotalAmount:100.03,fees:{eventCenterCommission:15},feeCollectionMode:"ABSORB_BY_ORGANISER",passGatewayFeeToBuyer:false,
+ });
+ assert.equal(Math.round(vc3Kobo.totalAmount*100)%100,0);
+ assert.equal(vc3Kobo.totalAmount,101);
+
+ const ev3Kobo=calculateTicketPricing({
+  items:[{ticketId:"t3k",name:"Kobo",quantity:1,pricePerUnit:10003,subtotalAmount:10003,commissionType:"DEDUCT_FROM_PRICE"}],
+  fees:{eventCommission:15,ticketFeesEnabled:true,ticketFeeMode:"ABSORB_BY_ORGANISER",ticketFixedFeeCents:0,ticketFeeCapCents:null},
+  currency:{code:"NGN",symbol:"₦"},
+  passGatewayFeeToBuyer:false,
+ });
+ assert.equal(ev3Kobo.totalAmount%100,0);
+ assert.equal(ev3Kobo.totalAmount,10100);
 });
 test("completePayment persists Paystack channel onto booking.paymentChannel",async()=>{
  transaction();
@@ -166,4 +272,74 @@ test("verifyBooking returns 404 instead of 502 when Paystack reports transaction
  assert.equal(res.code,404);
  assert.equal(res.body.success,false);
  assert.match(res.body.message,/No payment has been started/i);
+});
+test("reserveEventBooking rejects a FREE ticket whose salesEndAt has elapsed",async()=>{
+ transaction();
+ mock.method(Ticket,"findOneAndUpdate",async()=>({
+  _id:id,
+  name:"Free Tier",
+  ticketType:"FREE",
+  salesStartAt:new Date(Date.now()-86400000*2),
+  salesEndAt:new Date(Date.now()-1000),
+ }));
+ mock.method(EventBooking.prototype,"save",async()=>assert.fail("must not save expired free booking"));
+ await assert.rejects(
+  safety.reserveEventBooking({
+   eventId:id,
+   buyer:id,
+   items:[{ticketId:id,name:"Free Tier",quantity:1}],
+   paymentStatus:"COMPLETED",
+   paymentMethod:"FREE",
+   totalAmount:0,
+  }),
+  {statusCode:409,message:/Ticket sales are closed/}
+ );
+});
+test("createBooking rejects a FREE ticket when salesEndAt equals or precedes now",async()=>{
+ const {createBooking}=require("../controllers/client/eventBooking.controller");
+ const eventCheckoutAttempt=require("../services/eventCheckoutAttempt.service");
+ const EventSettings=require("../models/management/eventSettings.schema");
+ const geographyService=require("../services/management/geography.service");
+ const now=Date.now();
+ const origDate=global.Date;
+ class FixedDate extends origDate{
+  constructor(...args){super(...(args.length?args:[now]))}
+  static now(){return now}
+ }
+ global.Date=FixedDate;
+ try{
+  mock.method(eventCheckoutAttempt,"findAttempt",async()=>null);
+  mock.method(User,"findById",()=>query({firstName:"Ada",surname:"Lovelace",email:"ada@example.com"}));
+  mock.method(Event,"findById",()=>query({_id:id,status:"LISTED",managementLocation:null}));
+  mock.method(EventSettings,"getSingleton",async()=>({toObject:()=>({general:{},ticketing:{maxTicketsPerOrder:10}})}));
+  mock.method(geographyService,"settingsFor",async()=>({values:{defaultTimezone:"Africa/Lagos",defaultCurrency:"NGN",onSiteTicketsEnabled:true,maxTicketsPerOrder:10}}));
+  mock.method(Ticket,"findById",()=>query({
+   _id:id,
+   eventId:id,
+   name:"Free Tier",
+   ticketType:"FREE",
+   totalQuantity:10,
+   soldQuantity:0,
+   perTransactionLimit:{min:1,max:10},
+   salesStartAt:new origDate(now-3600000),
+   salesEndAt:new origDate(now),
+   currency:{code:"NGN",symbol:"₦"},
+   updatedAt:new origDate(now-7200000),
+  }));
+  const res=response();
+  await createBooking({
+   user:{id},
+   body:{
+    eventId:id,
+    paymentMethod:"FREE",
+    idempotencyKey:"free_boundary_attempt_123456",
+    items:[{product:id,quantity:1,pricePerUnit:0}],
+   },
+  },res);
+  assert.equal(res.code,400);
+  assert.equal(res.body.success,false);
+  assert.match(res.body.message,/have ended/i);
+ }finally{
+  global.Date=origDate;
+ }
 });

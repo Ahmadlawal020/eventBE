@@ -1,4 +1,5 @@
 const asyncHandler = require("express-async-handler");
+const crypto = require("crypto");
 const mongoose = require("mongoose");
 const ReferralEarning = require("../../models/client/referralEarning.schema");
 const ReferralPayout = require("../../models/client/referralPayout.schema");
@@ -19,6 +20,10 @@ const boundedInteger = (value, fallback, maximum) => {
   return Number.isInteger(parsed) && parsed > 0 ? Math.min(parsed, maximum) : fallback;
 };
 const round2 = (n) => Math.round(Number(n || 0) * 100) / 100;
+const toMinor = (n) => Math.round(Number(n || 0) * 100);
+const fromMinor = (m) => Math.round(Number(m || 0)) / 100;
+const REFERRAL_TRANSFER_LEASE_MS = 120000;
+const IN_FLIGHT_TRANSFER_STATUSES = ["submitting", "pending", "otp"];
 
 function serializeReferralPayout(p) {
   return {
@@ -63,47 +68,99 @@ async function executeReferralPaystackTransfer(
     );
   }
 
-  payout.bankDetails = {
+  const bankSnapshot = {
     bankName: bank.bankName || "",
     bankCode: bank.bankCode || "",
     accountName: bank.accountName || "",
     accountNumber: bank.accountNumber || "",
   };
-  if (!payout.paystackTransfer) {
-    payout.paystackTransfer = {};
+
+  const now = new Date();
+  const leaseToken = crypto.randomBytes(16).toString("hex");
+  const leaseUntil = new Date(now.getTime() + REFERRAL_TRANSFER_LEASE_MS);
+  const nextSeq = Number(payout.paystackTransfer?.attemptSequence || 0) + 1;
+  const reference = `refpay_${String(payout._id).slice(-12).toLowerCase()}_a${nextSeq}`;
+
+  const setPatch = {
+    bankDetails: bankSnapshot,
+    settlementMethod: "PAYSTACK_TRANSFER",
+    "paystackTransfer.status": "submitting",
+    "paystackTransfer.reference": reference,
+    "paystackTransfer.leaseToken": leaseToken,
+    "paystackTransfer.leaseUntil": leaseUntil,
+    "paystackTransfer.attemptSequence": nextSeq,
+    "paystackTransfer.initiatedAt": now,
+    "paystackTransfer.initiatedBy": staffActor,
+    "paystackTransfer.lastError": "",
+  };
+  if (typeof notes === "string" && notes.trim()) {
+    setPatch.notes = notes.trim().slice(0, 2000);
   }
 
+  const claimed = await ReferralPayout.findOneAndUpdate(
+    {
+      _id: payout._id,
+      status: "REQUESTED",
+      "paystackTransfer.status": { $nin: ["submitting", "pending", "otp", "success"] },
+      $or: [
+        { "paystackTransfer.leaseUntil": { $exists: false } },
+        { "paystackTransfer.leaseUntil": null },
+        { "paystackTransfer.leaseUntil": { $lte: now } },
+      ],
+    },
+    {
+      $set: setPatch,
+      $inc: { "paystackTransfer.attempts": 1 },
+    },
+    { new: true },
+  );
+
+  if (!claimed) {
+    throw Object.assign(
+      new Error("A Paystack transfer is already being submitted or awaiting confirmation for this payout."),
+      { statusCode: 409 },
+    );
+  }
+
+  if (!claimed.paystackTransfer) {
+    claimed.paystackTransfer = {};
+  }
+
+  let transferInvoked = false;
   try {
     const canReuseUserRecipient =
       referrer?.referralRecipientCode &&
-      referrer?.referralBankDetails?.accountNumber === bank.accountNumber &&
-      referrer?.referralBankDetails?.bankCode === bank.bankCode;
+      referrer?.referralBankDetails?.accountNumber === bankSnapshot.accountNumber &&
+      referrer?.referralBankDetails?.bankCode === bankSnapshot.bankCode;
 
     let recipientCode =
-      payout.paystackTransfer.recipientCode ||
+      claimed.paystackTransfer.recipientCode ||
       (canReuseUserRecipient ? referrer.referralRecipientCode : null);
 
     if (!recipientCode) {
       const fallbackName =
         `${referrer?.firstName || ""} ${referrer?.surname || ""}`.trim() || "Munasaba Affiliate";
       const recipient = await gateway.createTransferRecipient({
-        accountName: bank.accountName || fallbackName,
-        accountNumber: bank.accountNumber,
-        bankCode: bank.bankCode,
+        accountName: bankSnapshot.accountName || fallbackName,
+        accountNumber: bankSnapshot.accountNumber,
+        bankCode: bankSnapshot.bankCode,
         currency: "NGN",
       });
       recipientCode = recipient?.recipient_code;
       if (!recipientCode) {
         throw new Error("Paystack did not return a transfer recipient code.");
       }
-      payout.paystackTransfer.recipientCode = recipientCode;
-      await User.findByIdAndUpdate(payout.referrer, {
+      claimed.paystackTransfer.recipientCode = recipientCode;
+      await User.findByIdAndUpdate(claimed.referrer, {
         $set: { referralRecipientCode: recipientCode },
       });
     }
 
-    const reference = `refpay_${String(payout._id).slice(-12).toLowerCase()}_${Date.now().toString(36)}`;
-    const amountMinor = Math.round(Number(payout.amount) * 100);
+    const amountMinor =
+      Number.isInteger(claimed.amountMinor) && claimed.amountMinor > 0
+        ? claimed.amountMinor
+        : toMinor(claimed.amount);
+    transferInvoked = true;
     const transfer = await gateway.transferToOrganiser({
       amount: amountMinor,
       currency: "NGN",
@@ -113,65 +170,74 @@ async function executeReferralPaystackTransfer(
     });
 
     const providerStatus = String(transfer?.status || "").toLowerCase();
-    payout.settlementMethod = "PAYSTACK_TRANSFER";
-    payout.paystackTransfer.transferCode =
-      transfer?.transfer_code || payout.paystackTransfer.transferCode || null;
-    payout.paystackTransfer.reference = reference;
-    payout.paystackTransfer.status = providerStatus || "pending";
-    payout.paystackTransfer.initiatedAt = new Date();
-    payout.paystackTransfer.initiatedBy = staffActor;
-    payout.paystackTransfer.attempts = Number(payout.paystackTransfer.attempts || 0) + 1;
-    payout.paystackTransfer.lastError = "";
-    if (typeof notes === "string" && notes.trim()) {
-      payout.notes = notes.trim().slice(0, 2000);
-    }
+    claimed.settlementMethod = "PAYSTACK_TRANSFER";
+    claimed.paystackTransfer.transferCode =
+      transfer?.transfer_code || claimed.paystackTransfer.transferCode || null;
+    claimed.paystackTransfer.reference = reference;
+    claimed.paystackTransfer.leaseToken = null;
+    claimed.paystackTransfer.leaseUntil = null;
+    claimed.paystackTransfer.lastError = "";
 
     if (providerStatus === "success") {
-      payout.status = "PAID";
-      payout.paidAt = new Date();
-      payout.processedBy = staffActor;
-      payout.settlementReference = reference;
-      await payout.save();
-      await notifyReferralPayoutPaid(payout, reference);
-      return { payout, requiresOtp: false, transferCode: payout.paystackTransfer.transferCode, providerStatus };
+      claimed.paystackTransfer.status = "success";
+      claimed.status = "PAID";
+      claimed.paidAt = new Date();
+      claimed.processedBy = staffActor;
+      claimed.settlementReference = reference;
+      await claimed.save();
+      await require("../../services/management/financialLedger.service")
+        .recordReferralPayoutLedger({ payout: claimed, settlementMethod: "PAYSTACK_TRANSFER", actorId: staffActor })
+        .catch((err) => console.warn("[LEDGER REFERRAL PAYOUT]", err?.message || err));
+      await notifyReferralPayoutPaid(claimed, reference);
+      return { payout: claimed, requiresOtp: false, transferCode: claimed.paystackTransfer.transferCode, providerStatus };
     }
 
     if (providerStatus === "otp") {
-      payout.paystackTransfer.status = "otp";
-      await payout.save();
+      claimed.paystackTransfer.status = "otp";
+      await claimed.save();
       return {
-        payout,
+        payout: claimed,
         requiresOtp: true,
-        transferCode: payout.paystackTransfer.transferCode,
+        transferCode: claimed.paystackTransfer.transferCode,
         providerStatus,
       };
     }
 
     if (["failed", "reversed"].includes(providerStatus)) {
       const failMsg = transfer?.reason || `Paystack returned status "${providerStatus}".`;
-      payout.paystackTransfer.lastError = failMsg;
-      await payout.save();
+      claimed.paystackTransfer.status = providerStatus;
+      claimed.paystackTransfer.lastError = failMsg;
+      await claimed.save();
       throw Object.assign(new Error(failMsg), { statusCode: 502 });
     }
 
-    payout.paystackTransfer.status = "pending";
-    await payout.save();
+    claimed.paystackTransfer.status = "pending";
+    await claimed.save();
     return {
-      payout,
+      payout: claimed,
       requiresOtp: false,
-      transferCode: payout.paystackTransfer.transferCode,
+      transferCode: claimed.paystackTransfer.transferCode,
       providerStatus: providerStatus || "pending",
     };
   } catch (error) {
     const message = error.response?.data?.message || error.message || "Paystack transfer failed.";
-    if (!payout.paystackTransfer.lastError) {
-      payout.paystackTransfer.lastError = String(message).slice(0, 1000);
-      await payout.save().catch(() => {});
+    const providerHttpStatus = error.response?.status;
+    claimed.paystackTransfer.leaseToken = null;
+    claimed.paystackTransfer.leaseUntil = null;
+    if (!claimed.paystackTransfer.lastError) {
+      claimed.paystackTransfer.lastError = String(message).slice(0, 1000);
     }
+    const isDefinitiveFailure =
+      !transferInvoked ||
+      (providerHttpStatus && providerHttpStatus >= 400 && providerHttpStatus < 500) ||
+      ["failed", "reversed"].includes(claimed.paystackTransfer.status);
+    if (!["failed", "reversed"].includes(claimed.paystackTransfer.status)) {
+      claimed.paystackTransfer.status = isDefinitiveFailure ? "failed" : "pending";
+    }
+    await claimed.save().catch(() => {});
     if (error.statusCode) throw error;
-    const providerStatus = error.response?.status;
     throw Object.assign(new Error(message), {
-      statusCode: providerStatus && providerStatus >= 400 && providerStatus < 500 ? 400 : 502,
+      statusCode: providerHttpStatus && providerHttpStatus >= 400 && providerHttpStatus < 500 ? 400 : 502,
     });
   }
 }
@@ -571,14 +637,18 @@ const getAdminReferrerDetails = asyncHandler(async (req, res) => {
     { completedEarnings: 0, pendingEarnings: 0, refundedEarnings: 0, salesVolume: 0, platformFeeVolume: 0, transactions: 0 },
   );
 
-  const paidOut = round2(
-    payouts.filter((p) => p.status === "PAID").reduce((s, p) => s + Number(p.amount || 0), 0),
-  );
-  const requestedPayouts = round2(
-    payouts.filter((p) => p.status === "REQUESTED").reduce((s, p) => s + Number(p.amount || 0), 0),
-  );
-  const unpaidBalance = Math.max(0, round2(totals.completedEarnings - paidOut));
-  const availableUnrequestedBalance = Math.max(0, round2(unpaidBalance - requestedPayouts));
+  const paidOutMinor = payouts
+    .filter((p) => p.status === "PAID")
+    .reduce((s, p) => s + toMinor(p.amount), 0);
+  const requestedMinor = payouts
+    .filter((p) => p.status === "REQUESTED")
+    .reduce((s, p) => s + toMinor(p.amount), 0);
+  const completedMinor = toMinor(totals.completedEarnings);
+  const paidOut = fromMinor(paidOutMinor);
+  const requestedPayouts = fromMinor(requestedMinor);
+  const unpaidBalance = fromMinor(Math.max(0, completedMinor - paidOutMinor));
+  const availableUnrequestedBalance = fromMinor(Math.max(0, completedMinor - paidOutMinor - requestedMinor));
+  const clawbackDebt = fromMinor(Math.max(0, paidOutMinor - completedMinor));
 
   res.json({
     success: true,
@@ -606,6 +676,7 @@ const getAdminReferrerDetails = asyncHandler(async (req, res) => {
         requestedPayouts,
         unpaidBalance,
         availableUnrequestedBalance,
+        clawbackDebt,
       },
       referrals,
       recentEarnings,
@@ -704,15 +775,23 @@ const createDirectReferralPayout = asyncHandler(async (req, res) => {
     ]),
   ]);
 
-  const totalEarned = round2(earnAgg[0]?.total || 0);
-  const reserved = round2(paidAgg[0]?.reserved || 0);
-  const availableToSettleDirectly = Math.max(0, round2(totalEarned - reserved));
+  const totalEarnedMinor = toMinor(earnAgg[0]?.total || 0);
+  const reservedMinor = toMinor(paidAgg[0]?.reserved || 0);
+  const availableMinor = Math.max(0, totalEarnedMinor - reservedMinor);
+  const availableToSettleDirectly = fromMinor(availableMinor);
 
-  const payoutAmount = round2(amount);
-  if (!Number.isFinite(payoutAmount) || payoutAmount <= 0) {
+  const payoutAmountMinor = toMinor(amount);
+  const payoutAmount = fromMinor(payoutAmountMinor);
+  if (!Number.isFinite(payoutAmountMinor) || payoutAmountMinor <= 0) {
     return res.status(400).json({ success: false, message: "Enter a valid payout amount greater than zero." });
   }
-  if (payoutAmount > availableToSettleDirectly) {
+  if (!isManual && payoutAmountMinor < 10000) {
+    return res.status(400).json({
+      success: false,
+      message: "Paystack transfers require a minimum of NGN 100.",
+    });
+  }
+  if (payoutAmountMinor > availableMinor) {
     return res.status(409).json({
       success: false,
       message: `Amount (NGN ${payoutAmount.toLocaleString()}) exceeds unrequested unpaid balance (NGN ${availableToSettleDirectly.toLocaleString()}). Settle any open payout request below first.`,
@@ -738,6 +817,7 @@ const createDirectReferralPayout = asyncHandler(async (req, res) => {
       created = await ReferralPayout.create({
         referrer: referrerId,
         amount: payoutAmount,
+        amountMinor: payoutAmountMinor,
         currency: "NGN",
         status: "REQUESTED",
         requestedByRole: "ADMIN",
@@ -817,6 +897,7 @@ const createDirectReferralPayout = asyncHandler(async (req, res) => {
     const created = await ReferralPayout.create({
       referrer: referrerId,
       amount: payoutAmount,
+      amountMinor: payoutAmountMinor,
       currency: "NGN",
       status: "PAID",
       requestedByRole: "ADMIN",
@@ -833,6 +914,10 @@ const createDirectReferralPayout = asyncHandler(async (req, res) => {
       processedBy: staffActor,
       paidAt: now,
     });
+
+    await require("../../services/management/financialLedger.service")
+      .recordReferralPayoutLedger({ payout: created, settlementMethod: "MANUAL", actorId: staffActor })
+      .catch((err) => console.warn("[LEDGER REFERRAL MANUAL PAYOUT]", err?.message || err));
 
     await recordAdminAction({
       req,
@@ -954,10 +1039,10 @@ const settleOrRejectReferralPayout = asyncHandler(async (req, res) => {
   }
 
   if (action === "REJECT") {
-    if (payout.paystackTransfer?.status === "pending") {
+    if (IN_FLIGHT_TRANSFER_STATUSES.includes(payout.paystackTransfer?.status)) {
       return res.status(409).json({
         success: false,
-        message: "Cannot decline a payout while a Paystack transfer is pending confirmation. Sync transfer status first.",
+        message: "Cannot decline a payout while a Paystack transfer is in progress or awaiting OTP confirmation. Sync or resolve transfer status first.",
       });
     }
     const reasonText = typeof notes === "string" ? notes.trim() : "";
@@ -994,10 +1079,10 @@ const settleOrRejectReferralPayout = asyncHandler(async (req, res) => {
   }
 
   if (action === "INITIATE_TRANSFER") {
-    if (payout.paystackTransfer?.status === "pending") {
+    if (["submitting", "pending"].includes(payout.paystackTransfer?.status)) {
       return res.status(409).json({
         success: false,
-        message: "A Paystack transfer is already pending confirmation. Sync transfer status first.",
+        message: "A Paystack transfer is already being submitted or awaiting confirmation. Sync transfer status first.",
       });
     }
     if (payout.paystackTransfer?.status === "otp" && payout.paystackTransfer?.transferCode) {
@@ -1022,13 +1107,25 @@ const settleOrRejectReferralPayout = asyncHandler(async (req, res) => {
         { $group: { _id: null, total: { $sum: "$amount" } } },
       ]),
     ]);
-    const liveCompleted = round2(earnAgg[0]?.total || 0);
-    const livePaid = round2(paidAgg[0]?.total || 0);
-    const liveUnpaid = Math.max(0, round2(liveCompleted - livePaid));
-    if (round2(payout.amount) > liveUnpaid) {
+    const liveCompletedMinor = toMinor(earnAgg[0]?.total || 0);
+    const livePaidMinor = toMinor(paidAgg[0]?.total || 0);
+    const liveUnpaidMinor = Math.max(0, liveCompletedMinor - livePaidMinor);
+    const payoutMinor =
+      Number.isInteger(payout.amountMinor) && payout.amountMinor > 0
+        ? payout.amountMinor
+        : toMinor(payout.amount);
+    if (payoutMinor < 10000) {
+      return res.status(400).json({
+        success: false,
+        message: "Paystack transfers require a minimum of NGN 100.",
+      });
+    }
+    if (payoutMinor > liveUnpaidMinor) {
+      const payoutMajor = fromMinor(payoutMinor);
+      const liveUnpaid = fromMinor(liveUnpaidMinor);
       return res.status(409).json({
         success: false,
-        message: `Requested amount (NGN ${round2(payout.amount).toLocaleString()}) exceeds the affiliate's current unpaid balance (NGN ${liveUnpaid.toLocaleString()}), likely due to a recent refund. Decline this request so they can withdraw their updated balance.`,
+        message: `Requested amount (NGN ${payoutMajor.toLocaleString()}) exceeds the affiliate's current unpaid balance (NGN ${liveUnpaid.toLocaleString()}), likely due to a recent refund. Decline this request so they can withdraw their updated balance.`,
       });
     }
 
@@ -1113,6 +1210,9 @@ const settleOrRejectReferralPayout = asyncHandler(async (req, res) => {
         payout.paidAt = new Date();
         payout.processedBy = staffActor;
         await payout.save();
+        await require("../../services/management/financialLedger.service")
+          .recordReferralPayoutLedger({ payout, settlementMethod: "PAYSTACK_TRANSFER", actorId: staffActor })
+          .catch((err) => console.warn("[LEDGER REFERRAL PAYOUT]", err?.message || err));
         await notifyReferralPayoutPaid(payout, refStr);
       } else if (["failed", "reversed"].includes(providerStatus)) {
         const failMsg = transfer?.reason || `Paystack returned status "${providerStatus}".`;
@@ -1200,6 +1300,9 @@ const settleOrRejectReferralPayout = asyncHandler(async (req, res) => {
         payout.processedBy = staffActor;
         payout.paystackTransfer.lastError = "";
         await payout.save();
+        await require("../../services/management/financialLedger.service")
+          .recordReferralPayoutLedger({ payout, settlementMethod: "PAYSTACK_TRANSFER", actorId: staffActor })
+          .catch((err) => console.warn("[LEDGER REFERRAL PAYOUT]", err?.message || err));
         await notifyReferralPayoutPaid(payout, reference);
         await recordAdminAction({
           req,
@@ -1237,6 +1340,12 @@ const settleOrRejectReferralPayout = asyncHandler(async (req, res) => {
   }
 
   // action === "SETTLE" (manual receipt fallback)
+  if (IN_FLIGHT_TRANSFER_STATUSES.includes(payout.paystackTransfer?.status)) {
+    return res.status(409).json({
+      success: false,
+      message: "Cannot manually settle this payout while a Paystack transfer is in progress or awaiting OTP confirmation.",
+    });
+  }
   const refStr = typeof settlementReference === "string" ? settlementReference.trim() : "";
   if (refStr.length < 4 || refStr.length > 200) {
     return res.status(400).json({
@@ -1261,13 +1370,19 @@ const settleOrRejectReferralPayout = asyncHandler(async (req, res) => {
       { $group: { _id: null, total: { $sum: "$amount" } } },
     ]),
   ]);
-  const liveCompleted = round2(earnAgg[0]?.total || 0);
-  const livePaid = round2(paidAgg[0]?.total || 0);
-  const liveUnpaid = Math.max(0, round2(liveCompleted - livePaid));
-  if (round2(payout.amount) > liveUnpaid) {
+  const liveCompletedMinor = toMinor(earnAgg[0]?.total || 0);
+  const livePaidMinor = toMinor(paidAgg[0]?.total || 0);
+  const liveUnpaidMinor = Math.max(0, liveCompletedMinor - livePaidMinor);
+  const payoutMinor =
+    Number.isInteger(payout.amountMinor) && payout.amountMinor > 0
+      ? payout.amountMinor
+      : toMinor(payout.amount);
+  if (payoutMinor > liveUnpaidMinor) {
+    const payoutMajor = fromMinor(payoutMinor);
+    const liveUnpaid = fromMinor(liveUnpaidMinor);
     return res.status(409).json({
       success: false,
-      message: `Requested amount (NGN ${round2(payout.amount).toLocaleString()}) exceeds the affiliate's current unpaid balance (NGN ${liveUnpaid.toLocaleString()}), likely due to a recent refund. Decline this request so they can withdraw their updated balance.`,
+      message: `Requested amount (NGN ${payoutMajor.toLocaleString()}) exceeds the affiliate's current unpaid balance (NGN ${liveUnpaid.toLocaleString()}), likely due to a recent refund. Decline this request so they can withdraw their updated balance.`,
     });
   }
 
@@ -1287,6 +1402,10 @@ const settleOrRejectReferralPayout = asyncHandler(async (req, res) => {
     payout.processedBy = staffActor;
     payout.paidAt = new Date();
     await payout.save();
+
+    await require("../../services/management/financialLedger.service")
+      .recordReferralPayoutLedger({ payout, settlementMethod: "MANUAL", actorId: staffActor })
+      .catch((err) => console.warn("[LEDGER REFERRAL MANUAL PAYOUT]", err?.message || err));
 
     await recordAdminAction({
       req,

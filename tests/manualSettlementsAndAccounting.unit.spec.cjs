@@ -17,6 +17,7 @@ const EventPayout = require("../models/client/eventPayout.schema");
 const UserEventTicket = require("../models/client/userEventTicket.schema");
 const ReferralEarning = require("../models/client/referralEarning.schema");
 const ReferralPayout = require("../models/client/referralPayout.schema");
+const ReferralPolicy = require("../models/management/referralPolicy.schema");
 const EventRefund = require("../models/client/eventRefund.schema");
 const EventCenterRefund = require("../models/client/eventCenterRefund.schema");
 const User = require("../models/client/user.schema");
@@ -100,7 +101,28 @@ test("requestReferralPayout enforces linked bank account & available balance, an
   const origPayoutExists = ReferralPayout.exists;
   const origPayoutCreate = ReferralPayout.create;
   const origPayoutFindOne = ReferralPayout.findOne;
+  const origPolicyFindOne = ReferralPolicy.findOne;
+  const origPolicyFind = ReferralPolicy.find;
   const origPrivateUrl = cloudinary.utils.private_download_url;
+
+  const globalPolicy = {
+    key: "GLOBAL",
+    scope: "GLOBAL",
+    version: 1,
+    revisions: [
+      {
+        version: 1,
+        effectiveAt: new Date(0),
+        commissionPercentage: 5,
+        duration: { value: 90, unit: "DAYS" },
+        entryWindow: { value: 14, unit: "DAYS" },
+        minPayoutMinor: 500000,
+        status: "ACTIVE",
+        userIds: [],
+        priority: 0,
+      },
+    ],
+  };
 
   t.after(() => {
     User.findById = origFindById;
@@ -109,8 +131,13 @@ test("requestReferralPayout enforces linked bank account & available balance, an
     ReferralPayout.exists = origPayoutExists;
     ReferralPayout.create = origPayoutCreate;
     ReferralPayout.findOne = origPayoutFindOne;
+    ReferralPolicy.findOne = origPolicyFindOne;
+    ReferralPolicy.find = origPolicyFind;
     cloudinary.utils.private_download_url = origPrivateUrl;
   });
+
+  ReferralPolicy.findOne = () => ({ lean: async () => globalPolicy });
+  ReferralPolicy.find = () => ({ lean: async () => [globalPolicy] });
 
   // 1. Rejects when no bank account connected
   User.findById = () => ({
@@ -1014,4 +1041,441 @@ test("initiateVenuePayoutTransfer and finalizeVenuePayoutTransfer settle venue p
   assert.equal(finalRes.payout.status, "SUCCESS");
   assert.equal(finalRes.payout.settlementReference, transferArgs.reference);
   assert.ok(finalRes.payout.settledAt instanceof Date);
+});
+
+test("computeManagementAccountingSummary exposes complete throughput, ecosystem, organiser pipeline, referral, refund, and ratio metrics with inclusive toDate", async (t) => {
+  const originals = {
+    eb: EventBooking.aggregate,
+    ecb: EventCenterBooking.aggregate,
+    vrc: VenueRescheduleCheckout.aggregate,
+    vp: VenuePayout.aggregate,
+    ep: EventPayout.aggregate,
+    epFind: EventPayout.find,
+    uet: UserEventTicket.aggregate,
+    re: ReferralEarning.aggregate,
+    rp: ReferralPayout.aggregate,
+    er: EventRefund.aggregate,
+    ecr: EventCenterRefund.aggregate,
+  };
+  t.after(() => {
+    EventBooking.aggregate = originals.eb;
+    EventCenterBooking.aggregate = originals.ecb;
+    VenueRescheduleCheckout.aggregate = originals.vrc;
+    VenuePayout.aggregate = originals.vp;
+    EventPayout.aggregate = originals.ep;
+    EventPayout.find = originals.epFind;
+    UserEventTicket.aggregate = originals.uet;
+    ReferralEarning.aggregate = originals.re;
+    ReferralPayout.aggregate = originals.rp;
+    EventRefund.aggregate = originals.er;
+    EventCenterRefund.aggregate = originals.ecr;
+  });
+
+  EventPayout.find = () => ({ select: () => ({ lean: async () => [] }) });
+
+  let capturedToDate = null;
+  let ebCall = 0;
+  EventBooking.aggregate = async (pipeline) => {
+    ebCall += 1;
+    if (ebCall === 1) {
+      capturedToDate = pipeline[0]?.$match?.createdAt?.$lte || null;
+      return [
+        {
+          _id: "NGN",
+          count: 5,
+          grossMinor: 30_000_000, // 300,000
+          onlineGrossMinor: 20_000_000, // 200,000
+          onlineCount: 3,
+          manualGrossMinor: 6_000_000, // 60,000
+          manualCount: 1,
+          merchantGrossMinor: 4_000_000, // 40,000
+          merchantCount: 1,
+          ticketsSoldCount: 12,
+          platformFeeMinor: 3_000_000, // 30,000
+          gatewayFeeMinor: 300_000, // 3,000
+          buyerGatewayFeeMinor: 300_000, // 3,000
+          organiserShareMinor: 27_000_000, // 270,000
+          splitOrganiserShareMinor: 9_000_000, // 90,000
+          manualOrganiserShareMinor: 6_000_000, // 60,000
+          escrowOrganiserShareMinor: 12_000_000, // 120,000
+        },
+      ];
+    }
+    if (ebCall === 2) {
+      return [
+        {
+          _id: "NGN",
+          count: 1,
+          cancelledCount: 2,
+          cancelledGrossMinor: 5_000_000, // 50,000
+          cancelledOnlineGrossMinor: 4_000_000, // 40,000
+          retainedFeeMinor: 500_000, // 5,000
+          gatewayFeeMinor: 0,
+          buyerGatewayFeeMinor: 0,
+          missingGatewayFeeCount: 0,
+        },
+      ];
+    }
+    if (ebCall === 3) {
+      return [{ _id: "NGN", pendingMinor: 1_000_000, pendingCount: 1, settledMinor: 2_000_000, settledCount: 1 }];
+    }
+    return [{ _id: "NGN", count: 1, amountMinor: 2_000_000 }]; // 20,000 unsynced escrow
+  };
+
+  let ecbCall = 0;
+  EventCenterBooking.aggregate = async () => {
+    ecbCall += 1;
+    if (ecbCall === 1) {
+      return [
+        {
+          _id: "NGN",
+          count: 2,
+          grossMajor: 200_000,
+          onlineGrossMajor: 150_000,
+          onlineCount: 1,
+          manualGrossMajor: 50_000,
+          manualCount: 1,
+          merchantGrossMajor: 0,
+          merchantCount: 0,
+          platformFeeMajor: 20_000,
+          gatewayFeeMinor: 200_000, // 2,000
+          buyerGatewayFeeMajor: 2_000,
+          organiserShareMajor: 180_000,
+          splitOrganiserShareMajor: 80_000,
+          manualOrganiserShareMajor: 50_000,
+          escrowOrganiserShareMajor: 50_000,
+        },
+      ];
+    }
+    if (ecbCall === 2) {
+      return [{ _id: "NGN", count: 1, escrowMajor: 75_000 }];
+    }
+    return [
+      {
+        _id: "NGN",
+        pendingMajor: 10_000,
+        pendingCount: 1,
+        settledMajor: 15_000,
+        settledCount: 1,
+        nonEarnedRefundGrossMajor: 25_000,
+        nonEarnedRefundCount: 1,
+      },
+    ];
+  };
+
+  VenueRescheduleCheckout.aggregate = async () => [];
+  ReferralEarning.aggregate = async () => [
+    {
+      _id: "NGN",
+      accrued: 11_000,
+      accruedCount: 3,
+      pending: 2_000,
+      pendingCount: 1,
+      refundedAmount: 500,
+      refundedCount: 1,
+      eventAccrued: 7_000,
+      venueAccrued: 4_000,
+    },
+  ];
+  ReferralPayout.aggregate = async () => [
+    {
+      _id: "NGN",
+      paidAmount: 4_000,
+      paidCount: 1,
+      requestedAmount: 3_000,
+      requestedCount: 1,
+      rejectedAmount: 1_000,
+      rejectedCount: 1,
+    },
+  ];
+  VenuePayout.aggregate = async () => [
+    {
+      _id: "NGN",
+      settledMinor: 3_000_000, // 30,000
+      settledCount: 1,
+      unpaidMinor: 5_000_000, // 50,000
+      unpaidCount: 3,
+      holdingMinor: 2_000_000, // 20,000
+      holdingCount: 1,
+      readyMinor: 1_500_000, // 15,000
+      readyCount: 1,
+      processingMinor: 500_000, // 5,000
+      processingCount: 1,
+      frozenMinor: 500_000, // 5,000
+      frozenCount: 1,
+      needsAttentionMinor: 500_000, // 5,000
+      needsAttentionCount: 1,
+    },
+  ];
+  EventPayout.aggregate = async () => [
+    {
+      _id: "NGN",
+      settledMinor: 4_000_000, // 40,000
+      settledCount: 1,
+      unpaidMinor: 6_000_000, // 60,000
+      unpaidCount: 2,
+      holdingMinor: 3_000_000, // 30,000
+      holdingCount: 1,
+      readyMinor: 1_000_000, // 10,000
+      readyCount: 1,
+      processingMinor: 0,
+      processingCount: 0,
+      frozenMinor: 1_000_000, // 10,000
+      frozenCount: 1,
+      needsAttentionMinor: 1_000_000, // 10,000
+      needsAttentionCount: 1,
+    },
+  ];
+  UserEventTicket.aggregate = async () => [];
+  EventRefund.aggregate = async () => [
+    { _id: "NGN", confirmedMinor: 500_000, confirmedCount: 1, openMinor: 300_000, openCount: 1 },
+  ];
+  EventCenterRefund.aggregate = async () => [
+    { _id: "NGN", confirmedMinor: 200_000, confirmedCount: 1, openMinor: 100_000, openCount: 1 },
+  ];
+
+  const summary = await computeManagementAccountingSummary({
+    fromDate: "2026-12-01",
+    toDate: "2026-12-31",
+  });
+  assert.ok(capturedToDate instanceof Date);
+  assert.equal(capturedToDate.toISOString(), "2026-12-31T23:59:59.999Z");
+
+  const ngn = summary.currencies.find((c) => c.currency === "NGN");
+  assert.ok(ngn);
+  // Earned GMV = 300,000 + 200,000 = 500,000
+  assert.equal(ngn.totalGmv, 500_000);
+  // Total processed = 500,000 + 75,000 (escrow pending) + 50,000 (cancelled event) + 25,000 (non-earned venue) = 650,000
+  assert.equal(ngn.totalMoneyProcessedThroughPlatform, 650_000);
+  assert.equal(ngn.onlinePaystackVolume, 490_000); // 200k + 150k + 75k + 40k + 25k
+  assert.equal(ngn.manualRecordedVolume, 110_000); // 60k + 50k
+  assert.equal(ngn.merchantOutletVolume, 40_000);
+  assert.equal(ngn.eventTicketsSoldCount, 12);
+
+  // Ecosystem income = 270k + 180k + 11k = 461k
+  assert.equal(ngn.totalMoneyHelpedPeopleMake, 461_000);
+  assert.equal(ngn.organiserDirectSplitPaid, 170_000);
+  assert.equal(ngn.organiserManualDirectCollected, 110_000);
+  assert.equal(ngn.organiserEscrowPaidOut, 70_000);
+  assert.equal(ngn.organiserEscrowCurrentlyOwed, 130_000); // 60k + 20k unsynced + 50k
+  assert.equal(ngn.organiserEscrowHolding, 70_000); // 30k + 20k + 20k unsynced
+  assert.equal(ngn.organiserEscrowReady, 25_000); // 10k + 15k
+  assert.equal(ngn.organiserEscrowProcessing, 5_000);
+  assert.equal(ngn.organiserEscrowFrozen, 15_000);
+  assert.equal(ngn.organiserEscrowNeedsAttention, 15_000);
+
+  // Referrals
+  assert.equal(ngn.referralEventAccrued, 7_000);
+  assert.equal(ngn.referralVenueAccrued, 4_000);
+  assert.equal(ngn.referralUnpaidLiability, 7_000); // 11k - 4k
+  assert.equal(ngn.referralUnrequestedBalance, 4_000); // 7k - 3k requested
+
+  // Gross fees = 30k + 5k + 20k = 55k; net = 55k + 5k buyer - 5k gw - 11k ref = 44k
+  assert.equal(ngn.grossPlatformRevenue, 55_000);
+  assert.equal(ngn.netManagementRevenue, 44_000);
+  assert.equal(ngn.effectiveTakeRatePercent, 11);
+  assert.equal(ngn.netMarginPercent, 80);
+
+  // Refunds & custodial obligations
+  assert.equal(ngn.totalRefundsReturnedToCustomers, 42_000); // 20k + 15k + 5k + 2k
+  assert.equal(ngn.totalRefundsPendingToCustomers, 24_000); // 10k + 10k + 3k + 1k
+  assert.equal(ngn.totalCustodialObligations, 232_000); // 130k escrow + 7k ref + 20k manual refund + 75k review
+
+  const csv = formatAccountingSummaryCsv(summary);
+  assert.ok(csv.includes("Total Money Processed Through Platform"));
+  assert.ok(csv.includes("650000.00"));
+  assert.ok(csv.includes("Total Money Helped People Make"));
+  assert.ok(csv.includes("461000.00"));
+});
+
+test("computeManagementAccountingSummary reconciles retained venue fees, gateway pass-through on refunds, mutually exclusive channels, and blended take/refund rates", async (t) => {
+  const originals = {
+    eb: EventBooking.aggregate,
+    ecb: EventCenterBooking.aggregate,
+    vrc: VenueRescheduleCheckout.aggregate,
+    vp: VenuePayout.aggregate,
+    ep: EventPayout.aggregate,
+    epFind: EventPayout.find,
+    uet: UserEventTicket.aggregate,
+    re: ReferralEarning.aggregate,
+    rp: ReferralPayout.aggregate,
+    er: EventRefund.aggregate,
+    ecr: EventCenterRefund.aggregate,
+  };
+  t.after(() => {
+    EventBooking.aggregate = originals.eb;
+    EventCenterBooking.aggregate = originals.ecb;
+    VenueRescheduleCheckout.aggregate = originals.vrc;
+    VenuePayout.aggregate = originals.vp;
+    EventPayout.aggregate = originals.ep;
+    EventPayout.find = originals.epFind;
+    UserEventTicket.aggregate = originals.uet;
+    ReferralEarning.aggregate = originals.re;
+    ReferralPayout.aggregate = originals.rp;
+    EventRefund.aggregate = originals.er;
+    EventCenterRefund.aggregate = originals.ecr;
+  });
+
+  // 1. Direct formula check for retained platform fee & retained buyer gateway fee on refunds
+  const evalRetainedWithGateway = ({ total, refunded, platformFee, buyerGateway }) => {
+    const unrefunded = Math.max(0, total - refunded);
+    const retainedBg = Math.min(buyerGateway, unrefunded);
+    const retainedFee = Math.min(platformFee, Math.max(0, unrefunded - retainedBg));
+    return { retainedFee, retainedBg };
+  };
+  assert.deepEqual(
+    evalRetainedWithGateway({ total: 11676, refunded: 10000, platformFee: 1500, buyerGateway: 176 }),
+    { retainedFee: 1500, retainedBg: 176 },
+  );
+  assert.deepEqual(
+    evalRetainedWithGateway({ total: 11676, refunded: 11500, platformFee: 1500, buyerGateway: 176 }),
+    { retainedFee: 0, retainedBg: 176 },
+  );
+  assert.deepEqual(
+    evalRetainedWithGateway({ total: 11676, refunded: 11676, platformFee: 1500, buyerGateway: 176 }),
+    { retainedFee: 0, retainedBg: 0 },
+  );
+
+  EventPayout.find = () => ({ select: () => ({ lean: async () => [] }) });
+
+  // 2. Live-DB-equivalent Event + Event Center reconciliation with retained venue fees (₦48 + ₦15 = ₦63)
+  let ebCall = 0;
+  EventBooking.aggregate = async (pipeline) => {
+    ebCall += 1;
+    if (ebCall === 1) {
+      // Confirm direct online channel excludes MERCHANT
+      const group = pipeline.find((s) => s.$group)?.$group;
+      assert.deepEqual(group.onlineGrossMinor.$sum.$cond[0].$not[0].$in[1], [
+        "MANUAL",
+        "COMP",
+        "MERCHANT",
+      ]);
+      return [
+        {
+          _id: "NGN",
+          count: 3,
+          grossMinor: 105_078, // ₦1,050.78
+          onlineGrossMinor: 105_078,
+          onlineCount: 3,
+          manualGrossMinor: 0,
+          manualCount: 0,
+          merchantGrossMinor: 0,
+          merchantCount: 0,
+          ticketsSoldCount: 5,
+          platformFeeMinor: 13_500, // ₦135.00
+          gatewayFeeMinor: 1_578, // ₦15.78
+          buyerGatewayFeeMinor: 1_578, // ₦15.78
+          organiserShareMinor: 90_000, // ₦900.00
+        },
+      ];
+    }
+    if (ebCall === 2) {
+      assert.equal(pipeline.length, 4);
+    }
+    return [];
+  };
+
+  let ecbCall = 0;
+  EventCenterBooking.aggregate = async (pipeline) => {
+    ecbCall += 1;
+    if (ecbCall === 1) {
+      const group = pipeline.find((s) => s.$group)?.$group;
+      assert.deepEqual(group.onlineGrossMajor.$sum.$cond[0].$not[0].$in[1], [
+        "MANUAL",
+        "COMP",
+        "MERCHANT",
+      ]);
+      return [
+        {
+          _id: "NGN",
+          count: 1,
+          grossMajor: 116.76,
+          onlineGrossMajor: 116.76,
+          onlineCount: 1,
+          manualGrossMajor: 0,
+          manualCount: 0,
+          merchantGrossMajor: 0,
+          merchantCount: 0,
+          platformFeeMajor: 15,
+          gatewayFeeMinor: 176, // ₦1.76
+          buyerGatewayFeeMajor: 1.76,
+          organiserShareMajor: 100,
+        },
+      ];
+    }
+    if (ecbCall === 2) {
+      // Confirm date filter is propagated to venueEscrowAgg
+      const matchStage = pipeline.find((s) => s.$match)?.$match;
+      assert.ok(matchStage.createdAt);
+      return [];
+    }
+    return [
+      {
+        _id: "NGN",
+        pendingMajor: 0,
+        pendingCount: 0,
+        settledMajor: 420,
+        settledCount: 2,
+        retainedFeeMajor: 63,
+        retainedFeeCount: 2,
+        gatewayFeeMinor: 737, // ₦7.37
+        buyerGatewayFeeMajor: 7.37,
+        missingGatewayFeeCount: 0,
+        nonEarnedRefundGrossMajor: 490.37,
+        nonEarnedRefundOnlineGrossMajor: 490.37,
+        nonEarnedRefundManualGrossMajor: 0,
+        nonEarnedRefundMerchantGrossMajor: 0,
+        nonEarnedRefundCount: 2,
+      },
+    ];
+  };
+
+  VenueRescheduleCheckout.aggregate = async () => [];
+  VenuePayout.aggregate = async () => [];
+  EventPayout.aggregate = async () => [];
+  UserEventTicket.aggregate = async () => [];
+  ReferralEarning.aggregate = async () => [
+    { _id: "NGN", accrued: 5.25, accruedCount: 2, pending: 0, eventAccrued: 5.25, venueAccrued: 0 },
+  ];
+  ReferralPayout.aggregate = async () => [];
+  EventRefund.aggregate = async () => [];
+  EventCenterRefund.aggregate = async () => [];
+
+  const summary = await computeManagementAccountingSummary({ fromDate: "2026-12-01" });
+  const ngn = summary.currencies.find((c) => c.currency === "NGN");
+  assert.ok(ngn);
+  assert.equal(ngn.totalMoneyProcessedThroughPlatform, 1657.91);
+  assert.equal(ngn.onlinePaystackVolume, 1657.91);
+  assert.equal(ngn.merchantOutletVolume, 0);
+  assert.equal(ngn.manualRecordedVolume, 0);
+  assert.equal(ngn.paystackGatewayVolume, 1657.91);
+  assert.equal(ngn.venueRetainedFeesOnCancelled, 63);
+  assert.equal(ngn.venueRetainedFeesOnCancelledCount, 2);
+  assert.equal(ngn.totalRetainedFeesOnCancelled, 63);
+  assert.equal(ngn.totalRetainedFeesOnCancelledCount, 2);
+  assert.equal(ngn.grossPlatformRevenue, 213);
+  assert.equal(ngn.totalGatewayFees, 24.91);
+  assert.equal(ngn.buyerPaidGatewayFees, 24.91);
+  assert.equal(ngn.platformAbsorbedGatewayFees, 0);
+  assert.equal(ngn.netManagementRevenue, 207.75);
+  assert.equal(ngn.blendedTakeRatePercent, 12.85);
+  assert.equal(ngn.refundRatePercent, 25.33);
+
+  // Exact kobo reconciliation across full GPV
+  const sum =
+    Math.round(
+      (ngn.totalOrganiserShare +
+        ngn.totalRefundsReturnedToCustomers +
+        ngn.netManagementRevenue +
+        ngn.totalGatewayFees +
+        ngn.referralCommissionAccrued) *
+        100,
+    ) / 100;
+  assert.equal(sum, ngn.totalMoneyProcessedThroughPlatform);
+
+  const csv = formatAccountingSummaryCsv(summary);
+  assert.ok(csv.includes("Retained Venue Platform Fees (Cancelled/Refunded)"));
+  assert.ok(csv.includes("Paystack Gateway Volume"));
+  assert.ok(csv.includes("Blended Take Rate (%)"));
+  assert.ok(csv.includes("Refund Rate (%)"));
 });

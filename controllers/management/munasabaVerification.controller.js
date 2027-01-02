@@ -694,6 +694,40 @@ const decideVerification = async (req, res) => {
       metadata: { listingType: type },
     });
 
+    if (normalizedDecision === "REVOKE") {
+      try {
+        const {
+          expirePendingSplitCheckouts,
+        } = require("../../services/munasabaVerification.service");
+        await expirePendingSplitCheckouts({
+          listingType: type,
+          listingId: id,
+          reason: cleanReason,
+        });
+      } catch (expireErr) {
+        console.error(
+          "[MUNASABA VERIFICATION EXPIRE PENDING SPLIT]",
+          expireErr?.message || expireErr,
+        );
+      }
+    }
+
+    if (["REVOKE", "VERIFY"].includes(normalizedDecision) && listing.createdBy) {
+      const complianceSync = require("../../services/listingComplianceSync.service");
+      if (
+        mongoose.connection.readyState === 1 ||
+        Boolean(complianceSync.syncUserListingsCompliance?.mock)
+      ) {
+        try {
+          await complianceSync.syncUserListingsCompliance(listing.createdBy, {
+            throwOnError: false,
+          });
+        } catch (syncErr) {
+          console.error("[MUNASABA VERIFICATION COMPLIANCE SYNC]", syncErr?.message || syncErr);
+        }
+      }
+    }
+
     const listingTitle = listing[titleField] || "your listing";
     const noticeMap = {
       VERIFY: {

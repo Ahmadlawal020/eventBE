@@ -43,6 +43,7 @@ const eventPayoutSchema = new Schema(
       index: true,
     },
     releaseEligibleAt: { type: Date, index: true },
+    releaseDelayHoursOverride: { type: Number, default: null, min: 0, max: 336 },
     frozenAt: Date,
     frozenBy: { type: Schema.Types.ObjectId, ref: "Staff" },
     freezeReason: String,

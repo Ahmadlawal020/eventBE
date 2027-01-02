@@ -3,16 +3,23 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs"), vm = require("node:vm");
 const Settings = require("../models/management/eventSettings.schema");
 const service = require("../services/eventSettings.service");
-function fixture() {
-  const settings = new Settings(); let saves = 0, audits = 0;
+function fixture(options = {}) {
+  const settings = new Settings(); let saves = 0, audits = 0, syncCalls = 0;
   settings.save = async () => { await settings.validate(); saves++; return settings; };
   const sandbox = { module: { exports: {} }, Intl, console: { error() {} }, require(id) {
     if (id.endsWith("/eventSettings.service")) return { ...service, getEventSettings: async () => settings };
     if (id.endsWith("/adminAudit.service")) return { recordAdminAction: async () => { audits++; } };
+    if (id.endsWith("/eventPayout.service")) return {
+      syncHoldingEventPayouts: async () => {
+        syncCalls++;
+        if (options.syncError) throw options.syncError;
+        return options.syncResult || { synced: 2, promoted: 1 };
+      },
+    };
     return Settings;
   } };
   vm.runInNewContext(fs.readFileSync(require.resolve("../controllers/management/eventSettings.controller"), "utf8"), sandbox);
-  return { settings, saves: () => saves, audits: () => audits, async update(body) {
+  return { settings, saves: () => saves, audits: () => audits, syncCalls: () => syncCalls, async update(body) {
     const res = { code: 200, status(code) { this.code = code; return this; }, json(body) { this.body = body; return this; } };
     await sandbox.module.exports.updateAdminEventSettings({ body }, res); return res;
   } };
@@ -55,12 +62,14 @@ test("event timezone defaults persist and explicit timezones are retained", () =
 });
 test("publishing requires the complete organiser terms and policy configuration", () => {
   const settings = new Settings().toObject();
+  const from = new Date(Date.now() + 7 * 86400000);
+  const to = new Date(from.getTime() + 2 * 3600000);
   const base = {
     title: "A title",
     eventType: "COMMUNITY_LOCAL",
     shortDescription: "A short description",
     description: "A description",
-    schedule: { from: "2027-01-01T10:00:00.000Z", to: "2027-01-01T12:00:00.000Z" },
+    schedule: { from: from.toISOString(), to: to.toISOString() },
     location: { addressString: "1 Test Street", street: "Test Street", city: "Lagos", country: "Nigeria", coordinates: { latitude: 6.5, longitude: 3.4 } },
     ticketGuide: {
       platformPolicyAcknowledged: true,
@@ -236,4 +245,33 @@ test("event schema rejects fractional refund windows", () => {
   const Event = require("../models/client/event.schema");
   const event = new Event({ ticketGuide: { refundWindowDays: 1.5 } });
   assert.ok(event.validateSync().errors["ticketGuide.refundWindowDays"]);
+});
+
+test("escrow release delay defaults to 24 hours", () => {
+  const settings = new Settings();
+  assert.equal(settings.escrow.releaseDelayHours, 24);
+});
+
+test("updating escrow release delay persists, audits, and triggers holding payout sync", async () => {
+  for (const hours of [12, 16, 0]) {
+    const f = fixture({ syncResult: { synced: 3, promoted: 1 } });
+    const res = await f.update({ escrow: { releaseDelayHours: hours } });
+    assert.equal(res.code, 200);
+    assert.equal(f.settings.escrow.releaseDelayHours, hours);
+    assert.equal(res.body.data.escrow.releaseDelayHours, hours);
+    assert.deepEqual(res.body.escrowSync, { synced: 3, promoted: 1 });
+    assert.equal(f.saves(), 1);
+    assert.equal(f.audits(), 1);
+    assert.equal(f.syncCalls(), 1);
+  }
+});
+
+test("invalid escrow release delay values are rejected without saving", async () => {
+  for (const invalid of [-1, 337, "abc", null, true, ""]) {
+    const f = fixture();
+    const res = await f.update({ escrow: { releaseDelayHours: invalid } });
+    assert.equal(res.code, 400, `Expected 400 for ${JSON.stringify(invalid)}`);
+    assert.equal(f.saves(), 0);
+    assert.equal(f.syncCalls(), 0);
+  }
 });

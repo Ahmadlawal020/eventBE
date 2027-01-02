@@ -1,6 +1,6 @@
 const mongoose = require("mongoose");
 const PlatformSettings = require("../models/management/platformSettings.schema");
-const { getPlatformEmailDefaults } = require("../config/platformEmails");
+const { getPlatformEmailDefaults, pickEmail } = require("../config/platformEmails");
 const { DEFAULT_MOBILE_APP_POLICIES } = require("./appVersionPolicy.service");
 const { DEFAULT_MAINTENANCE_CONFIG } = require("./maintenancePolicy.service");
 
@@ -12,6 +12,7 @@ const DEFAULT_PLATFORM_SETTINGS = Object.freeze({
   googleMapsMapId: "",
   platformName: "Munasaba",
   supportEmail: INITIAL_EMAIL_DEFAULTS.supportEmail,
+  replyToEmail: INITIAL_EMAIL_DEFAULTS.replyToEmail,
   safetyEmail: INITIAL_EMAIL_DEFAULTS.safetyEmail,
   feedbackEmail: INITIAL_EMAIL_DEFAULTS.feedbackEmail,
   legalEmail: INITIAL_EMAIL_DEFAULTS.legalEmail,
@@ -37,6 +38,7 @@ function getDefaultPlatformSettings() {
   return {
     ...DEFAULT_PLATFORM_SETTINGS,
     supportEmail: emailDefaults.supportEmail,
+    replyToEmail: emailDefaults.replyToEmail,
     safetyEmail: emailDefaults.safetyEmail,
     feedbackEmail: emailDefaults.feedbackEmail,
     legalEmail: emailDefaults.legalEmail,
@@ -54,6 +56,9 @@ function mergeWithEmailDefaults(doc) {
     if (!merged[key] || typeof merged[key] !== "string" || !merged[key].trim()) {
       merged[key] = defaults[key];
     }
+  }
+  if (!merged.replyToEmail || typeof merged.replyToEmail !== "string" || !merged.replyToEmail.trim()) {
+    merged.replyToEmail = pickEmail(process.env.EMAIL_REPLY_TO, merged.supportEmail);
   }
   return merged;
 }

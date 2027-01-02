@@ -246,7 +246,16 @@ async function home(userId, query = {}, options = {}) {
       .select("eventId ticketType price donationRange currency salesStartAt salesEndAt soldQuantity totalQuantity perTransactionLimit").lean(),
     capacityCounts(events),
   ]);
-  const currencies = (process.env.PAYSTACK_SUPPORTED_CURRENCIES || "NGN").split(",").map(s => s.trim().toUpperCase());
+  let currencies = (process.env.PAYSTACK_SUPPORTED_CURRENCIES || "NGN")
+    .split(",")
+    .map((s) => s.trim().toUpperCase());
+  try {
+    const financeSettingsService = require("./financeSettings.service");
+    await financeSettingsService.readFinanceSettings();
+    currencies = financeSettingsService.getSupportedPaystackCurrencies();
+  } catch {
+    // Fall back to env PAYSTACK_SUPPORTED_CURRENCIES when FinanceSettings service is unavailable.
+  }
   const eventCards = [];
   for (const event of events) {
     if (munasabaVerifiedOnly && !isListingMunasabaVerified(event, "event")) continue;

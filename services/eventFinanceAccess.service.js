@@ -10,4 +10,21 @@ async function financialEvents(userId) {
     String(invite.host) === String(event.createdBy) && invite.listings.some(listing =>
       listing.listingType === "Event" && String(listing.listingId) === String(event._id))));
 }
-module.exports = { financialEvents };
+async function canViewEventFinances(eventOrId, userId) {
+  if (!eventOrId || !userId) return false;
+  const event =
+    typeof eventOrId === "object" && eventOrId.createdBy
+      ? eventOrId
+      : await Event.findById(eventOrId).select("_id createdBy").lean();
+  if (!event) return false;
+  if (String(event.createdBy) === String(userId)) return true;
+  const invite = await Invitations.exists({
+    coOrganiser: userId,
+    host: event.createdBy,
+    status: "ACCEPTED",
+    permissions: { $in: ["VIEW_FINANCES", "ALL_ACCESS"] },
+    listings: { $elemMatch: { listingType: "Event", listingId: event._id } },
+  });
+  return Boolean(invite);
+}
+module.exports = { financialEvents, canViewEventFinances };

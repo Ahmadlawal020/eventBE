@@ -3,6 +3,7 @@ const Refund = require("../models/client/eventCenterRefund.schema");
 const Venue = require("../models/client/eventCenter.schema");
 const { hasVenuePermission } = require("./venueAccess.service");
 const { queueNotices } = require("./eventCenterRefundNotifications.service");
+const { readFinanceSettings } = require("./financeSettings.service");
 const fail = (message, status = 409) => { throw Object.assign(new Error(message), { status, statusCode: status }); };
 async function markPaid(id, actor, payload) {
   return mongoose.connection.transaction(async session => {
@@ -25,7 +26,11 @@ async function markPaid(id, actor, payload) {
     r.installments.push({ id: payload.settlementId, amountMinor: amount, reference: payload.organiserReference.trim(), sentAt: new Date(), receipt: r.receipt.toObject() });
     r.sentMinor = (r.sentMinor || 0) + amount;
     r.status = "MARKED_PAID"; r.paidSettlementId = payload.settlementId; r.organiserReference = payload.organiserReference.trim();
-    r.markedPaidAt = new Date(); r.confirmationDueAt = new Date(Date.now() + 7 * 86400000);
+    const financeSettings = await readFinanceSettings();
+    const confirmWindowDays =
+      financeSettings?.eventCenterRefunds?.deadlines
+        ?.buyerConfirmationWindowDays || 7;
+    r.markedPaidAt = new Date(); r.confirmationDueAt = new Date(Date.now() + confirmWindowDays * 86400000);
     await r.save({ session });
     await queueNotices([{ key: `refund-paid:${r._id}:${payload.settlementId}`, recipient: r.buyer, sender: actor, type: "SYSTEM",
       title: "Refund payment sent", message: `The organiser recorded ${r.currency} ${(amount / 100).toFixed(2)}. Confirm this payment only after it reaches your account.`,

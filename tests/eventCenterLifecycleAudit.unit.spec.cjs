@@ -69,22 +69,29 @@ test("Paystack refund boundary: processVenueRefunds auto-refunds unaccepted REVI
   mock.method(mongoose.connection, "transaction", (fn) => fn({}));
   mock.method(require("../services/eventCenterRefundNotifications.service"), "queueNotices", async () => {});
 
-  // 1. Verify VenueRescheduleCheckout is strictly blocked from automatic Paystack refund
+  // 1. Verify VenueRescheduleCheckout enforces the ESCROW-only filter and skips split reschedules
   let attemptQueried = false;
-  mock.method(VenueRescheduleCheckout, "findOneAndUpdate", async () => {
+  mock.method(VenueRescheduleCheckout, "findOneAndUpdate", async (filter) => {
     attemptQueried = true;
+    assert.ok(Array.isArray(filter.$and));
+    assert.ok(
+      filter.$and.some(
+        (clause) => Array.isArray(clause.$or) && clause.$or.some((c) => c.settlementModel === "ESCROW"),
+      ),
+    );
     return null;
   });
   await processVenueRefund(new mongoose.Types.ObjectId(), VenueRescheduleCheckout);
-  assert.equal(attemptQueried, false);
+  assert.equal(attemptQueried, true);
   assert.equal(refundPaymentCalls, 0);
 
-  // 2. Verify processVenueRefunds queries ONLY unaccepted REVIEW escrow bookings (even without ENABLE_AUTO_PROVIDER_SETTLEMENTS)
+  // 2. Verify processVenueRefunds queries ONLY ESCROW bookings/reschedules (skipping split payments)
   let capturedFindFilter = null;
   mock.method(EventCenterBooking, "find", (filter) => {
     capturedFindFilter = filter;
     return chainQuery([{ _id: reviewBookingId }]);
   });
+  mock.method(VenueRescheduleCheckout, "find", () => chainQuery([]));
   mock.method(EventCenterBooking, "countDocuments", async () => 2);
   mock.method(EventCenterBooking, "findOneAndUpdate", async (filter) => {
     // Must enforce empty/null checkoutSubaccount at lease claim time
@@ -181,7 +188,7 @@ test("completePayment conflict queues Paystack refund ONLY for unaccepted REVIEW
   );
   assert.equal(reviewRes.conflict, true);
   assert.equal(reviewBooking.paymentResolutionRequired, true);
-  assert.equal(reviewBooking.refund?.state, "QUEUED");
+  assert.equal(reviewBooking.refund?.state, "PENDING_APPROVAL");
   assert.equal(reviewBooking.refund?.amountMinor, 10000000);
 });
 
@@ -381,7 +388,7 @@ test("cancelVenueBooking with adminOverride cancels overdue PENDING_REVIEW booki
 
   assert.equal(overdueBooking.status, "CANCELLED");
   assert.equal(overdueBooking.cancellation.actor, undefined);
-  assert.equal(overdueBooking.refund?.state, "QUEUED");
+  assert.equal(overdueBooking.refund?.state, "PENDING_APPROVAL");
   assert.equal(historyRecord.performedBy, null);
   assert.equal(historyRecord.actorRole, "ADMIN");
   assert.equal(queuedNotices.length, 2);

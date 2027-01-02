@@ -12,6 +12,11 @@ const referralPayoutSchema = new mongoose.Schema(
       required: true, // in Naira (major units, matching ReferralEarning.commissionAmount)
       min: 0.01,
     },
+    amountMinor: {
+      type: Number,
+      min: 1,
+      default: null,
+    },
     currency: {
       type: String,
       default: "NGN",
@@ -53,6 +58,9 @@ const referralPayoutSchema = new mongoose.Schema(
       transferCode: { type: String, default: null },
       reference: { type: String, default: null },
       status: { type: String, default: null },
+      leaseToken: { type: String, default: null },
+      leaseUntil: { type: Date, default: null },
+      attemptSequence: { type: Number, default: 0 },
       initiatedAt: { type: Date, default: null },
       initiatedBy: { type: mongoose.Schema.Types.ObjectId, ref: "Staff", default: null },
       finalizedAt: { type: Date, default: null },

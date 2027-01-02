@@ -1,4 +1,5 @@
 const crypto = require("crypto");
+const mongoose = require("mongoose");
 const EventPayout = require("../models/client/eventPayout.schema");
 const EventBooking = require("../models/client/eventBooking.schema");
 const Event = require("../models/client/event.schema");
@@ -10,12 +11,18 @@ const { bookingNetMinor } = require("./eventMoney.service");
 const fail = (message, statusCode = 400) =>
   Object.assign(new Error(message), { statusCode });
 
-function computeEventReleaseEligibleAt(event, delayHours = 24) {
+const DEFAULT_EVENT_RELEASE_DELAY_HOURS = 24;
+const MAX_EVENT_RELEASE_DELAY_HOURS = 336;
+
+function computeEventReleaseEligibleAt(
+  event,
+  delayHours = DEFAULT_EVENT_RELEASE_DELAY_HOURS,
+) {
   const endMs = require("./eventEntry.service").eventEnd(event);
   if (!Number.isFinite(endMs)) return null;
   const hours = Number.isFinite(Number(delayHours))
     ? Math.max(0, Number(delayHours))
-    : 24;
+    : DEFAULT_EVENT_RELEASE_DELAY_HOURS;
   return new Date(endMs + hours * 3600000);
 }
 
@@ -32,10 +39,33 @@ async function readEventReleaseDelayHours() {
   try {
     const settings = await EventSettings.getSingleton();
     const hours = settings?.escrow?.releaseDelayHours;
-    return Number.isFinite(Number(hours)) ? Math.max(0, Number(hours)) : 24;
+    return Number.isFinite(Number(hours))
+      ? Math.max(0, Number(hours))
+      : DEFAULT_EVENT_RELEASE_DELAY_HOURS;
   } catch {
-    return 24;
+    return DEFAULT_EVENT_RELEASE_DELAY_HOURS;
   }
+}
+
+async function loadTicketsByBookingId(bookingIds) {
+  const byBooking = new Map();
+  if (!Array.isArray(bookingIds) || !bookingIds.length) return byBooking;
+  const UserEventTicket = require("../models/client/userEventTicket.schema");
+  const isMocked = Boolean(UserEventTicket.find?.mock);
+  if (mongoose.connection.readyState !== 1 && !isMocked) return byBooking;
+  const tickets = await UserEventTicket.find({ bookingId: { $in: bookingIds } })
+    .select("_id bookingId ticketTypeId occurrence status checkIn invalidatedReason ticketSnapshot.price.amount")
+    .lean();
+  for (const t of tickets || []) {
+    const key = String(t.bookingId);
+    let arr = byBooking.get(key);
+    if (!arr) {
+      arr = [];
+      byBooking.set(key, arr);
+    }
+    arr.push(t);
+  }
+  return byBooking;
 }
 
 async function computeRetainedCancelledEventEscrow(
@@ -55,6 +85,9 @@ async function computeRetainedCancelledEventEscrow(
     )
     .lean();
 
+  const ticketsByBooking = await loadTicketsByBookingId((rows || []).map((r) => r._id));
+  const { allocateBookingTicketNetShares } = require("./eventEscrowRefund.service");
+
   let netMinor = 0;
   let grossMinor = 0;
   let platformFeeMinor = 0;
@@ -73,7 +106,16 @@ async function computeRetainedCancelledEventEscrow(
       : b.paymentStatus === "REFUNDED"
         ? cappedNet
         : 0;
-    const retainedBookingNet = Math.max(0, cappedNet - refundedMinor);
+    const unrefundedNet = Math.max(0, cappedNet - refundedMinor);
+    let retainedBookingNet = unrefundedNet;
+    const bookingTickets = ticketsByBooking.get(String(b._id));
+    if (bookingTickets && bookingTickets.length > 0) {
+      const shares = allocateBookingTicketNetShares(b, bookingTickets);
+      const redeemedSum = bookingTickets
+        .filter((t) => t.status === "REDEEMED" || Boolean(t.checkIn?.isCheckedIn))
+        .reduce((sum, t) => sum + (shares.get(String(t._id)) || 0), 0);
+      retainedBookingNet = Math.min(redeemedSum, unrefundedNet);
+    }
     if (retainedBookingNet <= 0) continue;
 
     const retainedBookingFee =
@@ -110,11 +152,28 @@ async function syncHoldingEventPayouts() {
     .select("+payoutDestination")
     .lean();
 
+  const ticketsByBooking = await loadTicketsByBookingId(eligibleBookings.map((b) => b._id));
+  const { allocateBookingTicketNetShares } = require("./eventEscrowRefund.service");
+
   const groups = new Map();
   for (const b of eligibleBookings) {
     const occ = b.occurrence || 0;
     const currency = String(b.currency || "NGN").toUpperCase();
     const key = `${b.eventId}:${occ}:${currency}`;
+    let gross = Math.max(0, Math.round(Number(b.totalAmount || 0)));
+    let fee = Math.max(0, Math.round(Number(b.platformFeeAmount || 0)));
+    let net = bookingNetMinor(b);
+    const bookingTickets = ticketsByBooking.get(String(b._id));
+    if (bookingTickets && bookingTickets.some((t) => t.status === "CANCELLED")) {
+      const shares = allocateBookingTicketNetShares(b, bookingTickets);
+      const payableNet = bookingTickets
+        .filter((t) => t.status !== "CANCELLED")
+        .reduce((sum, t) => sum + (shares.get(String(t._id)) || 0), 0);
+      if (payableNet <= 0) continue;
+      fee = net > 0 ? Math.round((fee * payableNet) / net) : 0;
+      gross = payableNet + fee;
+      net = payableNet;
+    }
     let group = groups.get(key);
     if (!group) {
       group = {
@@ -129,9 +188,6 @@ async function syncHoldingEventPayouts() {
       };
       groups.set(key, group);
     }
-    const gross = Math.max(0, Math.round(Number(b.totalAmount || 0)));
-    const fee = Math.max(0, Math.round(Number(b.platformFeeAmount || 0)));
-    const net = bookingNetMinor(b);
     group.bookingIds.push(b._id);
     group.grossMinor += gross;
     group.platformFeeMinor += fee;
@@ -158,18 +214,29 @@ async function syncHoldingEventPayouts() {
     }
     if (!destination?.accountNumber || !destination?.bankCode) continue;
 
-    const releaseEligibleAt = computeEventReleaseEligibleAt(event, delayHours);
-    const reference = buildEventPayoutReference(
-      event._id,
-      group.occurrence,
-      group.currency,
-    );
-
     const existing = await EventPayout.findOne({
       event: event._id,
       occurrence: group.occurrence,
       currency: group.currency,
     }).lean();
+
+    const hasOverride =
+      existing &&
+      existing.releaseDelayHoursOverride !== null &&
+      existing.releaseDelayHoursOverride !== undefined &&
+      Number.isFinite(Number(existing.releaseDelayHoursOverride));
+    const effectiveDelayHours = hasOverride
+      ? Math.max(0, Number(existing.releaseDelayHoursOverride))
+      : delayHours;
+    const releaseEligibleAt = computeEventReleaseEligibleAt(
+      event,
+      effectiveDelayHours,
+    );
+    const reference = buildEventPayoutReference(
+      event._id,
+      group.occurrence,
+      group.currency,
+    );
 
     if (isCancelled) {
       if (!existing && group.amountMinor > 0) {
@@ -246,9 +313,9 @@ async function syncHoldingEventPayouts() {
         releaseEligibleAt,
       });
       synced += 1;
-    } else if (existing.status === "HOLDING") {
+    } else if (existing.status === "HOLDING" || existing.status === "FROZEN") {
       await EventPayout.updateOne(
-        { _id: existing._id, status: "HOLDING" },
+        { _id: existing._id, status: existing.status },
         {
           $set: {
             amountMinor: group.amountMinor,
@@ -602,6 +669,11 @@ async function initiateEventPayoutTransfer(
     }
 
     await payout.save();
+    if (payout.status === "SUCCESS") {
+      await require("./management/financialLedger.service")
+        .recordOrganiserPayoutLedger({ payout, kind: "event", settlementMethod: "PAYSTACK_TRANSFER", actorId })
+        .catch((err) => console.warn("[LEDGER EVENT PAYOUT]", err?.message || err));
+    }
     return {
       payout,
       requiresOtp: transferStatus === "otp",
@@ -654,6 +726,11 @@ async function finalizeEventPayoutTransfer(
       payout.status = "PENDING";
     }
     await payout.save();
+    if (payout.status === "SUCCESS") {
+      await require("./management/financialLedger.service")
+        .recordOrganiserPayoutLedger({ payout, kind: "event", settlementMethod: "PAYSTACK_TRANSFER", actorId })
+        .catch((err) => console.warn("[LEDGER EVENT PAYOUT]", err?.message || err));
+    }
     return { payout };
   } catch (error) {
     const message = error.response?.data?.message || error.message || "Could not finalize transfer.";
@@ -690,12 +767,105 @@ async function resendEventPayoutTransferOtp(
   }
 }
 
+async function setEventPayoutReleaseDelay(
+  id,
+  { releaseDelayHours, actorId = null, reason } = {},
+) {
+  let normalizedOverride;
+  if (releaseDelayHours === null) {
+    normalizedOverride = null;
+  } else if (
+    typeof releaseDelayHours === "boolean" ||
+    releaseDelayHours === undefined ||
+    (typeof releaseDelayHours === "string" && releaseDelayHours.trim() === "")
+  ) {
+    throw fail(
+      `Release delay must be null or a number between 0 and ${MAX_EVENT_RELEASE_DELAY_HOURS} hours.`,
+      400,
+    );
+  } else {
+    const parsed = Number(releaseDelayHours);
+    if (
+      !Number.isFinite(parsed) ||
+      parsed < 0 ||
+      parsed > MAX_EVENT_RELEASE_DELAY_HOURS
+    ) {
+      throw fail(
+        `Release delay must be null or a number between 0 and ${MAX_EVENT_RELEASE_DELAY_HOURS} hours.`,
+        400,
+      );
+    }
+    normalizedOverride = parsed;
+  }
+
+  const payout = await EventPayout.findById(id);
+  if (!payout) throw fail("Event payout not found.", 404);
+  if (!["HOLDING", "FROZEN"].includes(payout.status)) {
+    throw fail(
+      "Release delay can only be adjusted while a payout is HOLDING or FROZEN.",
+      409,
+    );
+  }
+
+  const event = await Event.findById(payout.event)
+    .select("status schedule")
+    .lean();
+  if (!event) throw fail("Event not found for this payout.", 404);
+
+  const defaultDelayHours = await readEventReleaseDelayHours();
+  const effectiveDelayHours =
+    normalizedOverride === null ? defaultDelayHours : normalizedOverride;
+  const nextReleaseEligibleAt = computeEventReleaseEligibleAt(
+    event,
+    effectiveDelayHours,
+  );
+
+  const now = new Date();
+  const previousOverride = payout.releaseDelayHoursOverride ?? null;
+  payout.releaseDelayHoursOverride = normalizedOverride;
+  payout.releaseEligibleAt = nextReleaseEligibleAt;
+
+  let promotedToReady = false;
+  if (
+    payout.status === "HOLDING" &&
+    nextReleaseEligibleAt &&
+    nextReleaseEligibleAt <= now &&
+    event.status !== "CANCELLED"
+  ) {
+    payout.status = "READY";
+    promotedToReady = true;
+  }
+
+  const cleanReason = typeof reason === "string" ? reason.trim() : "";
+  const summary =
+    normalizedOverride === null
+      ? `Release delay reset to platform default (${defaultDelayHours}h, was ${previousOverride === null ? "default" : `${previousOverride}h`})`
+      : `Release delay set to ${normalizedOverride}h (was ${previousOverride === null ? `default ${defaultDelayHours}h` : `${previousOverride}h`})`;
+  const auditNote = cleanReason ? `${summary} — ${cleanReason}` : summary;
+
+  payout.attemptHistory = payout.attemptHistory || [];
+  payout.attemptHistory.push({
+    reference: payout.reference,
+    status: payout.status,
+    providerStatus: payout.providerStatus,
+    lastError: auditNote.slice(0, 1000),
+    recordedAt: now,
+    actor: actorId,
+  });
+
+  await payout.save();
+  return { payout, effectiveDelayHours, defaultDelayHours, promotedToReady };
+}
+
 module.exports = {
+  DEFAULT_EVENT_RELEASE_DELAY_HOURS,
+  MAX_EVENT_RELEASE_DELAY_HOURS,
   computeEventReleaseEligibleAt,
   buildEventPayoutReference,
   readEventReleaseDelayHours,
   computeRetainedCancelledEventEscrow,
   syncHoldingEventPayouts,
+  setEventPayoutReleaseDelay,
   processEventPayout,
   initiateEventPayoutTransfer,
   finalizeEventPayoutTransfer,

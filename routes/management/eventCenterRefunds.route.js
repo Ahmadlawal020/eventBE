@@ -25,9 +25,15 @@ const {
 } = require("../../controllers/management/eventCenterRefunds.controller");
 
 const operations = require("../../controllers/management/eventCenterRefundOperations.controller");
+const escrowBatches = require("../../controllers/management/escrowRefundBatches.controller");
+const requireEscrowInitialize = requireAdminRoles(
+  ROLE_GROUPS.FINANCE_MANAGER,
+  "Finance manager access required to initialize escrow refunds",
+);
 router.get("/operations", verifyAdmin, requireRefundRead, operations.operations);
 router.get("/operations/failed-notices", verifyAdmin, requireRefundRead, operations.failedNotices);
 router.post("/operations/failed-notices/:noticeId/retry", verifyAdmin, requireRefundResolution, operations.retryNotice);
+router.post("/:bookingId/initialize-escrow", verifyAdmin, requireEscrowInitialize, escrowBatches.initializeVenueEscrowRefund);
 router.get("/", verifyAdmin, requireRefundRead, getRefunds);
 router.patch("/:id/direct-case/recover", verifyAdmin, requireRefundResolution, recoverDirectRefundCase);
 router.get("/:id/receipt", verifyAdmin, requireRefundRead, getRefundReceipt);

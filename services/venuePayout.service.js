@@ -60,7 +60,13 @@ async function confirmReviewBooking(id,actorId){
   if(booking.totalPrice.currency!=="NGN")throw fail("Automatic review-booking payouts currently require NGN",409);
   if(!Number.isFinite(booking.organiserPayoutAmount))throw fail("This legacy booking requires payout reconciliation before approval",409);
   const amountMinor=Math.round(booking.organiserPayoutAmount*100);
-  const shouldHoldForCheckIn = booking.verificationTierSnapshot === "STANDARD_KYC" && amountMinor > 0;
+  const verificationRevokedOrUnverified =
+    venue?.munasabaVerification?.status != null &&
+    venue.munasabaVerification.status !== "VERIFIED";
+  const shouldHoldForCheckIn =
+    (booking.verificationTierSnapshot === "STANDARD_KYC" ||
+      verificationRevokedOrUnverified) &&
+    amountMinor > 0;
   let holdFields = {};
   if (shouldHoldForCheckIn) {
     const { noShowFallbackHours } = await readVenueEscrowSettings();
@@ -99,7 +105,7 @@ async function ensureInstantEscrowVenuePayout(booking, session = null) {
   ) {
     return null;
   }
-  const existingQuery = Payout.findOne({ booking: booking._id });
+  const existingQuery = Payout.findOne({ booking: booking._id, isSupplemental: { $ne: true } });
   const existing = session && existingQuery.session ? await existingQuery.session(session) : await existingQuery;
   if (existing) return existing;
 
@@ -137,11 +143,18 @@ async function markVenuePayoutCheckedIn(bookingId, checkedInAt = new Date()) {
           releaseEligibleAt,
           holdReason: "POST_CHECKIN_BUFFER",
         };
-  return Payout.findOneAndUpdate(
+  const updated = await Payout.findOneAndUpdate(
     { booking: bookingId, status: "HOLDING", checkedInAt: null },
     { $set: update },
     { new: true },
   );
+  if (typeof Payout.updateMany === "function" && (mongoose.connection.readyState === 1 || Payout.updateMany?.mock)) {
+    await Payout.updateMany(
+      { booking: bookingId, status: "HOLDING", checkedInAt: null },
+      { $set: update },
+    );
+  }
+  return updated;
 }
 
 async function promoteEligibleHoldingVenuePayouts() {
@@ -180,6 +193,85 @@ async function promoteEligibleHoldingVenuePayouts() {
   return { promoted };
 }
 
+async function syncHoldingVenuePayouts() {
+  const { releaseAfterCheckInHours, noShowFallbackHours } =
+    await readVenueEscrowSettings();
+  const holding = await Payout.find({ status: "HOLDING" })
+    .select("_id booking checkedInAt releaseEligibleAt fallbackReleaseAt")
+    .lean();
+
+  let synced = 0;
+  for (const row of holding || []) {
+    if (row.checkedInAt) {
+      const nextRelease = new Date(
+        new Date(row.checkedInAt).getTime() +
+          releaseAfterCheckInHours * 3600000,
+      );
+      const prevMs = row.releaseEligibleAt
+        ? new Date(row.releaseEligibleAt).getTime()
+        : null;
+      if (prevMs !== nextRelease.getTime()) {
+        await Payout.updateOne(
+          { _id: row._id, status: "HOLDING" },
+          { $set: { releaseEligibleAt: nextRelease } },
+        );
+        synced += 1;
+      }
+    } else if (row.booking) {
+      const booking = await Booking.findById(row.booking).lean();
+      if (!booking) continue;
+      const nextFallback = computeVenueFallbackReleaseAt(
+        booking,
+        noShowFallbackHours,
+      );
+      if (!nextFallback) continue;
+      const prevMs = row.fallbackReleaseAt
+        ? new Date(row.fallbackReleaseAt).getTime()
+        : null;
+      if (prevMs !== nextFallback.getTime()) {
+        await Payout.updateOne(
+          { _id: row._id, status: "HOLDING" },
+          { $set: { fallbackReleaseAt: nextFallback } },
+        );
+        synced += 1;
+      }
+    }
+  }
+
+  const { promoted } = await promoteEligibleHoldingVenuePayouts();
+  return { synced, promoted };
+}
+
+function isVenueBookingEligibleForPayout(booking, payout = null) {
+  if (!booking) return false;
+  if (
+    ["ACTIVE", "CONFIRMED", "COMPLETED"].includes(booking.status) &&
+    booking.paymentStatus === "COMPLETED" &&
+    !booking.paymentResolutionRequired &&
+    !booking.refund?.state
+  ) {
+    return true;
+  }
+  if (
+    booking.status === "CANCELLED" &&
+    ["COMPLETED", "REFUNDED"].includes(booking.paymentStatus) &&
+    (!booking.refund?.state || booking.refund.state === "PROCESSED")
+  ) {
+    const payoutMinor = Number(payout?.amountMinor || 0);
+    if (!Number.isFinite(payoutMinor) || payoutMinor <= 0) return false;
+    const baseNetMinor = Number.isFinite(Number(booking.organiserPayoutAmount))
+      ? Math.round(Number(booking.organiserPayoutAmount) * 100)
+      : Number.isFinite(Number(booking.subtotalPrice?.amount))
+        ? Math.round(Number(booking.subtotalPrice.amount) * 100)
+        : null;
+    if (baseNetMinor === null) return false;
+    const refundedMinor = Math.max(0, Math.round(Number(booking.refund?.amountMinor || 0)));
+    const maxRetainedMinor = Math.max(0, baseNetMinor - refundedMinor);
+    return payoutMinor <= maxRetainedMinor;
+  }
+  return false;
+}
+
 async function processVenuePayout(id) {
  const token = require("crypto").randomUUID();
  const payout = await Payout.findOneAndUpdate({ _id:id, status:{$in:["READY","PREPARING","SUBMITTING","PENDING"]}, $or:[{leaseUntil:{$exists:false}},{leaseUntil:null},{leaseUntil:{$lt:new Date()}}] },
@@ -193,7 +285,7 @@ async function processVenuePayout(id) {
      const claimed = await Payout.updateOne({...filter, status:{$in:["READY","PREPARING"]},leaseUntil:{$gt:new Date()}}, {$set:{status:"PREPARING"}});
      if (!claimed.matchedCount) return;
      const booking = await Booking.findById(payout.booking).lean();
-     if (!booking || !["ACTIVE", "CONFIRMED", "COMPLETED"].includes(booking.status) || booking.paymentStatus !== "COMPLETED" || booking.refund?.state) {
+     if (!isVenueBookingEligibleForPayout(booking, payout)) {
        await write({status:"NEEDS_ATTENTION",lastError:"Booking is not eligible for payout"}); return;
      }
      let recipientCode = payout.recipientCode;
@@ -229,15 +321,9 @@ async function initiateVenuePayoutTransfer(
   }
 
   const booking = await Booking.findById(payout.booking)
-    .select("status paymentStatus paymentResolutionRequired refund.state")
+    .select("status paymentStatus paymentResolutionRequired refund organiserPayoutAmount subtotalPrice")
     .lean();
-  if (
-    !booking ||
-    !["ACTIVE", "CONFIRMED", "COMPLETED"].includes(booking.status) ||
-    booking.paymentStatus !== "COMPLETED" ||
-    booking.paymentResolutionRequired ||
-    booking.refund?.state
-  ) {
+  if (!isVenueBookingEligibleForPayout(booking, payout)) {
     throw fail("Associated booking is not eligible for payout transfer.", 409);
   }
 
@@ -311,6 +397,11 @@ async function initiateVenuePayoutTransfer(
     }
 
     await payout.save();
+    if (payout.status === "SUCCESS") {
+      await require("./management/financialLedger.service")
+        .recordOrganiserPayoutLedger({ payout, kind: "venue", settlementMethod: "PAYSTACK_TRANSFER", actorId })
+        .catch((err) => console.warn("[LEDGER VENUE PAYOUT]", err?.message || err));
+    }
     return {
       payout,
       requiresOtp: transferStatus === "otp",
@@ -363,6 +454,11 @@ async function finalizeVenuePayoutTransfer(
       payout.status = "PENDING";
     }
     await payout.save();
+    if (payout.status === "SUCCESS") {
+      await require("./management/financialLedger.service")
+        .recordOrganiserPayoutLedger({ payout, kind: "venue", settlementMethod: "PAYSTACK_TRANSFER", actorId })
+        .catch((err) => console.warn("[LEDGER VENUE PAYOUT]", err?.message || err));
+    }
     return { payout };
   } catch (error) {
     const message = error.response?.data?.message || error.message || "Could not finalize transfer.";
@@ -399,6 +495,195 @@ async function resendVenuePayoutTransferOtp(
   }
 }
 
+async function applyEscrowRescheduleTopUp({ booking, attempt = null, session = null } = {}) {
+  const appendNote = (prev, line) => (prev ? `${prev}\n${line}` : line).slice(0, 2000);
+  const recordAlert = async (message, signature) => {
+    try {
+      const crypto = require("crypto");
+      const OperationalAlert = require("../models/client/operationalAlert.schema");
+      if (mongoose.connection.readyState !== 1 && !OperationalAlert.create?.mock) return;
+      const destinationHash = crypto
+        .createHash("sha256")
+        .update(process.env.EVENT_ALERT_WEBHOOK_URL || "paystack-dispute-internal")
+        .digest("hex");
+      await OperationalAlert.create({
+        destinationHash,
+        signature,
+        alerts: [message],
+        canary: false,
+      });
+    } catch (err) {
+      console.error("[ESCROW RESCHEDULE TOP-UP ALERT]", err?.message || err);
+    }
+  };
+
+  if (attempt?.settlementModel === "ESCROW") {
+    const grossMinor = Math.round(Number(attempt.totalPrice?.amount || 0) * 100);
+    const feeMinor = Math.round(
+      Number(
+        attempt.review?.additionalFeeMinor ??
+          Math.round(Number(attempt.platformFeeAmount || 0) * 100),
+      ),
+    );
+    const topUpNetMinor = Math.max(0, grossMinor - feeMinor);
+    const { noShowFallbackHours } = await readVenueEscrowSettings();
+    const nextFallback = computeVenueFallbackReleaseAt(booking, noShowFallbackHours);
+
+    let existingQuery = Payout.findOne({ booking: booking._id });
+    if (existingQuery && typeof existingQuery.select === "function") {
+      existingQuery = existingQuery.select("+destination");
+    }
+    if (existingQuery && typeof existingQuery.sort === "function") {
+      existingQuery = existingQuery.sort({ payoutSequence: -1, createdAt: -1 });
+    }
+    const existing =
+      session && existingQuery?.session
+        ? await existingQuery.session(session)
+        : await existingQuery;
+
+    if (existing) {
+      if (["HOLDING", "READY", "FROZEN", "FAILED", "NEEDS_ATTENTION"].includes(existing.status)) {
+        existing.amountMinor = Math.max(0, Number(existing.amountMinor || 0)) + topUpNetMinor;
+        if (existing.status === "HOLDING" && !existing.checkedInAt && nextFallback) {
+          existing.fallbackReleaseAt = nextFallback;
+        }
+        if (topUpNetMinor > 0) {
+          const line = `Reschedule top-up (${attempt.paymentReference}): +${(topUpNetMinor / 100).toFixed(2)} ${existing.currency || "NGN"}`;
+          existing.notes = appendNote(existing.notes, line);
+        }
+        await existing.save(session ? { session } : {});
+        return { action: "UPDATED", payout: existing, addedMinor: topUpNetMinor };
+      }
+      if (
+        ["PREPARING", "SUBMITTING", "PENDING", "SUCCESS"].includes(existing.status) &&
+        topUpNetMinor > 0
+      ) {
+        const currency = existing.currency || attempt.totalPrice?.currency || "NGN";
+        if (attempt._id && (mongoose.connection.readyState === 1 || Payout.create?.mock)) {
+          let existingSupp = null;
+          if (mongoose.connection.readyState === 1) {
+            const suppQ = Payout.findOne({ rescheduleAttempt: attempt._id });
+            existingSupp = session && suppQ?.session ? await suppQ.session(session) : await suppQ;
+          }
+          if (existingSupp) {
+            return { action: "CREATED_SUPPLEMENTAL", payout: existingSupp, basePayout: existing, addedMinor: 0 };
+          }
+          let destination = attempt.payoutDestination || existing.destination || null;
+          if (
+            (!destination?.accountNumber || !destination?.bankCode) &&
+            (mongoose.connection.readyState === 1 || User.findById?.mock)
+          ) {
+            const ownerQ = User.findById(booking.organiser).select("bankDetails");
+            const owner = session && ownerQ?.session ? await ownerQ.session(session) : await ownerQ;
+            destination = owner?.bankDetails || null;
+          }
+          if (destination?.accountNumber && destination?.bankCode) {
+            const nextSeq = Math.max(1, Number(existing.payoutSequence || 0) + 1);
+            const alreadyCheckedIn = existing.status === "SUCCESS" && Boolean(existing.checkedInAt);
+            const suppPayload = {
+              booking: booking._id,
+              organiser: booking.organiser,
+              payoutSequence: nextSeq,
+              isSupplemental: true,
+              rescheduleAttempt: attempt._id,
+              reference: `venue-${booking._id}-rs-${String(attempt._id).slice(-8)}`,
+              amountMinor: topUpNetMinor,
+              currency,
+              destination,
+              status: alreadyCheckedIn ? "READY" : "HOLDING",
+              holdReason: alreadyCheckedIn ? null : "AWAITING_CHECKIN",
+              checkedInAt: alreadyCheckedIn ? existing.checkedInAt : null,
+              fallbackReleaseAt: alreadyCheckedIn ? null : nextFallback,
+              notes: `Supplemental payout for post-settlement escrow reschedule top-up (${attempt.paymentReference})`,
+            };
+            const [createdSupp] = await Payout.create(
+              [suppPayload],
+              session ? { session } : {},
+            );
+            const line = `Post-settlement escrow reschedule top-up (${attempt.paymentReference}): supplemental payout ${suppPayload.reference} created (+${(topUpNetMinor / 100).toFixed(2)} ${currency}).`;
+            existing.notes = appendNote(existing.notes, line);
+            await existing.save(session ? { session } : {});
+            return {
+              action: "CREATED_SUPPLEMENTAL",
+              payout: createdSupp,
+              basePayout: existing,
+              addedMinor: topUpNetMinor,
+            };
+          }
+        }
+        const line = `Post-settlement escrow reschedule top-up (${attempt.paymentReference}): +${(topUpNetMinor / 100).toFixed(2)} ${currency} requires manual treasury reconciliation.`;
+        existing.notes = appendNote(existing.notes, line);
+        await existing.save(session ? { session } : {});
+        await recordAlert(
+          `Post-settlement escrow reschedule top-up requires reconciliation: booking=${booking._id}, ref=${attempt.paymentReference}, payoutStatus=${existing.status}, amount=${currency} ${(topUpNetMinor / 100).toFixed(2)}`,
+          `escrow-reschedule-post-settlement:${attempt.paymentReference}`,
+        );
+        return { action: "ALERTED_POST_SETTLEMENT", payout: existing, addedMinor: topUpNetMinor };
+      }
+      return { action: "NOOP", payout: existing, addedMinor: 0 };
+    }
+
+    if (topUpNetMinor > 0) {
+      let destination = attempt.payoutDestination;
+      if (!destination?.accountNumber || !destination?.bankCode) {
+        const ownerQuery = User.findById(booking.organiser).select("bankDetails");
+        const owner =
+          session && ownerQuery.session ? await ownerQuery.session(session) : await ownerQuery;
+        destination = owner?.bankDetails || null;
+      }
+      const currency = attempt.totalPrice?.currency || booking.totalPrice?.currency || "NGN";
+      if (destination?.accountNumber && destination?.bankCode) {
+        const [created] = await Payout.create(
+          [
+            {
+              booking: booking._id,
+              organiser: booking.organiser,
+              reference: `venue-${booking._id}`,
+              amountMinor: topUpNetMinor,
+              currency,
+              destination,
+              status: "HOLDING",
+              holdReason: "AWAITING_CHECKIN",
+              fallbackReleaseAt: nextFallback,
+              notes: `Created from escrow reschedule top-up (${attempt.paymentReference})`,
+            },
+          ],
+          session ? { session } : {},
+        );
+        return { action: "CREATED", payout: created, addedMinor: topUpNetMinor };
+      }
+      await recordAlert(
+        `Missing payout destination for escrow reschedule top-up: booking=${booking._id}, ref=${attempt.paymentReference}, amount=${currency} ${(topUpNetMinor / 100).toFixed(2)}`,
+        `escrow-reschedule-missing-dest:${attempt.paymentReference}`,
+      );
+      return { action: "MISSING_DESTINATION", payout: null, addedMinor: topUpNetMinor };
+    }
+    return { action: "NOOP", payout: null, addedMinor: 0 };
+  }
+
+  if (
+    !attempt &&
+    booking?.settlementModel === "ESCROW" &&
+    (mongoose.connection.readyState === 1 || Boolean(Payout.findOne?.mock))
+  ) {
+    const { noShowFallbackHours } = await readVenueEscrowSettings();
+    const nextFallback = computeVenueFallbackReleaseAt(booking, noShowFallbackHours);
+    if (!nextFallback) return { action: "NOOP", payout: null, addedMinor: 0 };
+    const existingQuery = Payout.findOne({ booking: booking._id });
+    const existing =
+      session && existingQuery.session
+        ? await existingQuery.session(session)
+        : await existingQuery;
+    if (existing && existing.status === "HOLDING" && !existing.checkedInAt) {
+      existing.fallbackReleaseAt = nextFallback;
+      await existing.save(session ? { session } : {});
+      return { action: "FALLBACK_UPDATED", payout: existing, addedMinor: 0 };
+    }
+  }
+
+  return { action: "NOOP", payout: null, addedMinor: 0 };
+}
+
 module.exports={
   confirmReviewBooking,
   processVenuePayout,
@@ -406,7 +691,10 @@ module.exports={
   finalizeVenuePayoutTransfer,
   resendVenuePayoutTransferOtp,
   ensureInstantEscrowVenuePayout,
+  isVenueBookingEligibleForPayout,
+  applyEscrowRescheduleTopUp,
   markVenuePayoutCheckedIn,
   promoteEligibleHoldingVenuePayouts,
+  syncHoldingVenuePayouts,
   computeVenueFallbackReleaseAt,
 };

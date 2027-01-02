@@ -111,6 +111,8 @@ test("P0 #5 & #7: clientVenueReschedule.complete honors on-time paid_at even whe
     paymentReference: "MNS-RS-TEST",
     status: "ACTIVE",
     paymentStatus: "PENDING",
+    settlementModel: "SPLIT",
+    checkoutSubaccount: "ACCT_split_test",
     totalPrice: { amount: 11500, currency: "NGN" },
     reservationExpiresAt: pastExpiry,
     originalCount: 0,
@@ -279,7 +281,7 @@ test("P0 #3: Direct confirmed cancellation creates an organiser refund for subto
   const declined = await venueLifecycle.cancelVenueBooking(id1, { actor: id3, mode: "decline", reason: "Hall under maintenance" });
   assert.equal(declined.status, "CANCELLED");
   assert.equal(readyPayout.status, "CANCELLED");
-  assert.equal(declined.refund.state, "QUEUED");
+  assert.equal(declined.refund.state, "PENDING_APPROVAL");
   assert.equal(declined.refund.amountMinor, 11500000);
 });
 

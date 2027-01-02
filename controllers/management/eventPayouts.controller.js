@@ -10,7 +10,9 @@ const EventCenterRefund = require("../../models/client/eventCenterRefund.schema"
 const { getPaymentGateway } = require("../../services/payment");
 const {
   computeRetainedCancelledEventEscrow,
+  readEventReleaseDelayHours,
   syncHoldingEventPayouts,
+  setEventPayoutReleaseDelay,
   freezeEventPayout,
   unfreezeEventPayout,
   processEventPayout,
@@ -30,6 +32,10 @@ const {
 const { dispatchNotification } = require("../../services/notification");
 const { NOTIFICATION_TYPES } = require("../../constants/notificationTypes");
 const paymentExceptions = require("./paymentExceptions.controller");
+const {
+  readFinanceSettings,
+  isAutoProviderSettlementEnabled,
+} = require("../../services/financeSettings.service");
 
 async function loadOrganiserOpenRefundDebt(organiserId) {
   if (!organiserId || !mongoose.isValidObjectId(organiserId)) {
@@ -75,6 +81,7 @@ function serializeEventPayout(p, includeFullAccount = false) {
   }
   return {
     ...copy,
+    releaseDelayHoursOverride: p.releaseDelayHoursOverride ?? null,
     providerTransferCode: p.providerTransferCode || null,
     hasReceipt,
     destination: p.destination
@@ -169,27 +176,30 @@ async function listEventPayouts(req, res) {
     const limitNumber = Math.min(100, Math.max(1, Number.parseInt(limit, 10) || 20));
     const skip = (pageNumber - 1) * limitNumber;
 
-    const [payouts, total, grouped] = await Promise.all([
-      EventPayout.find(filter)
-        .select("+destination")
-        .populate("event", "title status schedule occurrence lifecycle")
-        .populate("organiser", "firstName surname email phoneNumber")
-        .populate("settledBy", "firstName surname email")
-        .sort({ releaseEligibleAt: 1, updatedAt: -1 })
-        .skip(skip)
-        .limit(limitNumber)
-        .lean(),
-      EventPayout.countDocuments(filter),
-      EventPayout.aggregate([
-        { $group: { _id: "$status", count: { $sum: 1 } } },
-      ]),
-    ]);
+    const [payouts, total, grouped, escrowReleaseDelayHours] =
+      await Promise.all([
+        EventPayout.find(filter)
+          .select("+destination")
+          .populate("event", "title status schedule occurrence lifecycle")
+          .populate("organiser", "firstName surname email phoneNumber")
+          .populate("settledBy", "firstName surname email")
+          .sort({ releaseEligibleAt: 1, updatedAt: -1 })
+          .skip(skip)
+          .limit(limitNumber)
+          .lean(),
+        EventPayout.countDocuments(filter),
+        EventPayout.aggregate([
+          { $group: { _id: "$status", count: { $sum: 1 } } },
+        ]),
+        readEventReleaseDelayHours(),
+      ]);
 
     const counts = Object.fromEntries(grouped.map((g) => [g._id, g.count]));
     return res.json({
       success: true,
       data: {
         payouts: payouts.map((p) => serializeEventPayout(p, includeFull)),
+        escrowReleaseDelayHours,
         summary: {
           holding: counts.HOLDING || 0,
           ready: counts.READY || 0,
@@ -231,36 +241,44 @@ async function getEventPayoutDetail(req, res) {
       return res.status(404).json({ success: false, message: "Event payout not found." });
     }
     const bookingIds = Array.isArray(payout.bookingIds) ? payout.bookingIds : [];
-    const [organiserRefundDebt, rawBookings, bookingTickets, relatedRefundBatch] =
-      await Promise.all([
-        loadOrganiserOpenRefundDebt(payout.organiser?._id || payout.organiser),
-        bookingIds.length
-          ? EventBooking.find({ _id: { $in: bookingIds } })
-              .select(
-                "paymentReference buyer guestDetails totalAmount platformFeeAmount organiserPayoutAmount currency status paymentStatus refund items createdAt",
-              )
-              .populate("buyer", "firstName surname email")
-              .sort({ createdAt: 1 })
-              .lean()
-          : [],
-        bookingIds.length
-          ? UserEventTicket.find({
-              bookingId: { $in: bookingIds },
-              occurrence: payout.occurrence || 0,
-            })
-              .select("bookingId status refundHold ticketName ticketNumber")
-              .lean()
-          : [],
-        EventRefundBatch.findOne({
-          eventId: payout.event?._id || payout.event,
-          occurrence: payout.occurrence || 0,
-          currency: payout.currency || "NGN",
-        })
-          .select(
-            "_id status currency totalBookings totalTickets totalRefundMinor processedCount needsAttentionCount createdAt triggeredAt completedAt",
-          )
-          .lean(),
-      ]);
+    const [
+      organiserRefundDebt,
+      rawBookings,
+      bookingTickets,
+      relatedRefundBatch,
+      defaultReleaseDelayHours,
+      financeSettings,
+    ] = await Promise.all([
+      loadOrganiserOpenRefundDebt(payout.organiser?._id || payout.organiser),
+      bookingIds.length
+        ? EventBooking.find({ _id: { $in: bookingIds } })
+            .select(
+              "paymentReference buyer guestDetails totalAmount platformFeeAmount organiserPayoutAmount currency status paymentStatus refund items createdAt",
+            )
+            .populate("buyer", "firstName surname email")
+            .sort({ createdAt: 1 })
+            .lean()
+        : [],
+      bookingIds.length
+        ? UserEventTicket.find({
+            bookingId: { $in: bookingIds },
+            occurrence: payout.occurrence || 0,
+          })
+            .select("bookingId status refundHold ticketName ticketNumber")
+            .lean()
+        : [],
+      EventRefundBatch.findOne({
+        eventId: payout.event?._id || payout.event,
+        occurrence: payout.occurrence || 0,
+        currency: payout.currency || "NGN",
+      })
+        .select(
+          "_id status currency totalBookings totalTickets totalRefundMinor processedCount needsAttentionCount createdAt triggeredAt completedAt",
+        )
+        .lean(),
+      readEventReleaseDelayHours(),
+      readFinanceSettings(),
+    ]);
 
     const countsByBooking = new Map();
     for (const t of bookingTickets || []) {
@@ -292,9 +310,18 @@ async function getEventPayoutDetail(req, res) {
       success: true,
       data: {
         ...serializeEventPayout(payout, paymentExceptions.allowed(req)),
+        defaultReleaseDelayHours,
         organiserRefundDebt,
         includedBookings,
         relatedRefundBatch: relatedRefundBatch || null,
+        treasuryPolicy: {
+          refundDebtPolicy:
+            financeSettings?.eventPayouts?.refundDebtPolicy ||
+            "REQUIRE_OVERRIDE",
+          requireManualSettlementReceipt:
+            financeSettings?.eventPayouts?.requireManualSettlementReceipt !==
+            false,
+        },
       },
     });
   } catch (error) {
@@ -316,7 +343,8 @@ async function getEventPayoutReceiptAdmin(req, res) {
     if (!payout?.receipt?.publicId) {
       return res.status(404).json({ success: false, message: "No receipt uploaded for this payout." });
     }
-    const url = getSignedReceiptUrl(payout.receipt.publicId, payout.receipt.format);
+    const url = getSignedReceiptUrl(payout.receipt);
+    res.set("Cache-Control", "no-store");
     return res.json({
       success: true,
       data: { url, format: payout.receipt.format, uploadedAt: payout.receipt.uploadedAt },
@@ -348,6 +376,7 @@ async function updateEventPayout(req, res) {
         "INITIATE_TRANSFER",
         "FINALIZE_TRANSFER",
         "RESEND_OTP",
+        "SET_RELEASE_DELAY",
       ].includes(action)
     ) {
       return res.status(400).json({ success: false, message: "Invalid event payout action." });
@@ -360,13 +389,14 @@ async function updateEventPayout(req, res) {
         "INITIATE_TRANSFER",
         "FINALIZE_TRANSFER",
         "RESEND_OTP",
+        "SET_RELEASE_DELAY",
       ].includes(action) ||
         req.body?.acknowledgeRefundDebt === true) &&
       !paymentExceptions.allowedTreasury(req)
     ) {
       return res.status(403).json({
         success: false,
-        message: "Finance manager access required to settle, retry, cancel payouts, or override refund debt locks.",
+        message: "Finance manager access required to settle, retry, cancel payouts, adjust release timers, or override refund debt locks.",
       });
     }
 
@@ -379,26 +409,55 @@ async function updateEventPayout(req, res) {
       status: payout.status,
       lastError: payout.lastError,
       providerStatus: payout.providerStatus,
+      releaseDelayHoursOverride: payout.releaseDelayHoursOverride ?? null,
+      releaseEligibleAt: payout.releaseEligibleAt || null,
     };
+
+    const financeSettings = await readFinanceSettings();
+    const refundDebtPolicy =
+      financeSettings?.eventPayouts?.refundDebtPolicy || "REQUIRE_OVERRIDE";
+    const requireReceipt =
+      financeSettings?.eventPayouts?.requireManualSettlementReceipt !== false;
 
     let extraResponse = {};
     if (action === "FREEZE") {
       await freezeEventPayout(id, { actorId: staffActor, reason: reason || notes });
     } else if (action === "UNFREEZE") {
       await unfreezeEventPayout(id, { actorId: staffActor, reason: reason || notes });
+    } else if (action === "SET_RELEASE_DELAY") {
+      const delayResult = await setEventPayoutReleaseDelay(id, {
+        releaseDelayHours: req.body?.releaseDelayHours,
+        actorId: staffActor,
+        reason: reason || notes,
+      });
+      extraResponse = {
+        effectiveDelayHours: delayResult.effectiveDelayHours,
+        defaultDelayHours: delayResult.defaultDelayHours,
+        promotedToReady: delayResult.promotedToReady,
+      };
     } else if (action === "INITIATE_TRANSFER") {
-      const refundDebt = await loadOrganiserOpenRefundDebt(payout.organiser);
-      if (
-        (refundDebt.totalOwedMajor > 0 || refundDebt.overdueOrDisputedCount > 0) &&
-        req.body?.acknowledgeRefundDebt !== true
-      ) {
-        return res.status(409).json({
-          success: false,
-          code: "ORGANISER_HAS_UNPAID_REFUNDS",
-          message:
-            "This organiser currently owes unpaid or disputed cancellation refunds to customers. Confirm override before transferring.",
-          data: { organiserRefundDebt: refundDebt },
-        });
+      if (refundDebtPolicy !== "ALLOW") {
+        const refundDebt = await loadOrganiserOpenRefundDebt(payout.organiser);
+        const hasOpenDebt =
+          refundDebt.totalOwedMajor > 0 || refundDebt.overdueOrDisputedCount > 0;
+        if (hasOpenDebt && refundDebtPolicy === "BLOCK") {
+          return res.status(409).json({
+            success: false,
+            code: "ORGANISER_HAS_UNPAID_REFUNDS",
+            message:
+              "Treasury policy blocks payout settlement while unpaid or disputed customer refunds remain open for this organiser.",
+            data: { organiserRefundDebt: refundDebt, blockedByPolicy: true },
+          });
+        }
+        if (hasOpenDebt && req.body?.acknowledgeRefundDebt !== true) {
+          return res.status(409).json({
+            success: false,
+            code: "ORGANISER_HAS_UNPAID_REFUNDS",
+            message:
+              "This organiser currently owes unpaid or disputed cancellation refunds to customers. Confirm override before transferring.",
+            data: { organiserRefundDebt: refundDebt },
+          });
+        }
       }
       const transferResult = await initiateEventPayoutTransfer(id, {
         actorId: staffActor,
@@ -447,7 +506,7 @@ async function updateEventPayout(req, res) {
       const resendResult = await resendEventPayoutTransferOtp(id);
       return res.json({ success: true, data: resendResult });
     } else if (action === "RETRY") {
-      if (process.env.ENABLE_AUTO_PROVIDER_SETTLEMENTS !== "true") {
+      if (!isAutoProviderSettlementEnabled(financeSettings, "event")) {
         return res.status(409).json({
           success: false,
           message: "Automatic provider transfers are disabled. Settle manually and upload the transfer receipt.",
@@ -519,24 +578,34 @@ async function updateEventPayout(req, res) {
           message: `${payout.status} payouts cannot be marked settled.`,
         });
       }
-      if (!receiptBase64 && !payout.receipt?.publicId) {
+      if (requireReceipt && !receiptBase64 && !payout.receipt?.publicId) {
         return res.status(400).json({
           success: false,
           message: "Upload the bank transfer receipt image so the organiser has proof of settlement.",
         });
       }
-      const refundDebt = await loadOrganiserOpenRefundDebt(payout.organiser);
-      if (
-        (refundDebt.totalOwedMajor > 0 || refundDebt.overdueOrDisputedCount > 0) &&
-        req.body?.acknowledgeRefundDebt !== true
-      ) {
-        return res.status(409).json({
-          success: false,
-          code: "ORGANISER_HAS_UNPAID_REFUNDS",
-          message:
-            "This organiser currently owes unpaid or disputed cancellation refunds to customers. Confirm override before settling.",
-          data: { organiserRefundDebt: refundDebt },
-        });
+      if (refundDebtPolicy !== "ALLOW") {
+        const refundDebt = await loadOrganiserOpenRefundDebt(payout.organiser);
+        const hasOpenDebt =
+          refundDebt.totalOwedMajor > 0 || refundDebt.overdueOrDisputedCount > 0;
+        if (hasOpenDebt && refundDebtPolicy === "BLOCK") {
+          return res.status(409).json({
+            success: false,
+            code: "ORGANISER_HAS_UNPAID_REFUNDS",
+            message:
+              "Treasury policy blocks payout settlement while unpaid or disputed customer refunds remain open for this organiser.",
+            data: { organiserRefundDebt: refundDebt, blockedByPolicy: true },
+          });
+        }
+        if (hasOpenDebt && req.body?.acknowledgeRefundDebt !== true) {
+          return res.status(409).json({
+            success: false,
+            code: "ORGANISER_HAS_UNPAID_REFUNDS",
+            message:
+              "This organiser currently owes unpaid or disputed cancellation refunds to customers. Confirm override before settling.",
+            data: { organiserRefundDebt: refundDebt },
+          });
+        }
       }
       if (receiptBase64) {
         uploadedReceipt = await uploadManagementReceipt(
@@ -553,6 +622,9 @@ async function updateEventPayout(req, res) {
       payout.providerStatus = `manual:${settlementReference.trim()}`;
       payout.lastError = "";
       await payout.save();
+      await require("../../services/management/financialLedger.service")
+        .recordOrganiserPayoutLedger({ payout, kind: "event", settlementMethod: "MANUAL", actorId: staffActor })
+        .catch((err) => console.warn("[LEDGER EVENT MANUAL PAYOUT]", err?.message || err));
 
       dispatchNotification({
         recipient: payout.organiser,
@@ -604,6 +676,8 @@ async function updateEventPayout(req, res) {
         status: updated?.status,
         lastError: updated?.lastError,
         settlementReference: updated?.settlementReference,
+        releaseDelayHoursOverride: updated?.releaseDelayHoursOverride ?? null,
+        releaseEligibleAt: updated?.releaseEligibleAt || null,
       },
       metadata: {
         eventId: payout.event,

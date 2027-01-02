@@ -264,9 +264,21 @@ const userSchema = new mongoose.Schema(
 userSchema.add({ sessionVersion: { type: Number, default: 0 } });
 userSchema.plugin(require("../plugins/legalHoldGuard"), { label: "User account" });
 
-// Assign codes across every account creation path.
+// Assign codes across every account creation path & prevent self-referral.
 userSchema.pre("validate", function () {
   if (!this.referralCode) this.referralCode = require("../../utils/referralCode").codeForUser(this._id);
+  if (this.referredBy && String(this.referredBy) === String(this._id)) {
+    this.invalidate("referredBy", "A user cannot refer themselves");
+  }
+});
+
+// Referrer attribution is immutable once linked and cannot be reassigned.
+userSchema.pre("save", async function () {
+  if (this.isNew || !this.isModified("referredBy")) return;
+  const existing = await this.constructor.findById(this._id).select("referredBy").lean();
+  if (existing?.referredBy && String(existing.referredBy) !== String(this.referredBy)) {
+    throw new Error("A user's referrer is immutable once linked and cannot be reassigned");
+  }
 });
 
 // Indexes for better query performance

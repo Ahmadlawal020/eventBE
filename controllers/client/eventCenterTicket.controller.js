@@ -102,8 +102,24 @@ const createTicket = async (req, res) => {
         selectedDates: { $size: normalizedDates.length, $all: normalizedDates.map(d => ({ $elemMatch: d })) },
       }).sort({ createdAt: -1 });
       if (existingPending) {
-        const result = await require("../../services/venueCheckoutAttempt.service").resumeVenueCheckout(existingPending._id, gateway);
-        return res.status(result.data.checkoutPending ? 202 : 201).json(result);
+        const isExpiredPending =
+          existingPending.paymentStatus === "PENDING" &&
+          new Date(
+            existingPending.reservationExpiresAt ||
+              +new Date(existingPending.createdAt) + 30 * 60000,
+          ) <= new Date();
+        if (isExpiredPending) {
+          await require("../../services/venueCheckout.service").expireVenueCheckout(
+            existingPending._id,
+          );
+          const refreshedVenue = await EventCenter.findById(eventCenterId)
+            .select("updatedAt")
+            .lean();
+          if (refreshedVenue) eventCenter.updatedAt = refreshedVenue.updatedAt;
+        } else {
+          const result = await require("../../services/venueCheckoutAttempt.service").resumeVenueCheckout(existingPending._id, gateway);
+          return res.status(result.data.checkoutPending ? 202 : 201).json(result);
+        }
       }
     }
 
@@ -308,7 +324,7 @@ const getMyTickets = async (req, res) => {
               $or: [
                 { paymentResolutionRequired: true },
                 { paymentStatus: "FAILED_REFUND" },
-                { "refund.state": { $in: ["QUEUED", "PENDING", "NEEDS_ATTENTION"] } },
+                { "refund.state": { $in: ["PENDING_APPROVAL", "QUEUED", "PENDING", "NEEDS_ATTENTION"] } },
               ],
             },
           ],

@@ -64,6 +64,13 @@ async function markRefundPaid(req, res) {
     if (typeof settlementId !== "string" || !settlementId)
       return res.status(409).json({ success: false, message: "Prepare settlement for this refund before recording payment." });
     if (typeof organiserReference !== "string" || organiserReference.length > 200) return res.status(400).json({ success: false, message: "Payment reference must be at most 200 characters." });
+    let confirmWindowDays = 7;
+    try {
+      const { readFinanceSettings } = require("../../services/financeSettings.service");
+      const financeSettings = await readFinanceSettings();
+      confirmWindowDays =
+        financeSettings?.eventRefunds?.deadlines?.buyerConfirmationWindowDays || 7;
+    } catch {}
     const refund = await transitionRefund({
       _id: req.params.refundId, organiser: req.user.id, ticketId: { $type: "objectId" },
       status: { $in: ["DUE_FROM_ORGANISER", "OVERDUE"] },
@@ -77,7 +84,7 @@ async function markRefundPaid(req, res) {
       "receipt.uploadedAt": { $type: "date" },
     }, { $set: {
       status: "MARKED_PAID", paidSettlementId: settlementId, organiserReference: organiserReference.trim(),
-      markedPaidAt: new Date(), confirmationDueAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+      markedPaidAt: new Date(), confirmationDueAt: new Date(Date.now() + confirmWindowDays * 24 * 60 * 60 * 1000),
     } }, refund => ({
       key: `refund-paid:${refund._id}:${settlementId}`, recipient: refund.buyer, sender: req.user.id,
       type: NOTIFICATION_TYPES.ORGANISER_REFUND_MARKED_PAID, title: "Organiser marked your refund as paid",

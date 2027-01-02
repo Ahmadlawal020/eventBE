@@ -112,6 +112,79 @@ router.post("/void-reviews/:id", verifyAdmin, requireFinanceOps, ticketVoidRevie
 router.get("/operations", verifyAdmin, requireFinanceRead, getPaymentOperationsHealth);
 router.get("/alerts", verifyAdmin, requireFinanceRead, listOperationalAlerts);
 router.post("/alerts/canary", verifyAdmin, requireFinanceTreasury, sendCanaryAlert);
+router.get("/ledger/trial-balance", verifyAdmin, requireFinanceRead, async (req, res) => {
+  try {
+    const { computeLedgerTrialBalance } = require("../../services/management/financialLedger.service");
+    const data = await computeLedgerTrialBalance({
+      currency: req.query.currency,
+      fromDate: req.query.from,
+      toDate: req.query.to,
+    });
+    return res.json({ success: true, data });
+  } catch (err) {
+    console.error("[ADMIN LEDGER TRIAL BALANCE]", err);
+    return res.status(500).json({ success: false, message: "Could not compute ledger trial balance" });
+  }
+});
+router.get("/ledger/entries", verifyAdmin, requireFinanceRead, async (req, res) => {
+  try {
+    const { listLedgerEntries } = require("../../services/management/financialLedger.service");
+    const data = await listLedgerEntries({
+      currency: req.query.currency,
+      eventType: req.query.eventType,
+      account: req.query.account,
+      reference: req.query.reference,
+      page: req.query.page,
+      limit: req.query.limit,
+    });
+    return res.json({ success: true, data });
+  } catch (err) {
+    console.error("[ADMIN LEDGER ENTRIES]", err);
+    return res.status(500).json({ success: false, message: "Could not list ledger entries" });
+  }
+});
+router.get("/reconciliation", verifyAdmin, requireFinanceRead, async (req, res) => {
+  try {
+    const { listPaystackReconciliationRuns } = require("../../services/management/paystackReconciliation.service");
+    const runs = await listPaystackReconciliationRuns({
+      currency: req.query.currency,
+      limit: req.query.limit,
+    });
+    return res.json({ success: true, data: { runs } });
+  } catch (err) {
+    console.error("[ADMIN PAYSTACK RECONCILIATION LIST]", err);
+    return res.status(500).json({ success: false, message: "Could not fetch reconciliation history" });
+  }
+});
+router.post("/reconciliation/run", verifyAdmin, requireFinanceOps, async (req, res) => {
+  try {
+    const { runPaystackVarianceReconciliation } = require("../../services/management/paystackReconciliation.service");
+    const { recordAdminAction } = require("../../services/management/adminAudit.service");
+    const staffActor = req.managementStaff?._id || req.user?.id || null;
+    const run = await runPaystackVarianceReconciliation({
+      trigger: "MANUAL",
+      triggeredBy: staffActor,
+      currency: req.body?.currency || "NGN",
+      toleranceMinor: req.body?.toleranceMinor,
+    });
+    await recordAdminAction({
+      req,
+      action: "PAYSTACK_RECONCILIATION_RUN",
+      targetType: "PaystackReconciliationRun",
+      targetId: run?._id || null,
+      newValue: {
+        currency: run.currency,
+        status: run.status,
+        coverageSurplusMinor: run.coverageSurplusMinor,
+        variances: run.variances,
+      },
+    });
+    return res.json({ success: true, data: run });
+  } catch (err) {
+    console.error("[ADMIN PAYSTACK RECONCILIATION RUN]", err);
+    return res.status(502).json({ success: false, message: err?.message || "Could not run Paystack reconciliation" });
+  }
+});
 router.get("/:id", verifyAdmin, requireFinanceRead, getPaymentDetail);
 
 module.exports = router;

@@ -14,17 +14,85 @@ const { addPeriod } = require("../utils/referralPolicy");
 const { dispatchNotification } = require("./notification");
 const { NOTIFICATION_TYPES } = require("../constants/notificationTypes");
 
+const toMinor = (value) => Math.round(Number(value || 0) * 100);
+const fromMinor = (minor) => Math.round(Number(minor || 0)) / 100;
+const roundDownToWholeUnitMinor = (value) => {
+  const minor = Math.floor(Number(value || 0) + 1e-9);
+  if (!Number.isFinite(minor) || minor <= 0) return 0;
+  return Math.floor(minor / 100) * 100;
+};
+const calculateAffiliateRewardMinor = (platformFeeMinor, percentage) =>
+  roundDownToWholeUnitMinor(
+    (Number(platformFeeMinor || 0) * Number(percentage || 0)) / 100,
+  );
 const calculateAffiliateReward = (platformFeeAmount, percentage) =>
-  Math.round(Number(platformFeeAmount || 0) * Number(percentage || 0)) / 100;
+  fromMinor(calculateAffiliateRewardMinor(toMinor(platformFeeAmount), percentage));
+
+const evaluateReferralVesting = ({ sourceType, booking, listing, now = new Date() }) => {
+  const nowMs = now instanceof Date ? now.getTime() : new Date(now).getTime();
+
+  if (sourceType === "EVENT_TICKET") {
+    const { eventEnd } = require("./eventEntry.service");
+    const endMs = eventEnd(listing);
+    const isOlderOccurrence = Number(booking?.occurrence || 0) < Number(listing?.occurrence || 0);
+    const isEnded = Number.isFinite(endMs) && endMs <= nowMs && listing?.status !== "CANCELLED";
+    const isVested = listing?.status === "COMPLETED" || isOlderOccurrence || isEnded;
+    return {
+      isVested,
+      vestsAt: Number.isFinite(endMs) ? new Date(endMs) : null,
+      pendingNote: "Pending event completion",
+    };
+  }
+
+  let maxEndMs = NaN;
+  try {
+    const sessions = require("./bookingAttendance.service").bookingSessions(booking);
+    if (Array.isArray(sessions) && sessions.length > 0) {
+      maxEndMs = Math.max(
+        ...sessions.map((s) => new Date(s.endsAt).getTime()).filter(Number.isFinite),
+      );
+    }
+  } catch {
+    maxEndMs = NaN;
+  }
+  if (!Number.isFinite(maxEndMs) && Array.isArray(booking?.selectedDates) && booking.selectedDates.length > 0) {
+    const fallbackEnds = booking.selectedDates
+      .map((entry) => {
+        const d = new Date(entry?.date || entry);
+        if (!Number.isFinite(d.getTime())) return NaN;
+        return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 23, 59, 59, 999);
+      })
+      .filter(Number.isFinite);
+    if (fallbackEnds.length > 0) {
+      maxEndMs = Math.max(...fallbackEnds);
+    }
+  }
+  const isCheckedIn = Boolean(booking?.checkIn?.isCheckedIn);
+  const isEnded = Number.isFinite(maxEndMs) && maxEndMs <= nowMs;
+  const isVested = booking?.status === "COMPLETED" || isCheckedIn || isEnded;
+  return {
+    isVested,
+    vestsAt: Number.isFinite(maxEndMs) ? new Date(maxEndMs) : null,
+    pendingNote: "Pending venue check-in or booking completion",
+  };
+};
 
 const ensureUserReferralCode = async (userDocOrId) => {
   const id = userDocOrId?._id || userDocOrId;
-  const assigned = await User.findOneAndUpdate(
-    { _id: id, $or: [{ referralCode: { $exists: false } }, { referralCode: null }, { referralCode: "" }] },
-    { $set: { referralCode: codeForUser(id) } }, { new: true }
-  ).select("referralCode").lean();
-  const user = assigned || await User.findById(id).select("referralCode").lean();
-  return user?.referralCode || null;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      const assigned = await User.findOneAndUpdate(
+        { _id: id, $or: [{ referralCode: { $exists: false } }, { referralCode: null }, { referralCode: "" }] },
+        { $set: { referralCode: codeForUser(id, attempt) } },
+        { new: true },
+      ).select("referralCode").lean();
+      const user = assigned || (await User.findById(id).select("referralCode").lean());
+      return user?.referralCode || null;
+    } catch (error) {
+      if (error?.code !== 11000 || attempt === 4) throw error;
+    }
+  }
+  return null;
 };
 
 // Only persisted bookings determine ownership, payment, currency and sale value.
@@ -36,49 +104,100 @@ const processReferralCommission = async ({ sourceType, bookingId, notify = true 
   const booking = await Booking.findById(bookingId).lean();
   if (!booking) return null;
   const existing = await ReferralEarning.findOne({ bookingId, sourceType });
-  if (booking.paymentStatus === "REFUNDED" || booking.paymentStatus === "FAILED_REFUND" || booking.status === "CANCELLED") {
-    if (existing && existing.status !== "REFUNDED") {
-      await ReferralEarning.updateOne({ _id: existing._id }, { $set: { status: "REFUNDED", notes: "Source booking cancelled or refunded" } });
-      existing.status = "REFUNDED";
+  const reverseExistingEarning = async (doc, reasonNote) => {
+    if (doc && doc.status !== "REFUNDED") {
+      const wasCompleted = doc.status === "COMPLETED";
+      await ReferralEarning.updateOne(
+        { _id: doc._id },
+        { $set: { status: "REFUNDED", notes: reasonNote } },
+      );
+      doc.status = "REFUNDED";
+      doc.notes = reasonNote;
+      if (wasCompleted) {
+        await require("./management/financialLedger.service")
+          .recordReferralReversalLedger({ earning: doc })
+          .catch((err) => console.warn("[LEDGER REFERRAL REVERSAL]", err?.message || err));
+      }
     }
-    return existing;
+    return doc;
+  };
+  if (
+    booking.paymentStatus === "REFUNDED" ||
+    booking.paymentStatus === "FAILED_REFUND" ||
+    booking.status === "CANCELLED" ||
+    booking.refund?.state === "PROCESSED"
+  ) {
+    return reverseExistingEarning(existing, "Source booking cancelled or refunded");
   }
-  const isPending = booking.paymentStatus !== "COMPLETED" || (!isTicket &&
+  if (booking.refund?.state) {
+    return existing || null;
+  }
+  if (
+    booking.saleChannel === "MANUAL" ||
+    booking.saleChannel === "COMP" ||
+    booking.settlementSource === "FREE" ||
+    ["FREE", "CASH", "POS"].includes(booking.paymentMethod)
+  ) {
+    return existing
+      ? reverseExistingEarning(existing, "Non-gateway or complimentary booking")
+      : null;
+  }
+  const isPendingReviewOrUnpaid = booking.paymentStatus !== "COMPLETED" || (!isTicket &&
     (booking.status === "PENDING_REVIEW" ||
       (booking.bookingMode === "REVIEW" && !["CONFIRMED", "COMPLETED"].includes(booking.status))));
-  if (isPending) {
+  if (isPendingReviewOrUnpaid) {
     if (existing?.status === "COMPLETED") {
       await ReferralEarning.updateOne({ _id: existing._id, status: "COMPLETED" }, { $set: { status: "PENDING" } });
       existing.status = "PENDING";
     }
     return existing || null;
   }
-  if (existing && existing.status !== "PENDING") return existing;
   const listing = isTicket
-    ? await Event.findById(booking.eventId).select("createdBy").lean()
+    ? await Event.findById(booking.eventId).select("createdBy status schedule occurrence").lean()
     : await EventCenter.findById(booking.eventCenter).select("createdBy").lean();
+  if (
+    isTicket &&
+    listing?.status === "CANCELLED" &&
+    Number(booking?.occurrence || 0) === Number(listing?.occurrence || 0)
+  ) {
+    return reverseExistingEarning(existing, "Source event cancelled");
+  }
+  if (existing && existing.status !== "PENDING") return existing;
   const organiserId = listing?.createdBy;
   if (!organiserId) return null;
   const organiser = await User.findById(organiserId).select("firstName surname referredBy referredAt createdAt").lean();
-  if (!organiser?.referredBy || String(organiser.referredBy) === String(organiserId)) return null;
+  if (!organiser || String(organiser._id) !== String(organiserId)) return null;
+  if (!organiser.referredBy || String(organiser.referredBy) === String(organiserId)) return null;
   const referrer = await User.findById(organiser.referredBy).select("isActive").lean();
-  if (!referrer || referrer.isActive === false) return null;
-  const totalAmount = isTicket
-    ? Number(booking.subtotalAmount ?? booking.totalAmount) / 100
-    : Number(booking.subtotalPrice?.amount ?? booking.totalPrice?.amount);
-  let platformFeeAmount = isTicket
-    ? Number(booking.platformFeeAmount) / 100
-    : Number(booking.platformFeeAmount);
-  if (!Number.isFinite(platformFeeAmount)) {
+  if (!referrer || referrer.isActive === false || String(referrer._id) !== String(organiser.referredBy)) return null;
+  // Anti-hijack lock: an existing earning can never be reassigned or vested under a different referrer/organiser
+  if (
+    existing &&
+    (String(existing.referrer) !== String(referrer._id) ||
+      String(existing.referredUser) !== String(organiserId))
+  ) {
+    return existing;
+  }
+  const rawTotalMinor = isTicket
+    ? Math.round(Number(booking.subtotalAmount ?? booking.totalAmount))
+    : toMinor(booking.subtotalPrice?.amount ?? booking.totalPrice?.amount);
+  const rawFee = booking.platformFeeAmount;
+  let platformFeeAmountMinor;
+  if (rawFee !== undefined && rawFee !== null && rawFee !== "" && Number.isFinite(Number(rawFee))) {
+    platformFeeAmountMinor = isTicket ? Math.round(Number(rawFee)) : toMinor(rawFee);
+  } else {
     const fees = await PlatformFees.findOne({ key: "platform_fees" }).lean();
     const rate = Number(
       isTicket ? fees?.eventCommission ?? 15 : fees?.eventCenterCommission ?? 15,
     );
-    platformFeeAmount = Math.round(totalAmount * rate) / 100;
+    platformFeeAmountMinor = Math.round((rawTotalMinor * rate) / 100);
   }
+  const totalAmountMinor = rawTotalMinor;
+  const totalAmount = fromMinor(totalAmountMinor);
+  const platformFeeAmount = fromMinor(platformFeeAmountMinor);
   const currency = isTicket ? booking.currency : booking.totalPrice?.currency;
   const bookingReference = booking.paymentReference || booking.paystackReference;
-  if (!bookingReference || (currency && currency !== "NGN") || !Number.isFinite(totalAmount) || totalAmount <= 0 || !Number.isFinite(platformFeeAmount) || platformFeeAmount <= 0) return null;
+  if (!bookingReference || (currency && currency !== "NGN") || !Number.isFinite(totalAmountMinor) || totalAmountMinor <= 0 || !Number.isFinite(platformFeeAmountMinor) || platformFeeAmountMinor <= 0) return null;
   const qualifiedAt = new Date(booking.referralQualifiedAt || booking.reviewedAt || booking.createdAt);
   const settings = await getEffectivePolicy(referrer._id, qualifiedAt);
   const percent = settings.commissionPercentage;
@@ -89,17 +208,37 @@ const processReferralCommission = async ({ sourceType, bookingId, notify = true 
   const start = settings.startedAt && new Date(settings.startedAt) > referredAt ? new Date(settings.startedAt) : referredAt;
   const expiresAt = addPeriod(start, settings.duration);
   if (qualifiedAt < start || (expiresAt && qualifiedAt > expiresAt)) return null;
-  const commissionAmount = calculateAffiliateReward(platformFeeAmount, percent);
-  if (!Number.isFinite(commissionAmount) || commissionAmount <= 0) return null;
+  const commissionAmountMinor = calculateAffiliateRewardMinor(platformFeeAmountMinor, percent);
+  const commissionAmount = fromMinor(commissionAmountMinor);
+  if (!Number.isFinite(commissionAmountMinor) || commissionAmountMinor <= 0) return null;
+  const vesting = evaluateReferralVesting({ sourceType, booking, listing });
+  const targetStatus = vesting.isVested ? "COMPLETED" : "PENDING";
+  const vestsAt = vesting.vestsAt;
+  const vestedAt = vesting.isVested ? new Date() : null;
+  const notes = vesting.isVested ? "" : vesting.pendingNote;
+  const wasExistingPending = Boolean(existing && existing.status === "PENDING");
+  if (wasExistingPending && targetStatus === "PENDING") {
+    const patch = {};
+    if (!existing.vestsAt && vestsAt) patch.vestsAt = vestsAt;
+    if (existing.totalAmountMinor == null) patch.totalAmountMinor = totalAmountMinor;
+    if (existing.platformFeeAmountMinor == null) patch.platformFeeAmountMinor = platformFeeAmountMinor;
+    if (existing.commissionAmountMinor == null) patch.commissionAmountMinor = commissionAmountMinor;
+    if (Object.keys(patch).length > 0) {
+      await ReferralEarning.updateOne({ _id: existing._id, status: "PENDING" }, { $set: patch });
+      Object.assign(existing, patch);
+    }
+    return existing;
+  }
   let earning;
   try {
     const values = {
       referrer: referrer._id, referredUser: organiserId, sourceType, bookingId,
-      bookingReference, totalAmount, platformFeeAmount,
-      commissionPercentage: percent, commissionAmount,
+      bookingReference, totalAmount, totalAmountMinor, platformFeeAmount, platformFeeAmountMinor,
+      commissionPercentage: percent, commissionAmount, commissionAmountMinor,
       eventId: isTicket ? booking.eventId : null,
       eventCenterId: isTicket ? null : booking.eventCenter,
-      currency: "NGN", status: "COMPLETED", qualifiedAt, policyVersions: settings.policyVersions,
+      currency: "NGN", status: targetStatus, qualifiedAt, vestsAt, vestedAt, notes,
+      policyVersions: settings.policyVersions,
     };
     earning = existing
       ? await ReferralEarning.findOneAndUpdate({ _id: existing._id, status: "PENDING" }, { $set: values }, { new: true })
@@ -107,16 +246,33 @@ const processReferralCommission = async ({ sourceType, bookingId, notify = true 
     if (!earning) return ReferralEarning.findById(existing._id);
   } catch (error) {
     if (error.code !== 11000) throw error;
-    return ReferralEarning.findOne({ bookingReference, referrer: referrer._id, sourceType });
+    return (
+      (await ReferralEarning.findOne({ bookingId, sourceType })) ||
+      (await ReferralEarning.findOne({ bookingReference, referrer: referrer._id, sourceType }))
+    );
+  }
+  if (targetStatus === "COMPLETED" && earning) {
+    await require("./management/financialLedger.service")
+      .recordReferralVestLedger({ earning })
+      .catch((err) => console.warn("[LEDGER REFERRAL VEST]", err?.message || err));
   }
   if (!notify) return earning;
   try {
+    const isPendingCreation = targetStatus === "PENDING";
+    const notifTitle = isPendingCreation
+      ? "Referral reward pending"
+      : wasExistingPending
+        ? "Referral reward unlocked"
+        : "Referral reward earned";
+    const notifMessage = isPendingCreation
+      ? `You have a pending NGN ${commissionAmount.toLocaleString()} reward from Munasaba's fee on a referred host's ${isTicket ? "ticket sale" : "venue booking"}. It unlocks after ${isTicket ? "event completion" : "venue check-in or booking completion"}.`
+      : `You earned NGN ${commissionAmount.toLocaleString()} from Munasaba's fee on a referred host's ${isTicket ? "ticket sale." : "venue booking."}`;
     await dispatchNotification({
       recipient: referrer._id, sender: organiserId, type: NOTIFICATION_TYPES.REFERRAL_REWARD,
-      title: "Referral reward earned",
-      message: "You earned NGN " + commissionAmount.toLocaleString() + " from Munasaba's fee on a referred host's " + (isTicket ? "ticket sale." : "venue booking."),
+      title: notifTitle,
+      message: notifMessage,
       referenceId: earning._id, referenceType: "ReferralEarning",
-      data: { screen: "Referral", earningId: String(earning._id), amount: String(commissionAmount) },
+      data: { screen: "Referral", earningId: String(earning._id), amount: String(commissionAmount), status: targetStatus },
     });
   } catch (error) {
     console.error("[REFERRAL] Reward saved; notification failed:", error.message);
@@ -164,6 +320,7 @@ const getReferralStats = async (userId) => {
   const commissionPercent = policy.commissionPercentage;
   const durationDays = policy.duration.unit === "DAYS" ? policy.duration.value : policy.duration.unit === "WEEKS" ? policy.duration.value * 7 : null;
   const programEnabled = policy.status === "ACTIVE";
+  const minPayoutMinor = Number.isFinite(policy?.minPayoutMinor) ? policy.minPayoutMinor : 500000;
 
   // 1. Referred users (name & role only — no email or avatar exposed)
   const referredUsers = await User.find({ referredBy: userId })
@@ -244,10 +401,14 @@ const getReferralStats = async (userId) => {
       .lean(),
   ]);
 
-  const paidOut = Math.round((payoutAgg[0]?.paidOut ?? 0) * 100) / 100;
-  const requestedPayouts = Math.round((payoutAgg[0]?.requestedAmount ?? 0) * 100) / 100;
-  const availableBalance = Math.max(0, Math.round((totalEarned - paidOut - requestedPayouts) * 100) / 100);
-  const unpaidBalance = Math.max(0, Math.round((totalEarned - paidOut) * 100) / 100);
+  const totalEarnedMinor = toMinor(earningsAgg[0]?.totalEarned ?? 0);
+  const paidOutMinor = toMinor(payoutAgg[0]?.paidOut ?? 0);
+  const requestedMinor = toMinor(payoutAgg[0]?.requestedAmount ?? 0);
+  const paidOut = fromMinor(paidOutMinor);
+  const requestedPayouts = fromMinor(requestedMinor);
+  const availableBalance = fromMinor(Math.max(0, totalEarnedMinor - paidOutMinor - requestedMinor));
+  const unpaidBalance = fromMinor(Math.max(0, totalEarnedMinor - paidOutMinor));
+  const clawbackDebt = fromMinor(Math.max(0, paidOutMinor - totalEarnedMinor));
 
   // 3. Per-organiser completed commission totals (no salesCount or sensitive fields)
   const userEarningsMap = {};
@@ -303,6 +464,7 @@ const getReferralStats = async (userId) => {
       formattedAmount: `₦${item.commissionAmount.toLocaleString()}`,
       commissionPercentage: item.commissionPercentage,
       status: item.status,
+      vestsAt: item.vestsAt || null,
       reference: `REF-${String(item._id).slice(-6).toUpperCase()}`,
     };
   });
@@ -364,6 +526,8 @@ const getReferralStats = async (userId) => {
       formattedUnpaidBalance: `₦${unpaidBalance.toLocaleString()}`,
       availableBalance,
       formattedAvailableBalance: `₦${availableBalance.toLocaleString()}`,
+      clawbackDebt,
+      formattedClawbackDebt: `₦${clawbackDebt.toLocaleString()}`,
       totalReferrals,
       organiserReferrals,
       totalTransactions,
@@ -374,9 +538,19 @@ const getReferralStats = async (userId) => {
       commissionPercentage: commissionPercent,
       durationDays,
       isEnabled: programEnabled,
-      durationLabel: policy.duration.value === 0 ? "Lifetime Rewards" : `${policy.duration.value} ${policy.duration.unit.toLowerCase()} Commission Window`,
+      durationLabel: (() => {
+        if (policy.duration.value === 0) return "Lifetime Rewards";
+        const durUnit =
+          policy.duration.value === 1
+            ? policy.duration.unit.slice(0, -1).toLowerCase()
+            : policy.duration.unit.toLowerCase();
+        return `${policy.duration.value} ${durUnit} Commission Window`;
+      })(),
       duration: policy.duration,
       status: policy.status,
+      minPayoutMinor,
+      minPayoutAmount: fromMinor(minPayoutMinor),
+      formattedMinPayout: `₦${fromMinor(minPayoutMinor).toLocaleString()}`,
     },
     referrals,
     recentTransactions,
@@ -414,9 +588,16 @@ const applyReferralCode = async (userId, rawCode) => {
   if (String(referrer._id) === String(userId)) {
     throw new Error("You cannot use your own referral code");
   }
+  if (referrer.referredBy && String(referrer.referredBy) === String(userId)) {
+    throw new Error("You cannot use the referral code of someone you referred");
+  }
 
   const linked = await User.findOneAndUpdate(
-    { _id: userId, referredBy: null, $expr: { $lte: ["$NOW", eligibility.deadline] } },
+    {
+      _id: userId,
+      $or: [{ referredBy: null }, { referredBy: { $exists: false } }],
+      $expr: { $lte: ["$NOW", eligibility.deadline] },
+    },
     { $set: { referredBy: referrer._id, referredAt: new Date() } },
     { new: true }
   );
@@ -472,57 +653,74 @@ const requestReferralPayout = async (userId, { amount, notes } = {}) => {
   }
 
   const referrerObjectId = new mongoose.Types.ObjectId(userId);
-  const hasOpenRequest = await ReferralPayout.exists({
-    referrer: referrerObjectId,
-    status: "REQUESTED",
-  });
-  if (hasOpenRequest) {
-    throw Object.assign(
-      new Error("You already have a pending referral payout request. Wait for management to process it before submitting another."),
-      { statusCode: 409 },
-    );
-  }
+  const runRequest = async (session) => {
+    const existsQuery = ReferralPayout.exists({
+      referrer: referrerObjectId,
+      status: "REQUESTED",
+    });
+    const hasOpenRequest = session && existsQuery?.session
+      ? await existsQuery.session(session)
+      : await existsQuery;
+    if (hasOpenRequest) {
+      throw Object.assign(
+        new Error("You already have a pending referral payout request. Wait for management to process it before submitting another."),
+        { statusCode: 409 },
+      );
+    }
 
-  const [earnAgg, payoutAgg] = await Promise.all([
-    ReferralEarning.aggregate([
+    const earnAggCall = ReferralEarning.aggregate([
       { $match: { referrer: referrerObjectId, status: "COMPLETED" } },
       { $group: { _id: null, totalEarned: { $sum: "$commissionAmount" } } },
-    ]),
-    ReferralPayout.aggregate([
+    ]);
+    const payoutAggCall = ReferralPayout.aggregate([
       { $match: { referrer: referrerObjectId, status: { $in: ["PAID", "REQUESTED"] } } },
       { $group: { _id: null, reserved: { $sum: "$amount" } } },
-    ]),
-  ]);
+    ]);
+    const [earnAgg, payoutAgg] = await Promise.all([
+      session && earnAggCall?.session ? earnAggCall.session(session) : earnAggCall,
+      session && payoutAggCall?.session ? payoutAggCall.session(session) : payoutAggCall,
+    ]);
 
-  const totalEarned = Math.round((earnAgg[0]?.totalEarned ?? 0) * 100) / 100;
-  const reserved = Math.round((payoutAgg[0]?.reserved ?? 0) * 100) / 100;
-  const available = Math.max(0, Math.round((totalEarned - reserved) * 100) / 100);
+    const totalEarnedMinor = toMinor(earnAgg[0]?.totalEarned ?? 0);
+    const reservedMinor = toMinor(payoutAgg[0]?.reserved ?? 0);
+    const availableMinor = Math.max(0, totalEarnedMinor - reservedMinor);
+    const available = fromMinor(availableMinor);
 
-  if (available <= 0) {
-    throw Object.assign(new Error("You have no available referral balance to withdraw right now."), {
-      statusCode: 409,
-    });
-  }
+    if (availableMinor <= 0) {
+      throw Object.assign(new Error("You have no available referral balance to withdraw right now."), {
+        statusCode: 409,
+      });
+    }
 
-  const requestedAmount =
-    amount === undefined || amount === null || amount === ""
-      ? available
-      : Math.round(Number(amount) * 100) / 100;
+    const requestedAmountMinor =
+      amount === undefined || amount === null || amount === ""
+        ? availableMinor
+        : toMinor(amount);
 
-  if (!Number.isFinite(requestedAmount) || requestedAmount <= 0) {
-    throw Object.assign(new Error("Enter a valid payout amount greater than zero."), { statusCode: 400 });
-  }
-  if (requestedAmount > available) {
-    throw Object.assign(
-      new Error(`Requested amount (NGN ${requestedAmount.toLocaleString()}) exceeds your available referral balance (NGN ${available.toLocaleString()}).`),
-      { statusCode: 409 },
-    );
-  }
+    if (!Number.isFinite(requestedAmountMinor) || requestedAmountMinor <= 0) {
+      throw Object.assign(new Error("Enter a valid payout amount greater than zero."), { statusCode: 400 });
+    }
+    if (requestedAmountMinor > availableMinor) {
+      const requestedMajor = fromMinor(requestedAmountMinor);
+      throw Object.assign(
+        new Error(`Requested amount (NGN ${requestedMajor.toLocaleString()}) exceeds your available referral balance (NGN ${available.toLocaleString()}).`),
+        { statusCode: 409 },
+      );
+    }
 
-  try {
-    const created = await ReferralPayout.create({
+    const policy = await getEffectivePolicy(userId);
+    const minPayoutMinor = Number.isFinite(policy?.minPayoutMinor) ? policy.minPayoutMinor : 10000;
+    if (requestedAmountMinor < minPayoutMinor) {
+      throw Object.assign(
+        new Error(`Minimum referral payout is NGN ${fromMinor(minPayoutMinor).toLocaleString()}.`),
+        { statusCode: 400 },
+      );
+    }
+
+    const payload = {
       referrer: referrerObjectId,
-      amount: requestedAmount,
+      amount: fromMinor(requestedAmountMinor),
+      amountMinor: requestedAmountMinor,
       currency: "NGN",
       status: "REQUESTED",
       requestedByRole: "USER",
@@ -534,17 +732,29 @@ const requestReferralPayout = async (userId, { amount, notes } = {}) => {
         accountNumber: user.referralBankDetails.accountNumber || "",
       },
       notes: typeof notes === "string" ? notes.trim().slice(0, 500) : "",
-    });
-    return created;
-  } catch (err) {
-    if (err?.code === 11000) {
-      throw Object.assign(
-        new Error("You already have a pending referral payout request. Wait for management to process it before submitting another."),
-        { statusCode: 409 },
-      );
+    };
+
+    try {
+      if (session) {
+        const [created] = await ReferralPayout.create([payload], { session });
+        return created;
+      }
+      return await ReferralPayout.create(payload);
+    } catch (err) {
+      if (err?.code === 11000) {
+        throw Object.assign(
+          new Error("You already have a pending referral payout request. Wait for management to process it before submitting another."),
+          { statusCode: 409 },
+        );
+      }
+      throw err;
     }
-    throw err;
+  };
+
+  if (mongoose.connection.readyState === 1) {
+    return mongoose.connection.transaction((session) => runRequest(session));
   }
+  return runRequest(null);
 };
 
 const getUserReferralPayoutReceipt = async (userId, payoutId) => {
@@ -732,7 +942,10 @@ const removeReferralPayoutMethod = async (userId, { password } = {}) => {
 
 module.exports = {
   ensureUserReferralCode,
+  roundDownToWholeUnitMinor,
   calculateAffiliateReward,
+  calculateAffiliateRewardMinor,
+  evaluateReferralVesting,
   processReferralCommission,
   recordBookingReferral,
   getReferralStats,

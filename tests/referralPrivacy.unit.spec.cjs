@@ -481,6 +481,27 @@ test("settleOrRejectReferralPayout initiates and finalizes Paystack transfer usi
   mock.method(ReferralPayout, "findById", () => ({
     select: async () => payoutDoc,
   }));
+  mock.method(ReferralPayout, "findOneAndUpdate", async (_filter, update) => {
+    if (update?.$set) {
+      for (const [key, val] of Object.entries(update.$set)) {
+        if (key.startsWith("paystackTransfer.")) {
+          const sub = key.slice("paystackTransfer.".length);
+          payoutDoc.paystackTransfer[sub] = val;
+        } else {
+          payoutDoc[key] = val;
+        }
+      }
+    }
+    if (update?.$inc) {
+      for (const [key, val] of Object.entries(update.$inc)) {
+        if (key.startsWith("paystackTransfer.")) {
+          const sub = key.slice("paystackTransfer.".length);
+          payoutDoc.paystackTransfer[sub] = Number(payoutDoc.paystackTransfer[sub] || 0) + val;
+        }
+      }
+    }
+    return payoutDoc;
+  });
   mock.method(ReferralEarning, "aggregate", async () => [{ _id: null, total: 10000 }]);
   mock.method(ReferralPayout, "aggregate", async () => [{ _id: null, total: 0 }]);
   mock.method(User, "findById", () => ({

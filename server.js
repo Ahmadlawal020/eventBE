@@ -19,6 +19,9 @@ let closing = false;
 const startHttpServer = () => {
   if (server) return;
   console.log("connected to MongoDB");
+  require("./services/financeSettings.service")
+    .readFinanceSettings()
+    .catch(() => {});
   // Runs embedded background scheduler on single-service deployments when enabled.
   server = app.listen(PORT, () => {
     console.log(`Server running on port ${PORT}`);

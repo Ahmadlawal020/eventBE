@@ -376,6 +376,8 @@ const applyGuidanceDefaults = (payload, settings) => {
   };
 };
 
+const { isListingMunasabaVerified } = require("./munasabaVerification.service");
+
 // Missing setup keeps a submitted listing pending; it never prevents saving it.
 const hasPayoutBankAccount = (user) =>
   Boolean(
@@ -383,8 +385,16 @@ const hasPayoutBankAccount = (user) =>
     user?.vendorAccountCode,
   );
 
-const organiserMeetsPublishingRequirements = (user) =>
-  Boolean(user?.isIdentityVerified && hasPayoutBankAccount(user));
+const organiserMeetsPublishingRequirements = (user, event = null) => {
+  if (!user?.isIdentityVerified) return false;
+  if (event) {
+    if (isListingMunasabaVerified(event, "event")) {
+      return Boolean(user?.vendorAccountCode);
+    }
+    return Boolean(user?.bankDetails?.accountNumber && user?.bankDetails?.bankCode);
+  }
+  return hasPayoutBankAccount(user);
+};
 
 const publicEventSettings = (settings) => ({
   general: { eventCreationEnabled: settings.general.eventCreationEnabled, defaultTimezone: settings.general.defaultTimezone, defaultCurrency: settings.general.defaultCurrency },

@@ -27,6 +27,30 @@ class PaystackAdapter extends PaymentGateway {
     }
   }
 
+  _policy() {
+    try {
+      return require("../../financeSettings.service").getCachedPaystackSettings();
+    } catch {
+      return {
+        transfersAndWebhooks: {
+          splitFeeBearer: "subaccount",
+          paystackTransfersEnabled: true,
+          paystackRefundsEnabled: true,
+          maxSingleTransferMinor: 0,
+          apiTimeoutSeconds: 30,
+          webhookReplayWindowSeconds: 300,
+        },
+      };
+    }
+  }
+
+  _timeoutMs() {
+    const seconds = Number(this._policy()?.transfersAndWebhooks?.apiTimeoutSeconds);
+    return Number.isFinite(seconds) && seconds >= 5 && seconds <= 60
+      ? Math.round(seconds * 1000)
+      : 30000;
+  }
+
   // ────────────────────────────────────────────────────────────────
   // CORE PAYMENT
   // ────────────────────────────────────────────────────────────────
@@ -47,7 +71,9 @@ class PaystackAdapter extends PaymentGateway {
         hasSubaccount && Number.isInteger(transactionCharge)
           ? transactionCharge
           : undefined,
-      bearer: hasSubaccount ? (bearer || "subaccount") : undefined,
+      bearer: hasSubaccount
+        ? bearer || this._policy()?.transfersAndWebhooks?.splitFeeBearer || "subaccount"
+        : undefined,
       channels: Array.isArray(channels) && channels.length ? channels : undefined,
       split_code: splitCode || undefined,
       split: split || undefined,
@@ -56,7 +82,7 @@ class PaystackAdapter extends PaymentGateway {
     const response = await axios.post(
       `${this.baseUrl}/transaction/initialize`,
       payload,
-      { headers: this._headers(), timeout: 30000 }
+      { headers: this._headers(), timeout: this._timeoutMs() }
     );
 
     if (!response.data.status) {
@@ -71,20 +97,38 @@ class PaystackAdapter extends PaymentGateway {
     const response = await axios.post(
       `${this.baseUrl}/transferrecipient`,
       { type, name: accountName, account_number: accountNumber, bank_code: bankCode, currency },
-      { headers: this._headers(), timeout: 30000 }
+      { headers: this._headers(), timeout: this._timeoutMs() }
     );
     if (!response.data.status) throw new Error(response.data.message || "Recipient creation failed");
     return response.data.data;
   }
   async transferToOrganiser({ amount, currency, recipient, reference, reason = "Approved venue booking" }) {
     this._ensureKey();
+    const tw = this._policy()?.transfersAndWebhooks || {};
+    if (tw.paystackTransfersEnabled === false) {
+      throw Object.assign(
+        new Error(
+          "Outgoing Paystack transfers are currently paused in Paystack Settings. Settle via manual bank transfer with receipt or resume transfers.",
+        ),
+        { statusCode: 503, code: "PAYSTACK_TRANSFERS_PAUSED" },
+      );
+    }
+    const maxSingleTransferMinor = Number(tw.maxSingleTransferMinor || 0);
+    if (maxSingleTransferMinor > 0 && Number(amount) > maxSingleTransferMinor) {
+      throw Object.assign(
+        new Error(
+          `Single Paystack transfer (₦${(Number(amount) / 100).toLocaleString()}) exceeds the configured ceiling (₦${(maxSingleTransferMinor / 100).toLocaleString()}). Settle via manual bank transfer with receipt or raise the ceiling in Paystack Settings.`,
+        ),
+        { statusCode: 409, code: "PAYSTACK_TRANSFER_CEILING_EXCEEDED" },
+      );
+    }
     if (typeof reference !== "string" || !/^[a-z0-9_-]{16,50}$/.test(reference)) {
       throw Object.assign(new Error("Invalid Paystack transfer reference format. Must be 16-50 chars using lowercase a-z, 0-9, _ or -."), { statusCode: 400 });
     }
     const response = await axios.post(
       `${this.baseUrl}/transfer`,
       { source: "balance", amount, currency, recipient, reference, reason },
-      { headers: this._headers(), timeout: 30000 }
+      { headers: this._headers(), timeout: this._timeoutMs() }
     );
     if (!response.data.status) throw new Error(response.data.message || "Payout request failed");
     return response.data.data;
@@ -109,7 +153,7 @@ class PaystackAdapter extends PaymentGateway {
     const response = await axios.post(
       `${this.baseUrl}/transfer/finalize_transfer`,
       { transfer_code: code, otp: token },
-      { headers: this._headers(), timeout: 30000 },
+      { headers: this._headers(), timeout: this._timeoutMs() },
     );
     if (!response.data.status) {
       throw new Error(response.data.message || "Could not finalize transfer with OTP.");
@@ -126,7 +170,7 @@ class PaystackAdapter extends PaymentGateway {
     const response = await axios.post(
       `${this.baseUrl}/transfer/resend_otp`,
       { transfer_code: code, reason },
-      { headers: this._headers(), timeout: 30000 },
+      { headers: this._headers(), timeout: this._timeoutMs() },
     );
     if (!response.data.status) {
       throw new Error(response.data.message || "Could not resend transfer OTP.");
@@ -139,7 +183,7 @@ class PaystackAdapter extends PaymentGateway {
 
     const response = await axios.get(
       `${this.baseUrl}/transaction/verify/${encodeURIComponent(reference)}`,
-      { headers: this._headers(), timeout: 30000 }
+      { headers: this._headers(), timeout: this._timeoutMs() }
     );
 
     if (!response.data.status) {
@@ -151,19 +195,28 @@ class PaystackAdapter extends PaymentGateway {
 
   async verifyRefund(id) {
     this._ensureKey();
-    const response = await axios.get(`${this.baseUrl}/refund/${encodeURIComponent(id)}`, { headers: this._headers(), timeout: 30000 });
+    const response = await axios.get(`${this.baseUrl}/refund/${encodeURIComponent(id)}`, { headers: this._headers(), timeout: this._timeoutMs() });
     if (!response.data.status) throw new Error("Refund verification failed");
     return response.data.data;
   }
   async listRefunds(transactionId) {
     this._ensureKey();
     if (!transactionId) throw new Error("Transaction ID required for refund reconciliation");
-    const response = await axios.get(`${this.baseUrl}/refund`, { params: { transaction: transactionId, perPage: 100 }, headers: this._headers(), timeout: 30000 });
+    const response = await axios.get(`${this.baseUrl}/refund`, { params: { transaction: transactionId, perPage: 100 }, headers: this._headers(), timeout: this._timeoutMs() });
     if (!response.data.status || !Array.isArray(response.data.data)) throw new Error("Refund lookup failed");
     return response.data.data;
   }
   async refundPayment(reference, { amountMinor, currency, customerNote, merchantNote } = {}) {
     this._ensureKey();
+    const tw = this._policy()?.transfersAndWebhooks || {};
+    if (tw.paystackRefundsEnabled === false) {
+      throw Object.assign(
+        new Error(
+          "Paystack API refunds are currently paused in Paystack Settings.",
+        ),
+        { statusCode: 503, code: "PAYSTACK_REFUNDS_PAUSED" },
+      );
+    }
 
     const payload = { transaction: reference };
     if (amountMinor !== undefined && amountMinor !== null) {
@@ -179,7 +232,7 @@ class PaystackAdapter extends PaymentGateway {
     const response = await axios.post(
       `${this.baseUrl}/refund`,
       payload,
-      { headers: this._headers(), timeout: 30000 }
+      { headers: this._headers(), timeout: this._timeoutMs() }
     );
 
     if (!response.data.status) {
@@ -201,7 +254,7 @@ class PaystackAdapter extends PaymentGateway {
           bank_id: bankId,
         },
       },
-      { headers: this._headers(), timeout: 30000 }
+      { headers: this._headers(), timeout: this._timeoutMs() }
     );
 
     if (!response.data.status) {
@@ -216,7 +269,7 @@ class PaystackAdapter extends PaymentGateway {
 
     const response = await axios.get(`${this.baseUrl}/balance`, {
       headers: this._headers(),
-      timeout: 30000,
+      timeout: this._timeoutMs(),
     });
 
     if (!response.data.status) {
@@ -231,7 +284,7 @@ class PaystackAdapter extends PaymentGateway {
     const response = await axios.get(`${this.baseUrl}/settlement`, {
       params: { perPage, page },
       headers: this._headers(),
-      timeout: 30000,
+      timeout: this._timeoutMs(),
     });
     if (!response.data.status || !Array.isArray(response.data.data)) {
       throw new Error(response.data.message || "Could not fetch Paystack settlements.");
@@ -246,7 +299,7 @@ class PaystackAdapter extends PaymentGateway {
       {
         params: { perPage, page },
         headers: this._headers(),
-        timeout: 30000,
+        timeout: this._timeoutMs(),
       },
     );
     if (!response.data.status || !Array.isArray(response.data.data)) {
@@ -263,7 +316,7 @@ class PaystackAdapter extends PaymentGateway {
     const response = await axios.get(`${this.baseUrl}/transaction`, {
       params,
       headers: this._headers(),
-      timeout: 30000,
+      timeout: this._timeoutMs(),
     });
     if (!response.data.status || !Array.isArray(response.data.data)) {
       throw new Error(response.data.message || "Could not fetch Paystack transactions.");
@@ -279,7 +332,7 @@ class PaystackAdapter extends PaymentGateway {
     const response = await axios.get(`${this.baseUrl}/refund`, {
       params,
       headers: this._headers(),
-      timeout: 30000,
+      timeout: this._timeoutMs(),
     });
     if (!response.data.status || !Array.isArray(response.data.data)) {
       throw new Error(response.data.message || "Could not fetch Paystack refunds.");
@@ -302,7 +355,7 @@ class PaystackAdapter extends PaymentGateway {
         account_number: accountNumber,
         percentage_charge: platformFeePercent,
       },
-      { headers: this._headers(), timeout: 30000 }
+      { headers: this._headers(), timeout: this._timeoutMs() }
     );
 
     if (!response.data.status) {
@@ -321,7 +374,7 @@ class PaystackAdapter extends PaymentGateway {
     const response = await axios.put(
       `${this.baseUrl}/subaccount/${vendorCode}`,
       { active: false },
-      { headers: this._headers(), timeout: 30000 }
+      { headers: this._headers(), timeout: this._timeoutMs() }
     );
 
     if (!response.data.status) {
@@ -340,7 +393,7 @@ class PaystackAdapter extends PaymentGateway {
 
     const response = await axios.get(
       `${this.baseUrl}/bank?country=${country}`,
-      { headers: this._headers(), timeout: 30000 }
+      { headers: this._headers(), timeout: this._timeoutMs() }
     );
 
     return response.data.data;
@@ -351,7 +404,7 @@ class PaystackAdapter extends PaymentGateway {
 
     const response = await axios.get(
       `${this.baseUrl}/bank/resolve?account_number=${accountNumber}&bank_code=${bankCode}`,
-      { headers: this._headers(), timeout: 30000 }
+      { headers: this._headers(), timeout: this._timeoutMs() }
     );
 
     return response.data.data;
@@ -402,7 +455,9 @@ class PaystackAdapter extends PaymentGateway {
       }
       if (timestamp === null || !v1Signatures.length) return false;
       const nowSec = Math.floor(Date.now() / 1000);
-      if (Math.abs(nowSec - timestamp) > 300) return false;
+      const maxSkew =
+        Number(this._policy()?.transfersAndWebhooks?.webhookReplayWindowSeconds) || 300;
+      if (Math.abs(nowSec - timestamp) > maxSkew) return false;
 
       const rawText = Buffer.isBuffer(rawBody) ? rawBody.toString("utf8") : String(rawBody);
       const expected = crypto

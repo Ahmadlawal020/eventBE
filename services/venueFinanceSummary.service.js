@@ -5,7 +5,7 @@ function venueFinanceSummary(payouts, manualBookings) {
     if (payout.status === "CANCELLED") continue;
     const row = get(payout.currency || "NGN"), amount = (payout.amountMinor || 0) / 100;
     if (payout.status === "SUCCESS") row.confirmedPayouts += amount;
-    else if (["PREPARING", "READY", "SUBMITTING", "PENDING"].includes(payout.status)) row.pendingPayouts += amount;
+    else if (["HOLDING", "PREPARING", "READY", "SUBMITTING", "PENDING"].includes(payout.status)) row.pendingPayouts += amount;
     else row.payoutAttention += amount;
   }
   for (const booking of manualBookings) {
